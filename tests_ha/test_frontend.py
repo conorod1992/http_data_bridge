@@ -67,6 +67,56 @@ async def test_admin_sources_api_reports_selected_values_only(
     assert "must-not-appear" not in json.dumps(result)
 
 
+async def test_last_attempt_diagnostics_distinguish_rejected_zero_and_mapped_updates(
+    hass: HomeAssistant, hass_client, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws_client = await hass_ws_client(hass)
+    client: TestClient = await hass_client()
+    url = "/api/webhook/test-http-data-bridge-webhook"
+
+    async def snapshot():
+        await ws_client.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+        return (await ws_client.receive_json())["result"]["sources"][0]
+
+    runtime = entry.runtime_data.sources["test-source-subentry"]
+    assert (await snapshot())["last_request"] is None
+    # Home Assistant handles the wrong URL without calling this integration.
+    await client.post("/api/webhook/unregistered", data="BLOCKED_SENTINEL")
+    assert (await snapshot())["last_request"] is None
+    response = await client.post(url, data="RAW_BODY_SENTINEL")
+    assert response.status == 400
+    assert await response.json() == {"ok": False, "error": "invalid_json"}
+    rejected = (await snapshot())["last_request"]
+    assert rejected["result"] == "rejected"
+    assert rejected["reason"] == "invalid_json"
+    assert runtime.last_received is None
+
+    response = await client.post(url, json={"online": "LIVE_SENTINEL", "private": "RAW_BODY_SENTINEL"})
+    assert response.status == 200 and await response.json() == {"ok": True}
+    partial = (await snapshot())["last_request"]
+    assert partial["result"] == "partial"
+    assert partial["applied"] == 0 and partial["total"] == 2
+    assert partial["unmatched"] == {"0": "missing", "1": "expected_boolean"}
+    for diagnostic in [rejected, partial]:
+        serialised = json.dumps(diagnostic)
+        assert "SENTINEL" not in serialised
+        assert url not in serialised and "test-http-data-bridge-webhook" not in serialised
+    assert "last_request" not in runtime._storage_payload()
+
+    await client.post(url, json={"online": True, "temperature": 7})
+    observation = (await snapshot())["last_request"]
+    assert observation["result"] == "applied" and observation["applied"] == 2
+    entity_id = "binary_sensor.test_source_online"
+    changed = hass.states.get(entity_id).last_changed
+    await client.post(url, json={"online": True, "temperature": 7})
+    observation = (await snapshot())["last_request"]
+    assert observation["applied"] == 2
+    assert hass.states.get(entity_id).last_changed == changed
+
+
 async def test_sources_api_matches_actual_entity_type_and_length_availability(
     hass: HomeAssistant,
     hass_client,

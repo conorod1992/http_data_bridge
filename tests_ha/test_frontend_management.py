@@ -8,9 +8,11 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.http_data_bridge.const import (
     CONF_ENABLED,
+    CONF_FIELD_SHAPES,
     CONF_FIELDS,
     CONF_LOCAL_ONLY,
     CONF_SOURCE_ID,
@@ -22,6 +24,7 @@ from custom_components.http_data_bridge.const import (
     FIELD_PATH,
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
+    FIELD_UNIT,
     PLATFORM_BINARY_SENSOR,
     PLATFORM_SENSOR,
 )
@@ -38,6 +41,104 @@ async def _webhook_ids(ws_client) -> set[str]:
     message = await _ws_call(ws_client, {"type": "webhook/list"})
     assert message["success"] is True
     return {str(item["webhook_id"]) for item in message["result"]}
+
+
+async def test_sparse_rediscovery_and_everyday_edits_preserve_retained_entity_identity(
+    hass: HomeAssistant, hass_client, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    client: TestClient = await hass_client()
+    url = "/api/webhook/test-http-data-bridge-webhook"
+    await client.post(url, json={"temperature": 19, "online": True})
+    registry = er.async_get(hass)
+    temperature_id = registry.async_get_entity_id("sensor", DOMAIN, "test-source-id:/temperature")
+    online_id = registry.async_get_entity_id("binary_sensor", DOMAIN, "test-source-id:/online")
+    # A user-customized entity ID is where HA associates Recorder history.
+    temperature = registry.async_update_entity(temperature_id, new_entity_id="sensor.lesson_temperature")
+    online = registry.async_get(online_id)
+    save = {
+        "type": f"{DOMAIN}/source/save", "source_id": "test-source-id", "name": "Test source",
+        "enabled": True, "local_only": True, "stale_after": 0,
+    }
+    draft = (await _ws_call(ws, {
+        "type": f"{DOMAIN}/source/prepare_sample",
+        "sample_payload": '{"online":"PRIVATE_EXAMPLE","new":7}',
+    }))["result"]
+    result = await _ws_call(ws, {
+        **save, "replace_mappings": True, "draft_id": draft["draft_id"],
+        "fields": [
+            {FIELD_PATH: "/new", FIELD_NAME: "New", FIELD_PLATFORM: PLATFORM_SENSOR},
+            {FIELD_PATH: "/online", FIELD_NAME: "Online", FIELD_PLATFORM: PLATFORM_BINARY_SENSOR},
+        ],
+    })
+    assert result["success"], result
+    await hass.async_block_till_done()
+
+    source = entry.subentries["test-source-subentry"]
+    assert source.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
+    assert {field[FIELD_PATH] for field in source.data[CONF_FIELDS]} == {"/temperature", "/online", "/new"}
+    assert source.data[CONF_FIELD_SHAPES] == {"/new": ["object", "number"]}
+    assert "PRIVATE_EXAMPLE" not in str(source.data) + str(result)
+    assert registry.async_get(temperature.entity_id).id == temperature.id
+    assert registry.async_get(online_id).id == online.id
+    assert hass.states.get(temperature.entity_id).state == "19"
+    assert hass.states.get(online.entity_id).state == "on"
+
+    result = await _ws_call(ws, {
+        **save, "replace_mappings": False, "remove_paths": ["/online"],
+        "fields": [{FIELD_PATH: "/temperature", FIELD_NAME: "Room temperature", FIELD_PLATFORM: PLATFORM_SENSOR, FIELD_UNIT: "K"}],
+    })
+    assert result["success"], result
+    await hass.async_block_till_done()
+    assert registry.async_get(online_id) is None
+    assert registry.async_get(temperature.entity_id).id == temperature.id
+    assert hass.states.get(temperature.entity_id).attributes["unit_of_measurement"] == "K"
+    assert hass.states.get(temperature.entity_id).attributes["friendly_name"] == "Test source Room temperature"
+
+    draft = (await _ws_call(ws, {
+        "type": f"{DOMAIN}/source/prepare_sample", "sample_payload": '{"temperature":true}',
+    }))["result"]
+    result = await _ws_call(ws, {
+        **save, "replace_mappings": True, "draft_id": draft["draft_id"],
+        "fields": [{FIELD_PATH: "/temperature", FIELD_NAME: "Warm", FIELD_PLATFORM: PLATFORM_BINARY_SENSOR}],
+    })
+    assert result["success"], result
+    await hass.async_block_till_done()
+    assert registry.async_get(temperature.entity_id) is None
+    assert registry.async_get_entity_id("binary_sensor", DOMAIN, "test-source-id:/temperature")
+
+
+async def test_saved_settings_are_reported_before_the_endpoint_is_ready(
+    hass: HomeAssistant, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    runtime = entry.runtime_data.sources["test-source-subentry"]
+
+    with patch.object(hass.config_entries, "async_schedule_reload"):
+        saved = await _ws_call(ws, {
+            "type": f"{DOMAIN}/source/save", "source_id": "test-source-id",
+            "name": "Renamed source", "enabled": True, "local_only": True, "stale_after": 25,
+            "replace_mappings": False,
+        })
+        assert saved["success"]
+        response = await _ws_call(ws, {"type": f"{DOMAIN}/sources"})
+        pending = response["result"]["sources"][0]
+        assert pending["name"] == "Renamed source"
+        assert not pending["endpoint_ready"]
+        assert pending["status"] == "unloaded"
+        assert runtime.webhook_registered and runtime.stale_after == 0
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    response = await _ws_call(ws, {"type": f"{DOMAIN}/sources"})
+    assert (ready := response["result"]["sources"][0])["endpoint_ready"]
+    assert ready["webhook_url"] == pending["webhook_url"]
 
 
 async def test_prepare_pasted_sample_returns_mapping_metadata(
@@ -102,7 +203,7 @@ async def test_prepare_null_root_sample_is_not_confused_with_missing_sample(
             "path": "",
             "label": "$",
             "preview": "null",
-            "suggested_name": "Payload",
+            "suggested_name": "Value",
             "kind": "null",
             "is_boolean": False,
             "is_number": False,

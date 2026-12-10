@@ -20,8 +20,8 @@ Instead of building webhook automations, helpers, and templates by hand, you add
 - Lets sensor values be stored in a **`value` attribute** when they are structured or too long for Home Assistant's 255-character state limit.
 - Attribute-backed sensors use the receive timestamp as their state and exclude the `value` attribute from Recorder history.
 - Lets you assign an optional unit of measurement to normal numeric sensors.
-- Includes an optional **Build a test request** helper with ready-to-copy PowerShell, cURL, JavaScript, and PHP examples.
-- Keeps the sender-code helper available after setup using the source's permanent webhook URL.
+- Generates ready-to-copy PowerShell, curl, Node.js, and PHP examples from your mapped JSON paths.
+- Shows the latest request outcome and why any mapped entity could not use its value.
 - Stores only the **selected values**, not unrelated incoming payload fields.
 - Restores the last selected values after Home Assistant restarts.
 - Can mark entities unavailable after a configurable period without a new payload.
@@ -29,7 +29,7 @@ Instead of building webhook automations, helpers, and templates by hand, you add
 - When local-only is disabled and Home Assistant Cloud is available, automatically creates and shows a **Nabu Casa cloudhook URL**.
 - Adds a diagnostic **Last received** timestamp sensor per source.
 - Provides an admin-only management panel for adding, editing, deleting, and monitoring sources.
-- Keeps the same source identity, webhook ID, entities, and persisted values when a source is reconfigured.
+- Keeps the source ID, webhook ID, and retained entity IDs when a source is reconfigured.
 
 ## Multiple sources
 
@@ -74,7 +74,7 @@ You might choose:
 
 If you enable **Show technical details**, the exact JSON paths remain visible. The complete document is represented internally by the root JSON Pointer (commonly shown as `$` in user-facing JSON tools), but you do not need to understand JSON Pointer syntax to configure the integration.
 
-Every later POST to that source's generated webhook updates those entities immediately.
+Every valid POST to that source's webhook applies the new snapshot. The panel reports how many mapped entities could use a value.
 
 ## Installation
 
@@ -89,39 +89,23 @@ Every later POST to that source's generated webhook updates those entities immed
 
 Copy `custom_components/http_data_bridge` into `/config/custom_components/http_data_bridge` and restart Home Assistant.
 
-## Setup
+## Quick start
 
 1. Go to **Settings → Devices & services**.
 2. Select **Add integration**.
 3. Search for **HTTP Data Bridge**.
-4. Complete the initial integration setup. After that, use the **HTTP Data Bridge** sidebar panel to manage sources.
-5. Choose **Add source**, give it a friendly name, and configure the stale/local-only/enabled settings.
-6. Choose how HTTP Data Bridge should learn the payload:
-   - **Send an example request** (default) — Home Assistant gives you a temporary setup webhook and detects one representative JSON POST.
-   - **Paste example JSON** — paste a representative payload directly into the setup form.
-7. If you choose **Send an example request** and do not already have sender code ready, expand **Need help sending a request?**. Add simple example values or edit JSON directly, then copy a ready-to-use PowerShell, cURL, JavaScript, or PHP example containing the temporary webhook URL.
-8. After the request is received, choose what you want in Home Assistant. Individual values are shown directly; nested objects are shown as expandable **groups**, and arrays as expandable **lists**.
-9. Configure selected values as Sensors or, for JSON booleans, Binary sensors. Whole groups/lists are stored as Sensor attributes automatically.
-10. For ordinary Sensors, choose whether the value should be stored directly in the sensor state or in the sensor's `value` attribute. The UI explains the 255-character state limit where relevant.
-11. Save the source and begin POSTing JSON to its permanent webhook URL.
+4. Complete the initial integration setup, then open the **HTTP Data Bridge** sidebar panel.
+5. Choose **Add source** and give it a name. Choose **Never** or set a duration under **Mark unavailable if no update arrives for…**.
+6. Provide one example.
+   - **Build an example in the panel** or **Paste example JSON** lets you go straight to **Use these fields**. For a first test, try `{"temperature":21.4,"online":true}`.
+   - **Send a test from your app** gives you a temporary URL for checking connectivity and discovering fields. If the example is rejected, correct the JSON and resend. If the URL expires, start a new one.
+7. Select the values to expose. Try **Temperature** as a Sensor and **Online** as a Binary sensor. Groups and lists can be stored in a Sensor's `value` attribute. A scalar JSON body such as `7` appears as **Value**.
+8. Review the mappings and choose **Save source**. **Connect your sender** opens with an editable JSON example and PowerShell, curl, Node.js, and PHP code. Once Home Assistant registers the permanent endpoint, use **Copy with URL** and run the code from your sender's network. **Copy shareable code** uses the placeholder `WEBHOOK_URL`.
+9. Look for **Valid request received** and **Applied values to 2 of 2 entities**. Close the dialog to see the Temperature reading and Online state on the source card. You can also find them on the source's device in **Settings → Devices & services → HTTP Data Bridge**.
 
-The captured or pasted example payload is only kept while the setup flow is open. It is **not** saved in the source configuration. Live discovery uses a separate temporary webhook, which is removed when setup continues or is abandoned; it never replaces the source's permanent webhook ID.
+The temporary setup URL and permanent sender URL serve different purposes. Copying a URL or snippet does not send anything. Only a request received by the integration can confirm connectivity. A firewall, proxy, or Home Assistant rejection before the integration's handler runs can leave the panel waiting.
 
-### Build a test request
-
-The live-capture screen includes an optional helper for users who know what they want to send but do not want to hand-write the HTTP request.
-
-For simple payloads, add rows such as:
-
-| Name | Type | Example value |
-| --- | --- | --- |
-| `temperature` | Number | `21.5` |
-| `online` | Yes / No | Yes |
-| `status` | Text | `running` |
-
-HTTP Data Bridge previews the JSON and generates PowerShell, cURL, JavaScript, and PHP examples using the actual temporary setup URL. **Edit JSON directly** is available for nested objects, arrays, or other advanced examples.
-
-This helper does **not** define a schema or restrict later requests. It only makes it quicker to produce one representative POST. The same sender-example tool is available from each saved source using its permanent webhook URL.
+Sender examples use synthetic data by default. Configuration keeps the JSON shape and value types of mapped paths. You can explicitly use the example's actual values in the connection screen during setup. Older mappings may require checking inferred object keys, arrays, and types. Whole-group examples illustrate mapped children and can omit other members or distant array positions.
 
 ## Sensor state vs attribute storage
 
@@ -155,21 +139,23 @@ The `value` attribute is marked as **unrecorded** so Recorder does not duplicate
 
 HTTP Data Bridge adds an admin-only sidebar panel. It provides full source management and a compact view of configured sources, including:
 
-- add, edit, enable/disable, and delete source controls;
+- add, configure, enable or disable, and delete sources;
 - pasted-JSON or live-request mapping discovery;
 - a hierarchical mapping view using friendly **group/list** terminology instead of requiring JSON knowledge;
 - optional exact JSON paths/types under **Show technical details**;
-- whether each source is receiving data, stale, waiting, disabled, or unloaded;
-- the last received time and configured stale timeout;
+- the last accepted update and the latest observed request result, including a reason when a field is missing or incompatible;
+- **Edit entities** for names, known numeric units, and deliberate removal without taking another sample;
+- **Discover fields** for adding fields or testing a format. Review what will be added, kept, changed, or removed before saving. A field missing from the example is kept by default;
 - the currently selected/mapped values and their availability;
 - whether a sensor uses normal state storage or attribute storage;
 - whether the endpoint is local-only, a Nabu Casa cloudhook, or a normal Home Assistant webhook URL;
-- masked **Show / Copy** controls for the webhook URL, with visible copy confirmation;
-- **Sender examples** for generating ready-to-copy code against the permanent source URL.
+- **Connect your sender** for the permanent webhook URL, copy-ready code, and live request feedback.
 
 Large attribute-backed values are **not** transmitted on every panel refresh. The panel fetches them only when an administrator explicitly chooses **View value**.
 
 The panel only exposes values you deliberately mapped. Unselected fields from incoming payloads are not retained for the panel.
+
+Detailed request feedback covers the latest attempt while the source runtime is loaded. It stores a timestamp, match counts, and fixed reason codes in memory. The last accepted update and selected values still restore after restart. Applying a value may leave the Home Assistant entity state unchanged if the sender repeats the same value.
 
 ## Local and remote webhook URLs
 

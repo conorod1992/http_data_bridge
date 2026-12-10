@@ -194,4 +194,77 @@ jsonInput.value = '{"status":"ok"}';
 panel._change({ target: jsonInput });
 assert.equal(renderCount, 0, "leaving the JSON editor must not rerender the panel");
 
+for (const [kind, example, platform] of [
+  ["number", "7", "sensor"],
+  ["boolean", "true", "binary_sensor"],
+  ["string", "ready", "sensor"],
+]) {
+  const scalar = new Panel();
+  scalar._editor = scalar._newEditor();
+  const node = {
+    path: "", kind, preview: example, is_number: kind === "number", is_boolean: kind === "boolean",
+  };
+  scalar._editor.nodes = [node];
+  assert.match(scalar._mappingsStep(), />Value<\/b>/);
+  assert.doesNotMatch(scalar._mappingsStep(), /Advanced options|No values were found/);
+  const mapping = scalar._defaultMap(node);
+  assert.equal(mapping.name, "Value");
+  assert.equal(mapping.platform, platform);
+  assert.equal(mapping.store_in_attribute, false);
+}
+
+const source = {
+  source_id: "lesson", name: "Lessons", webhook_url: "https://example.test/WEBHOOK_PLACEHOLDER",
+  fields: [
+    { path: "/lesson/start", name: "Next lesson", platform: "sensor" },
+    { path: "/online", name: "Online", platform: "binary_sensor" },
+  ],
+};
+const edits = new Panel();
+edits._editor = edits._newEditor(source, "mappings");
+edits._editor.nodes = [{ path: "/online", kind: "string", preview: "yes" }];
+edits._primeMappings();
+assert.equal(edits._editor.mappings.size, 2, "sparse samples must retain existing mappings");
+assert.equal(edits._editor.mappings.get("/online").platform, "binary_sensor");
+assert.equal(edits._mappingError(), "", "an incompatible example does not invalidate a retained mapping");
+edits._editor.reviewBack = "mappings";
+assert.match(edits._reviewStep(), /Missing from this example/);
+assert.match(edits._reviewStep(), /Incompatible example/);
+edits._editor.mappings.delete("/online");
+assert.match(edits._reviewStep(), /Remove<\/b>/);
+
+const generated = {
+  ...source, enabled: true, endpoint_ready: true,
+  example: { body: { lesson: { start: "example" } } },
+};
+edits._openSender(generated);
+assert.equal(edits._sender.builder.generated, true);
+const shareable = edits._builderCode(edits._sender.builder, "WEBHOOK_URL");
+assert.match(shareable.code, /"start": "example"/);
+assert.doesNotMatch(shareable.code, /Next lesson|WEBHOOK_PLACEHOLDER/);
+assert.match(edits._builderCode(edits._sender.builder, generated.webhook_url).code, /WEBHOOK_PLACEHOLDER/);
+edits._openSender({ ...generated, example: { body: null, inferred: true } });
+assert.equal(edits._sender.builder.json, "null");
+assert.match(edits._senderModal(), /shapes or types were inferred/);
+
+const write = new Panel();
+write._hass = {};
+write._editor = write._newEditor(source, "settings");
+write._data = { sources: [source] };
+const requests = [];
+write._ws = async (type) => {
+  requests.push(type);
+  if (type === "source/save") return { source_id: source.source_id, created: false, example: generated.example };
+  if (type === "sources") return { sources: requests.includes("source/delete") ? [] : [generated] };
+};
+await write._save();
+assert.deepEqual(requests, ["source/save", "sources"]);
+assert.equal(write._data.sources[0].endpoint_ready, true);
+assert.equal(write._notice, "Changes saved.");
+write._delete = source;
+await write._deleteSource();
+assert.deepEqual(requests, ["source/save", "sources", "source/delete", "sources"]);
+assert.deepEqual(write._data.sources, []);
+assert.equal(write._notice, "Source deleted.");
+
 console.log("HTTP Data Bridge panel helper tests passed");

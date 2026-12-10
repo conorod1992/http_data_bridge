@@ -31,7 +31,7 @@ from .const import (
     STORAGE_VERSION,
     SUBENTRY_TYPE_SOURCE,
 )
-from .helpers import JsonValue, get_by_pointer
+from .helpers import JsonValue, get_by_pointer, mapping_value_problem
 from .webhooks import (
     async_delete_cloudhook,
     async_handle_payload_request,
@@ -168,9 +168,13 @@ class HttpDataBridgeRuntime:
         self.hass = hass
         self.entry = entry
         self.subentry = subentry
+        # HA mutates ConfigSubentry in place before scheduling a reload. The
+        # registered handler and its entities must use the same configuration.
+        self.config = subentry.data
         self.source_id = str(subentry.data[CONF_SOURCE_ID])
         self.values: dict[str, JsonValue] = {}
         self.last_received: datetime | None = None
+        self.last_request: dict[str, Any] | None = None
         self.cloudhook_url = (
             str(subentry.data[CONF_CLOUDHOOK_URL])
             if subentry.data.get(CONF_CLOUDHOOK_URL)
@@ -185,22 +189,22 @@ class HttpDataBridgeRuntime:
     @property
     def enabled(self) -> bool:
         """Return whether this source should accept pushes."""
-        return bool(self.subentry.data.get(CONF_ENABLED, True))
+        return bool(self.config.get(CONF_ENABLED, True))
 
     @property
     def webhook_id(self) -> str:
         """Return the stable secret webhook id."""
-        return str(self.subentry.data[CONF_WEBHOOK_ID])
+        return str(self.config[CONF_WEBHOOK_ID])
 
     @property
     def local_only(self) -> bool:
         """Return whether the webhook only accepts local requests."""
-        return bool(self.subentry.data.get(CONF_LOCAL_ONLY, False))
+        return bool(self.config.get(CONF_LOCAL_ONLY, False))
 
     @property
     def stale_after(self) -> int:
         """Return stale timeout in seconds; zero disables expiry."""
-        value = self.subentry.data.get(CONF_STALE_AFTER, 0)
+        value = self.config.get(CONF_STALE_AFTER, 0)
         try:
             return max(0, int(value))
         except (TypeError, ValueError):
@@ -226,7 +230,7 @@ class HttpDataBridgeRuntime:
             return
 
         configured_paths = {
-            str(field[FIELD_PATH]) for field in self.subentry.data.get(CONF_FIELDS, [])
+            str(field[FIELD_PATH]) for field in self.config.get(CONF_FIELDS, [])
         }
 
         stored_values = stored.get("values")
@@ -251,12 +255,18 @@ class HttpDataBridgeRuntime:
     async def async_accept_payload(self, payload: JsonValue) -> None:
         """Extract configured values from a new payload and persist only those."""
         new_values: dict[str, JsonValue] = {}
-        for field in self.subentry.data.get(CONF_FIELDS, []):
+        fields = self.config.get(CONF_FIELDS, [])
+        unmatched: dict[str, str] = {}
+        for index, field in enumerate(fields):
             path = str(field[FIELD_PATH])
             try:
                 value = get_by_pointer(payload, path)
             except KeyError:
+                unmatched[str(index)] = "missing"
                 continue
+
+            if problem := mapping_value_problem(field, value):
+                unmatched[str(index)] = problem
 
             if isinstance(value, (dict, list)) and not bool(
                 field.get(FIELD_STORE_IN_ATTRIBUTE, False)
@@ -266,9 +276,24 @@ class HttpDataBridgeRuntime:
 
         self.values = new_values
         self.last_received = dt_util.utcnow()
+        self.last_request = {
+            "at": self.last_received.isoformat(),
+            "result": "partial" if unmatched else "applied",
+            "applied": len(fields) - len(unmatched),
+            "total": len(fields),
+            "unmatched": unmatched,
+        }
         self._store.async_delay_save(self._storage_payload, STORAGE_SAVE_DELAY)
         self._schedule_stale_timer()
         self._notify_listeners()
+
+    def record_rejection(self, reason: str) -> None:
+        """Record only the timing and fixed validation reason of a rejection."""
+        self.last_request = {
+            "at": dt_util.utcnow().isoformat(),
+            "result": "rejected",
+            "reason": reason,
+        }
 
     def _storage_payload(self) -> dict[str, Any]:
         """Return the minimal data persisted for this source."""

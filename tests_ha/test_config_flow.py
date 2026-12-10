@@ -567,13 +567,18 @@ async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
             result["flow_id"], user_input={CONF_FIELDS: ["/new_value"]}
         )
         result = await _configure_normal_sensor(hass, result, name="New value")
+        review = result["description_placeholders"]["mapping_review"]
+        assert "Add New value" in review
+        assert "Keep Temperature (missing from this example)" in review
         result = await hass.config_entries.subentries.async_configure(
             result["flow_id"], user_input={}
         )
 
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
-    assert updated.data[CONF_FIELDS][0][FIELD_PATH] == "/new_value"
+    assert {field[FIELD_PATH] for field in updated.data[CONF_FIELDS]} == {
+        "/temperature", "/online", "/new_value",
+    }
 
 
 async def test_invalid_pasted_samples_are_recoverable(

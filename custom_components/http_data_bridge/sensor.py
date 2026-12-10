@@ -36,7 +36,7 @@ async def async_setup_entry(
     for runtime in manager.sources.values():
         fields = [
             field
-            for field in runtime.subentry.data.get(CONF_FIELDS, [])
+            for field in runtime.config.get(CONF_FIELDS, [])
             if field.get(FIELD_PLATFORM) == PLATFORM_SENSOR
         ]
         entities: list[SensorEntity] = [

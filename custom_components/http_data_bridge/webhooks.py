@@ -153,6 +153,7 @@ async def async_handle_payload_request(runtime: Any, request: Request) -> Respon
     try:
         payload = await async_read_json_payload(request)
     except PayloadValidationError as err:
+        runtime.record_rejection(err.error)
         return payload_error_response(err)
 
     await runtime.async_accept_payload(payload)
