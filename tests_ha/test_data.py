@@ -42,7 +42,7 @@ async def test_manager_setup_rolls_back_earlier_sources_if_later_source_fails(
     entry_factory,
 ) -> None:
     """A partial parent setup must not leave already registered webhooks behind."""
-    entry = entry_factory(local_only=True)
+    entry = entry_factory()
     first = entry.subentries["test-source-subentry"]
     second_data = dict(first.data)
     second_data.update(

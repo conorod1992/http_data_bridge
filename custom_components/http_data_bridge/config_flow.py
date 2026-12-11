@@ -163,17 +163,6 @@ def _storage_guidance(value: JsonValue) -> str:
     )
 
 
-async def _async_cleanup_previous_cloudhook(
-    hass: HomeAssistant,
-    data: dict[str, Any],
-    webhook_id: str,
-    cloudhook_url: str,
-) -> None:
-    """Delete an obsolete cloudhook or retain a durable retry marker."""
-    if not await async_delete_cloudhook(hass, webhook_id):
-        data[CONF_CLOUDHOOK_URL] = cloudhook_url
-
-
 class HttpDataBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Create the single HTTP Data Bridge parent entry."""
 
@@ -770,6 +759,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Create or update the source subentry."""
         await self._async_cleanup_capture()
 
+        subentry = None
         if self._reconfiguring:
             subentry = self._get_reconfigure_subentry()
             if self._source_revision != source_revision(subentry.title, subentry.data):
@@ -787,36 +777,22 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         }
         if shapes:
             data[CONF_FIELD_SHAPES] = shapes
-        if self._cloudhook_url and not self._local_only:
-            data[CONF_CLOUDHOOK_URL] = self._cloudhook_url
 
-        if self._reconfiguring:
-            entry = self._get_entry()
-            old_subentry = self._get_reconfigure_subentry()
-
-            if self._local_only and (
-                old_cloudhook := old_subentry.data.get(CONF_CLOUDHOOK_URL)
-            ):
-                # Stop relying on the cloudhook immediately. If Home Assistant
-                # Cloud is temporarily unavailable, retain the URL only as a
-                # durable cleanup marker so manager setup can retry later.
-                await _async_cleanup_previous_cloudhook(
-                    self.hass,
-                    data,
-                    self._webhook_id,
-                    str(old_cloudhook),
-                )
-
-            if self._source_revision != source_revision(old_subentry.title, old_subentry.data):
-                return self.async_abort(reason="source_changed")
+        if subentry is not None:
+            # Keep current Cloud metadata through the commit. The runtime
+            # decides whether to reuse the URL or clean it up after the reload.
+            if cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL):
+                data[CONF_CLOUDHOOK_URL] = cloudhook_url
             self._committed = True
             return self.async_update_and_abort(
-                entry,
-                old_subentry,
+                self._get_entry(),
+                subentry,
                 title=self._source_name,
                 data=data,
             )
 
+        if self._cloudhook_url and not self._local_only:
+            data[CONF_CLOUDHOOK_URL] = self._cloudhook_url
         self._committed = True
         return self.async_create_entry(title=self._source_name, data=data)
 

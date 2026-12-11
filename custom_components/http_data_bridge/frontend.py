@@ -14,7 +14,6 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSu
 from homeassistant.core import HomeAssistant, callback
 
 from .const import (
-    CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
     CONF_FIELDS,
@@ -48,14 +47,6 @@ _PANEL_FILE = "http-data-bridge-panel.js"
 # Home Assistant process a distinct URL so a HACS/custom-component update cannot
 # leave the management panel running an older JavaScript module after restart.
 _PANEL_CACHE_TOKEN = uuid4().hex
-
-
-def _runtime_matches(
-    runtime: HttpDataBridgeRuntime, subentry: ConfigSubentry
-) -> bool:
-    """Compare settings that affect the registered endpoint and its entities."""
-    keys = (runtime.config.keys() | subentry.data.keys()) - {CONF_CLOUDHOOK_URL}
-    return all(runtime.config.get(key) == subentry.data.get(key) for key in keys)
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
@@ -153,7 +144,7 @@ async def _source_snapshot(
         runtime = manager.sources.get(subentry.subentry_id)
     if (
         entry.state is not ConfigEntryState.LOADED
-        or (runtime and not _runtime_matches(runtime, subentry))
+        or (runtime and not runtime.matches_subentry(subentry))
     ):
         runtime = None
 

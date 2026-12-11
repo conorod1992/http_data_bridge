@@ -200,6 +200,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The component may have been loaded only to present the initial config flow,
     # before a parent entry existed. Register the panel now that setup succeeded.
     await async_register_frontend(hass)
+    if not manager.matches_configured_sources():
+        # An edit during setup may have landed before the listener was attached.
+        hass.config_entries.async_schedule_reload(entry.entry_id)
     return True
 
 
