@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from homeassistant.components import webhook
+from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 
 from custom_components.http_data_bridge.const import (
     CONF_CLOUDHOOK_URL,
@@ -15,12 +19,15 @@ from custom_components.http_data_bridge.const import (
     CONF_FIELDS,
     CONF_LOCAL_ONLY,
     CONF_SAMPLE_METHOD,
+    CONF_SOURCE_ID,
     CONF_SOURCE_NAME,
     CONF_STALE_AFTER,
     CONF_WEBHOOK_ID,
     DOMAIN,
     FIELD_NAME,
     SAMPLE_METHOD_KEEP,
+    STORAGE_VERSION,
+    SUBENTRY_TYPE_SOURCE,
 )
 from custom_components.http_data_bridge.data import HttpDataBridgeManager
 from custom_components.http_data_bridge.webhooks import (
@@ -257,13 +264,16 @@ async def test_runtime_cloud_operation_keeps_settings_edited_while_awaiting(
     assert not entry.runtime_data.sources[source.subentry_id].webhook_registered
 
 
-async def test_runtime_reconciles_cloud_creation_when_the_source_becomes_local(
-    hass: HomeAssistant, entry_factory,
+@pytest.mark.parametrize("removed", [False, True])
+async def test_runtime_reconciles_cloud_creation_when_the_source_changes(
+    hass: HomeAssistant, hass_storage, entry_factory, removed: bool,
 ) -> None:
-    """Track and remove a newly created Cloud hook when local-only wins."""
+    """Track and remove a newly created hook when the source becomes local or is deleted."""
     hass.config.components.add("cloud")
     entry = entry_factory()
     source = entry.subentries["test-source-subentry"]
+    store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.test-source-id")
+    await store.async_save({"values": {"/temperature": 21}, "last_received": None})
     cloud = _fake_cloud()
     creating, finish_create = asyncio.Event(), asyncio.Event()
 
@@ -277,19 +287,87 @@ async def test_runtime_reconciles_cloud_creation_when_the_source_becomes_local(
         setup = asyncio.create_task(hass.config_entries.async_setup(entry.entry_id))
         try:
             await asyncio.wait_for(creating.wait(), timeout=5)
-            hass.config_entries.async_update_subentry(
-                entry, source, data={**source.data, CONF_LOCAL_ONLY: True},
-            )
+            if removed:
+                assert hass.config_entries.async_remove_subentry(entry, source.subentry_id)
+            else:
+                hass.config_entries.async_update_subentry(
+                    entry, source, data={**source.data, CONF_LOCAL_ONLY: True},
+                )
         finally:
             finish_create.set()
             assert await setup
         await hass.async_block_till_done()
 
-    assert source.data[CONF_LOCAL_ONLY] is True
     assert CONF_CLOUDHOOK_URL not in source.data
-    runtime = entry.runtime_data.sources[source.subentry_id]
-    assert runtime.webhook_registered and runtime.local_only
     cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "test-http-data-bridge-webhook")
+    if removed:
+        assert store.key not in hass_storage
+        assert source.subentry_id not in entry.runtime_data.sources
+    else:
+        assert source.data[CONF_LOCAL_ONLY] is True
+        runtime = entry.runtime_data.sources[source.subentry_id]
+        assert runtime.webhook_registered and runtime.local_only
+
+
+@pytest.mark.parametrize("setup_fails", [False, True])
+async def test_source_deleted_during_another_sources_cloud_setup_is_cleaned(
+    hass: HomeAssistant, hass_storage, entry_factory, setup_fails: bool,
+) -> None:
+    """Clean up a deleted source even when setup never builds its runtime."""
+    hass.config.components.add("cloud")
+    entry = entry_factory()
+    waiting_source = entry.subentries["test-source-subentry"]
+    removed_source = ConfigSubentry(
+        data=MappingProxyType({
+            **waiting_source.data,
+            CONF_SOURCE_ID: "removed-source",
+            CONF_WEBHOOK_ID: "REMOVED_WEBHOOK_PLACEHOLDER",
+            CONF_CLOUDHOOK_URL: "https://hooks.example/REMOVED_PLACEHOLDER",
+        }),
+        subentry_type=SUBENTRY_TYPE_SOURCE,
+        title="Removed source",
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(entry, removed_source)
+    store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.removed-source")
+    await store.async_save({"values": {"/temperature": 21}, "last_received": None})
+    assert store.key in hass_storage
+
+    creating, resume = asyncio.Event(), asyncio.Event()
+    cloud = _fake_cloud(cloudhook_url="https://hooks.example/WAITING_PLACEHOLDER")
+    cloud.CloudNotAvailable = ConnectionError
+
+    async def create(_hass, _webhook_id):
+        creating.set()
+        await resume.wait()
+        if setup_fails:
+            raise RuntimeError("Simulated unexpected Cloud setup failure")
+        return "https://hooks.example/WAITING_PLACEHOLDER"
+
+    cloud.async_get_or_create_cloudhook.side_effect = create
+    with (
+        patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud),
+        patch("custom_components.http_data_bridge.data.webhook.async_register", wraps=webhook.async_register) as register,
+    ):
+        setup = asyncio.create_task(hass.config_entries.async_setup(entry.entry_id))
+        try:
+            await asyncio.wait_for(creating.wait(), timeout=5)
+            assert hass.config_entries.async_remove_subentry(entry, removed_source.subentry_id)
+        finally:
+            resume.set()
+            was_loaded = await setup
+        assert was_loaded is not setup_fails
+        await hass.async_block_till_done()
+
+        assert (store.key in hass_storage, cloud.async_delete_cloudhook.await_count) == (False, 1)
+        cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "REMOVED_WEBHOOK_PLACEHOLDER")
+        assert all(call.args[3] != "REMOVED_WEBHOOK_PLACEHOLDER" for call in register.call_args_list)
+
+        if not setup_fails:
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+            assert store.key not in hass_storage
+            cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "REMOVED_WEBHOOK_PLACEHOLDER")
 
 
 async def test_already_absent_cloudhook_counts_as_successful_cleanup(
