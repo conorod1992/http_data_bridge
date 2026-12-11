@@ -525,6 +525,32 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     assert updated.data[CONF_LOCAL_ONLY] is True
 
 
+async def test_native_confirmation_rejects_stale_source_settings(
+    hass: HomeAssistant, entry_factory,
+) -> None:
+    parent = entry_factory(local_only=True)
+    source = parent.subentries["test-source-subentry"]
+    result = await parent.start_subentry_reconfigure_flow(hass, source.subentry_id)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        user_input={
+            CONF_SOURCE_NAME: "Pending name",
+            CONF_SAMPLE_METHOD: SAMPLE_METHOD_KEEP,
+            CONF_STALE_AFTER: 300,
+            CONF_LOCAL_ONLY: True,
+            CONF_ENABLED: True,
+        },
+    )
+    assert result["step_id"] == "confirm_existing"
+    hass.config_entries.async_update_subentry(
+        parent, source, title="Current source", data={**source.data, CONF_STALE_AFTER: 90},
+    )
+    result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "source_changed"
+    assert source.title == "Current source" and source.data[CONF_STALE_AFTER] == 90
+
+
 async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
     hass: HomeAssistant,
     hass_client,

@@ -60,6 +60,7 @@ from .helpers import (
     parse_json,
     pointer_to_label,
     sample_display,
+    source_revision,
     suggested_name,
 )
 from .webhooks import (
@@ -230,6 +231,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self._field_index = 0
         self._pending_field: dict[str, Any] | None = None
         self._reconfiguring = False
+        self._source_revision: str | None = None
         self._created_cloudhook = False
         self._committed = False
 
@@ -282,6 +284,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         if not self._source_id:
             self._source_id = str(subentry.data[CONF_SOURCE_ID])
+            self._source_revision = source_revision(subentry.title, subentry.data)
             self._webhook_id = str(subentry.data[CONF_WEBHOOK_ID])
             cloudhook = subentry.data.get(CONF_CLOUDHOOK_URL)
             self._cloudhook_url = str(cloudhook) if cloudhook else None
@@ -640,9 +643,10 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 "php_example": self._php_example(url, payload),
                 "mapping_review": self._mapping_review(),
                 "example_note": (
-                    "Check the inferred keys and types, group contents, and array positions against your sender."
-                    if any(example[key] for key in ("inferred", "illustrative", "omitted"))
-                    else ""
+                    "No single example can match all configured shapes. Check the conflicting paths in the panel."
+                    if example.get("conflicts")
+                    else "Check the inferred keys and types, group contents, and array positions against your sender."
+                    if any(example[key] for key in ("inferred", "illustrative", "omitted")) else ""
                 ),
             },
         )
@@ -766,6 +770,11 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Create or update the source subentry."""
         await self._async_cleanup_capture()
 
+        if self._reconfiguring:
+            subentry = self._get_reconfigure_subentry()
+            if self._source_revision != source_revision(subentry.title, subentry.data):
+                return self.async_abort(reason="source_changed")
+
         fields, shapes = self._mappings_for_save()
         data: dict[str, Any] = {
             CONF_SOURCE_NAME: self._source_name,
@@ -798,6 +807,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     str(old_cloudhook),
                 )
 
+            if self._source_revision != source_revision(old_subentry.title, old_subentry.data):
+                return self.async_abort(reason="source_changed")
             self._committed = True
             return self.async_update_and_abort(
                 entry,

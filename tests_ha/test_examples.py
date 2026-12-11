@@ -9,7 +9,8 @@ from custom_components.http_data_bridge.const import (
     PLATFORM_BINARY_SENSOR,
     PLATFORM_SENSOR,
 )
-from custom_components.http_data_bridge.examples import field_shape, sender_example
+from custom_components.http_data_bridge.examples import field_shape, mapped_sample_json, sender_example
+from custom_components.http_data_bridge.helpers import parse_json
 
 
 @pytest.mark.parametrize(
@@ -56,3 +57,25 @@ def test_legacy_and_sparse_sender_examples_are_bounded_and_labelled() -> None:
         "body": {"items": [None, None, None, 21.5]},
         "inferred": False, "illustrative": False, "omitted": True,
     }
+
+
+def test_sparse_slots_and_explicit_null_are_distinct() -> None:
+    shapes = {
+        "/list/10": ["object", "array", "number"],
+        "/list/2": ["object", "array", "boolean"],
+        "/list/3": ["object", "array", "null"],
+        "/list/1/name": ["object", "array", "object", "string"],
+        "/list/3/name": ["object", "array", "object", "string"],
+    }
+    fields = [{FIELD_PATH: path} for path in shapes]
+    example = sender_example(fields, shapes)
+    assert example == sender_example(list(reversed(fields)), shapes)
+    assert example["body"] == {"list": [None, {"name": "example"}, True, *([None] * 7), 21.5]}
+    assert example["conflicts"] == ["/list/3/name"]
+
+
+def test_explicit_whole_message_preserves_sample_and_exact_numbers() -> None:
+    sample = parse_json('{"id":9007199254740993,"group":[-0,1.2300000000000000001]}', preserve_numbers=True)
+    whole = {FIELD_PATH: "", FIELD_PLATFORM: PLATFORM_SENSOR, FIELD_STORE_IN_ATTRIBUTE: True}
+    child = {FIELD_PATH: "/group/1", FIELD_PLATFORM: PLATFORM_SENSOR}
+    assert mapped_sample_json(sample, [child, whole]) == '{"id":9007199254740993,"group":[-0,1.2300000000000000001]}'

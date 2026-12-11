@@ -105,7 +105,7 @@ Copy `custom_components/http_data_bridge` into `/config/custom_components/http_d
 
 The temporary setup URL and permanent sender URL serve different purposes. Copying a URL or snippet does not send anything. Only a request received by the integration can confirm connectivity. A firewall, proxy, or Home Assistant rejection before the integration's handler runs can leave the panel waiting.
 
-Sender examples use synthetic data by default. Configuration keeps the JSON shape and value types of mapped paths. You can explicitly use the example's actual values in the connection screen during setup. Older mappings may require checking inferred object keys, arrays, and types. Whole-group examples illustrate mapped children and can omit other members or distant array positions.
+Sender examples use synthetic data by default. Configuration keeps the JSON shape and value types of mapped paths. If you opt into setup values, the private working example includes only the selected paths. Selecting a whole group or message includes its contents. **Copy shareable code** always uses synthetic data and `WEBHOOK_URL`. **Copy with URL** uses the working JSON and the private endpoint. Older mappings may require checking inferred object keys, arrays, and types. The panel flags conflicting shapes that a single synthetic example cannot represent.
 
 ## Sensor state vs attribute storage
 
@@ -146,6 +146,7 @@ HTTP Data Bridge adds an admin-only sidebar panel. It provides full source manag
 - the last accepted update and the latest observed request result, including a reason when a field is missing or incompatible;
 - **Edit entities** for names, known numeric units, and deliberate removal without taking another sample;
 - **Discover fields** for adding fields or testing a format. Review what will be added, kept, changed, or removed before saving. A field missing from the example is kept by default;
+- **Review against latest** if another session saves the source first. Keep pending additions and edits that can still be applied, then review the current configuration before saving;
 - the currently selected/mapped values and their availability;
 - whether a sensor uses normal state storage or attribute storage;
 - whether the endpoint is local-only, a Nabu Casa cloudhook, or a normal Home Assistant webhook URL;

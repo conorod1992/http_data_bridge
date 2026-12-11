@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .const import (
@@ -9,12 +10,22 @@ from .const import (
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
+    MAX_PAYLOAD_BYTES,
     PLATFORM_BINARY_SENSOR,
 )
-from .helpers import JsonValue, get_by_pointer, json_kind, pointer_parts
+from .helpers import (
+    JsonValue,
+    SampleFloat,
+    SampleInt,
+    get_by_pointer,
+    json_kind,
+    mapping_value_problem,
+    pointer_parts,
+)
 
 _MAX_ARRAY_INDEX = 31
 _EXAMPLE_BUDGET = 8192
+_EMPTY_SLOT = object()
 _SYNTHETIC: dict[str, JsonValue] = {
     "number": 21.5,
     "boolean": True,
@@ -42,17 +53,17 @@ def _legacy_kind(field: dict[str, Any], has_children: bool) -> str:
     return "string"
 
 
-def _insert(root: list[JsonValue], parts: list[str], kinds: list[str]) -> bool:
+def _insert(root: list[Any], parts: list[str], kinds: list[str]) -> bool:
     """Merge a compatible path, allowing group and child mappings to overlap."""
-    parent: list[JsonValue] | dict[str, JsonValue] = root
+    parent = root
     for key, kind in zip(["0", *parts], kinds, strict=True):
         if isinstance(parent, list):
             index = int(key)
-            parent.extend([None] * max(0, index + 1 - len(parent)))
+            parent.extend([_EMPTY_SLOT] * max(0, index + 1 - len(parent)))
             current = parent[index]
         else:
-            current = parent.get(key)
-        if current is None:
+            current = parent.get(key, _EMPTY_SLOT)
+        if current is _EMPTY_SLOT:
             current = {} if kind == "object" else [] if kind == "array" else _SYNTHETIC[kind]
             if isinstance(parent, list):
                 parent[index] = current
@@ -64,12 +75,22 @@ def _insert(root: list[JsonValue], parts: list[str], kinds: list[str]) -> bool:
     return True
 
 
+def _fill_sparse_slots(value: Any) -> JsonValue:
+    """Turn unassigned array slots into JSON null after all mappings are added."""
+    if isinstance(value, list):
+        return [_fill_sparse_slots(child) for child in value]
+    if isinstance(value, dict):
+        return {key: _fill_sparse_slots(child) for key, child in value.items()}
+    return None if value is _EMPTY_SLOT else value
+
+
 def sender_example(
     fields: list[dict[str, Any]], shapes: dict[str, list[str]]
 ) -> dict[str, Any]:
     """Produce a bounded editable example and describe its assumptions."""
-    root: list[JsonValue] = []
+    root: list[Any] = []
     inferred = illustrative = omitted = False
+    conflicts: list[str] = []
     paths = sorted(field[FIELD_PATH] for field in fields)
     next_path = dict(zip(paths, [*paths[1:], ""]))
     remaining = _EXAMPLE_BUDGET
@@ -96,14 +117,77 @@ def sender_example(
                     cost = remaining + 1
                     break
                 cost += int(key) * (8 + 2 * len(parts))
-        if cost > remaining or not _insert(root, parts, kinds):
+        if cost > remaining:
             omitted = True
             continue
         remaining -= cost
+        if not _insert(root, parts, kinds):
+            conflicts.append(path)
 
     return {
-        "body": root[0] if root else {},
+        "body": _fill_sparse_slots(root[0]) if root else {},
         "inferred": inferred,
         "illustrative": illustrative,
         "omitted": omitted,
+        **({"conflicts": conflicts} if conflicts else {}),
     }
+
+
+def _project_sample(sample: JsonValue, selection: dict[str, Any] | None) -> JsonValue:
+    if selection is None:
+        return sample
+    if isinstance(sample, list):
+        selected: list[JsonValue] = [None] * (max(map(int, selection)) + 1)
+        for key, children in selection.items():
+            index = int(key)
+            selected[index] = _project_sample(sample[index], children)
+        return selected
+    assert isinstance(sample, dict)
+    return {
+        key: _project_sample(sample[key], children)
+        for key, children in selection.items()
+    }
+
+
+def _sample_json(value: JsonValue) -> str:
+    """Encode a projected sample without converting its number literals."""
+    if isinstance(value, (SampleInt, SampleFloat)):
+        return value.literal
+    if isinstance(value, list):
+        return "[" + ",".join(_sample_json(child) for child in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{json.dumps(key)}:{_sample_json(child)}" for key, child in value.items()
+        ) + "}"
+    return json.dumps(value)
+
+
+def mapped_sample_json(sample: JsonValue, fields: list[dict[str, Any]]) -> str | None:
+    """Return exact JSON text for the selected paths in a temporary setup sample."""
+    selection: dict[str, Any] | None = {}
+    for field in sorted(fields, key=lambda field: field[FIELD_PATH]):
+        path = field[FIELD_PATH]
+        try:
+            value = get_by_pointer(sample, path)
+        except KeyError:
+            continue
+        if mapping_value_problem(field, value):
+            continue
+        if not path:
+            selection = None
+            break
+        *parents, key = pointer_parts(path)
+        branch = selection
+        for parent in parents:
+            branch = branch.setdefault(parent, {})
+            if branch is None:
+                break
+        if branch is not None:
+            branch[key] = None
+
+    if selection == {}:
+        return None
+    result = _sample_json(_project_sample(sample, selection))
+    # Array padding and escaped strings can make a projection larger than the
+    # original request. Fall back to the synthetic example if it cannot be sent.
+    return result if len(result) <= MAX_PAYLOAD_BYTES else None

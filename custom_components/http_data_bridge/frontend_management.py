@@ -39,7 +39,7 @@ from .const import (
     PLATFORM_SENSOR,
     SUBENTRY_TYPE_SOURCE,
 )
-from .examples import field_shape, sender_example
+from .examples import field_shape, mapped_sample_json, sender_example
 from .helpers import (
     JsonValue,
     get_by_pointer,
@@ -50,6 +50,7 @@ from .helpers import (
     parse_json,
     pointer_to_label,
     sample_display,
+    source_revision,
     suggested_name,
 )
 from .webhooks import (
@@ -63,6 +64,7 @@ from .webhooks import (
 _DRAFTS_KEY = "frontend_management_drafts"
 _DRAFT_TTL_SECONDS = 15 * 60
 _UNSET = object()
+_SOURCE_CHANGED = "This source changed in another session. Review your edits against the current configuration."
 
 
 @dataclass
@@ -319,7 +321,7 @@ async def _capture_handler(
         return json_response({"ok": False, "error": "capture_expired"}, status=410)
 
     try:
-        sample = await async_read_json_payload(request)
+        sample = await async_read_json_payload(request, preserve_numbers=True)
     except PayloadValidationError as err:
         if not draft.sample_available:
             draft.capture_error = err.error
@@ -355,7 +357,7 @@ async def websocket_prepare_sample(
         return
 
     try:
-        sample = parse_json(raw)
+        sample = parse_json(raw, preserve_numbers=True)
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         connection.send_error(msg["id"], "invalid_json", "Enter valid JSON")
         return
@@ -481,6 +483,7 @@ async def websocket_draft_cancel(
     {
         vol.Required("type"): f"{DOMAIN}/source/save",
         vol.Optional("source_id"): str,
+        vol.Optional("revision"): str,
         vol.Required("name"): str,
         vol.Required("enabled"): bool,
         vol.Required("local_only"): bool,
@@ -519,6 +522,10 @@ async def websocket_source_save(
     if source_id_arg and old_subentry is None:
         connection.send_error(msg["id"], "not_found", "Push source not found")
         return
+    expected_revision = msg.get("revision")
+    if old_subentry and expected_revision != source_revision(old_subentry.title, old_subentry.data):
+        connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+        return
 
     old_fields = list(old_subentry.data.get(CONF_FIELDS, [])) if old_subentry else []
     old_shapes = dict(old_subentry.data.get(CONF_FIELD_SHAPES, {})) if old_subentry else {}
@@ -547,6 +554,13 @@ async def websocket_source_save(
     enabled = bool(msg["enabled"])
     local_only = bool(msg["local_only"])
     created_cloudhook = False
+    sample_fields = {}
+    if draft is not None and msg["use_sample_values"]:
+        private_json = mapped_sample_json(draft.sample, fields)
+        sample_fields = (
+            {"sample_json": private_json} if private_json is not None
+            else {"sample_warning": "The selected setup values could not fit in a usable example. The working example uses synthetic values."}
+        )
 
     if old_subentry is None:
         source_id = uuid4().hex
@@ -598,6 +612,13 @@ async def websocket_source_save(
             webhook_url, _cloudhook_url, _created = await async_resolve_webhook_url(
                 hass, data, create_cloudhook=False
             )
+            # Compare immediately before the write, with no await in between.
+            if entry.subentries.get(old_subentry.subentry_id) is not old_subentry:
+                connection.send_error(msg["id"], "not_found", "Push source not found")
+                return
+            if expected_revision != source_revision(old_subentry.title, old_subentry.data):
+                connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+                return
             hass.config_entries.async_update_subentry(
                 entry,
                 old_subentry,
@@ -621,8 +642,9 @@ async def websocket_source_save(
             "source_id": source_id,
             "webhook_url": webhook_url,
             "created": old_subentry is None,
+            "revision": source_revision(name, data),
             "example": sender_example(fields, shapes),
-            **({"sample": draft.sample} if draft is not None and msg["use_sample_values"] else {}),
+            **sample_fields,
         },
     )
 

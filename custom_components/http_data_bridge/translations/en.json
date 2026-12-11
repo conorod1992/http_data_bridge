@@ -117,6 +117,7 @@
         "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state."
       },
       "abort": {
+        "source_changed": "This source changed in another session. Open its current configuration to review your edits.",
         "reconfigure_successful": "HTTP Data Bridge source was reconfigured successfully."
       }
     }

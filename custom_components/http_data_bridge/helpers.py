@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from hashlib import sha256
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from typing import Any
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 
 from .const import (
+    CONF_CLOUDHOOK_URL,
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
@@ -22,6 +24,31 @@ JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "Jso
 
 _CANONICAL_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _MAX_JSON_DEPTH = 128
+
+
+def source_revision(title: str, data: Mapping[str, Any]) -> str:
+    """Fingerprint source configuration independently of runtime and Cloud status."""
+    settings = {key: value for key, value in data.items() if key != CONF_CLOUDHOOK_URL}
+    encoded = json.dumps([title, settings], sort_keys=True, separators=(",", ":"))
+    return sha256(encoded.encode()).hexdigest()
+
+
+class SampleInt(int):
+    """A setup-only integer with its original JSON spelling."""
+
+    def __new__(cls, literal: str):
+        value = super().__new__(cls, literal)
+        value.literal = literal
+        return value
+
+
+class SampleFloat(float):
+    """A setup-only finite float with its original JSON spelling."""
+
+    def __new__(cls, literal: str):
+        value = super().__new__(cls, _parse_finite_float(literal))
+        value.literal = literal
+        return value
 
 
 def _reject_json_constant(value: str) -> None:
@@ -52,12 +79,13 @@ def _validate_json_depth(value: JsonValue) -> None:
             stack.extend((child, depth + 1) for child in current)
 
 
-def parse_json(raw: str) -> JsonValue:
+def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
     """Parse strict JSON into the scalar/container types supported by the bridge."""
     parsed: JsonValue = json.loads(
         raw,
         parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_float,
+        parse_int=SampleInt if preserve_numbers else int,
+        parse_float=SampleFloat if preserve_numbers else _parse_finite_float,
     )
     _validate_json_depth(parsed)
     return parsed

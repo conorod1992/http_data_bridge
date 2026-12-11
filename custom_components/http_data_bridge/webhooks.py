@@ -113,7 +113,9 @@ async def async_delete_cloudhook(hass: HomeAssistant, webhook_id: str) -> bool:
     return True
 
 
-async def async_read_json_payload(request: Any) -> JsonValue:
+async def async_read_json_payload(
+    request: Any, *, preserve_numbers: bool = False
+) -> JsonValue:
     """Read and strictly validate a bounded JSON webhook body.
 
     Home Assistant Cloud forwards cloudhooks through ``MockRequest`` rather than
@@ -138,7 +140,7 @@ async def async_read_json_payload(request: Any) -> JsonValue:
             )
 
     try:
-        return parse_json(raw.decode("utf-8"))
+        return parse_json(raw.decode("utf-8"), preserve_numbers=preserve_numbers)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as err:
         raise PayloadValidationError("invalid_json", HTTPStatus.BAD_REQUEST) from err
 

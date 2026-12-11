@@ -38,7 +38,7 @@ from .frontend_management import (
     async_cleanup_management_drafts,
     async_register_management_commands,
 )
-from .helpers import mapping_value_is_available, pointer_to_label
+from .helpers import mapping_value_is_available, pointer_to_label, source_revision
 from .webhooks import async_resolve_webhook_url
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
@@ -215,6 +215,7 @@ async def _source_snapshot(
     return {
         "subentry_id": subentry.subentry_id,
         "source_id": str(subentry.data.get(CONF_SOURCE_ID, "")),
+        "revision": source_revision(subentry.title, subentry.data),
         "name": subentry.title,
         "enabled": enabled,
         "local_only": local_only,

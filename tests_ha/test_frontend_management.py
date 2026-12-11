@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
+import json
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestClient
+import pytest
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -28,6 +32,7 @@ from custom_components.http_data_bridge.const import (
     PLATFORM_BINARY_SENSOR,
     PLATFORM_SENSOR,
 )
+from custom_components.http_data_bridge.webhooks import async_resolve_webhook_url
 
 
 async def _ws_call(ws_client, payload: dict) -> dict:
@@ -41,6 +46,214 @@ async def _webhook_ids(ws_client) -> set[str]:
     message = await _ws_call(ws_client, {"type": "webhook/list"})
     assert message["success"] is True
     return {str(item["webhook_id"]) for item in message["result"]}
+
+
+async def _snapshot(ws, source_id="test-source-id"):
+    result = await _ws_call(ws, {"type": f"{DOMAIN}/sources"})
+    assert result["success"]
+    return next(source for source in result["result"]["sources"] if source["source_id"] == source_id)
+
+
+async def _paste(ws, payload):
+    result = await _ws_call(ws, {
+        "type": f"{DOMAIN}/source/prepare_sample", "sample_payload": payload,
+    })
+    assert result["success"]
+    return result["result"]["draft_id"]
+
+
+def _mapping(path, name, platform=PLATFORM_SENSOR, **options):
+    return {FIELD_PATH: path, FIELD_NAME: name, FIELD_PLATFORM: platform, **options}
+
+
+def _save_message(source=None, **options):
+    return {
+        "type": f"{DOMAIN}/source/save",
+        "name": source["name"] if source else "Example source",
+        "enabled": source["enabled"] if source else True,
+        "local_only": source["local_only"] if source else True,
+        "stale_after": source["stale_after"] if source else 0,
+        "replace_mappings": False,
+        **({"source_id": source["source_id"], "revision": source["revision"]} if source else {}),
+        **options,
+    }
+
+
+async def test_two_admin_sessions_cannot_save_an_outdated_review(
+    hass: HomeAssistant, hass_client, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    session_a = await hass_ws_client(hass)
+    session_b = await hass_ws_client(hass)
+    initial = await _snapshot(session_a)
+    draft = await _paste(session_a, '{"temperature":21,"online":true,"new":8}')
+    addition = _mapping("/new", "New")
+    try:
+        # A reviewed adding /new and keeping both original entities.
+        stale = _save_message(initial, replace_mappings=True, draft_id=draft, fields=[
+            _mapping("/online", "Online", PLATFORM_BINARY_SENSOR),
+            _mapping("/temperature", "Temperature", unit="°C"),
+            addition,
+        ])
+        # B deliberately removes one mapping and changes another mapping and settings.
+        saved = await _ws_call(session_b, _save_message(
+            await _snapshot(session_b), name="Current source", stale_after=90,
+            remove_paths=["/online"], fields=[_mapping("/temperature", "Current temperature", unit="°C")],
+        ))
+        assert saved["success"]
+        response = await _ws_call(session_a, stale)
+        assert not response["success"]
+        assert response["error"]["code"] == "source_changed"
+        assert (await _ws_call(session_a, _save_message(initial)))["error"]["code"] == "source_changed"
+        await hass.async_block_till_done()
+        current = await _snapshot(session_a)
+        assert current["name"] == "Current source" and current["stale_after"] == 90
+        assert [(field["path"], field["name"]) for field in current["fields"]] == [
+            ("/temperature", "Current temperature"),
+        ]
+
+        # A can reuse the same draft after reviewing again. Live POSTs do not conflict.
+        client = await hass_client()
+        assert (await client.post(
+            "/api/webhook/test-http-data-bridge-webhook", json={"temperature": 22},
+        )).status == 200
+        assert (await _snapshot(session_a))["revision"] == current["revision"]
+        saved = await _ws_call(session_a, _save_message(
+            current, replace_mappings=True, draft_id=draft, fields=[addition],
+        ))
+        assert saved["success"]
+        await hass.async_block_till_done()
+        latest = await _snapshot(session_b)
+        assert latest["webhook_url"] == initial["webhook_url"]
+        assert [(field["path"], field["name"]) for field in latest["fields"]] == [
+            ("/temperature", "Current temperature"), ("/new", "New"),
+        ]
+    finally:
+        await _ws_call(session_a, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft})
+
+
+async def test_source_revision_is_checked_again_after_endpoint_lookup(
+    hass: HomeAssistant, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    session_a = await hass_ws_client(hass)
+    session_b = await hass_ws_client(hass)
+    initial = await _snapshot(session_a)
+    resolving = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def resolve(hass, data, **options):
+        if data.get(CONF_SOURCE_NAME) == "Session A":
+            resolving.set()
+            await resume.wait()
+        return await async_resolve_webhook_url(hass, data, **options)
+
+    with patch("custom_components.http_data_bridge.frontend_management.async_resolve_webhook_url", side_effect=resolve):
+        pending = asyncio.create_task(_ws_call(session_a, _save_message(initial, name="Session A")))
+        try:
+            await asyncio.wait_for(resolving.wait(), timeout=5)
+            saved = await _ws_call(session_b, _save_message(initial, name="Session B"))
+            assert saved["success"]
+        finally:
+            resume.set()
+        response = await pending
+        assert not response["success"] and response["error"]["code"] == "source_changed"
+    await hass.async_block_till_done()
+    assert (await _snapshot(session_a))["name"] == "Session B"
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_real_setup_example_projects_selected_paths_as_exact_json_text(
+    hass: HomeAssistant, hass_client, hass_ws_client, entry_factory, capture,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    raw = '{"temperature":21,"private_note":"NOT_FOR_SHARING","list":[0,{"id":9007199254740993,"other":"UNMAPPED"}],"group":{"decimal":1.234567890123456789,"label":"chosen group"}}'
+    if capture:
+        with patch("custom_components.http_data_bridge.frontend_management.webhook.async_generate_id", return_value="SETUP_PLACEHOLDER"):
+            prepared = await _ws_call(ws, {"type": f"{DOMAIN}/source/capture/start", "local_only": True})
+        draft = prepared["result"]["draft_id"]
+        client = await hass_client()
+        result = await client.post(urlsplit(prepared["result"]["capture_url"]).path, data=raw)
+        assert result.status == 200 and (await result.json())["captured"]
+    else:
+        draft = await _paste(ws, raw)
+    saved = await _ws_call(ws, _save_message(
+        replace_mappings=True, draft_id=draft, use_sample_values=True,
+        fields=[
+            _mapping("/temperature", "Temperature"),
+            _mapping("/list/1/id", "ID"),
+            _mapping("/group", "Group", store_in_attribute=True),
+        ],
+    ))
+    await hass.async_block_till_done()
+    assert saved["success"]
+    private = saved["result"]["sample_json"]
+    assert "9007199254740993" in private and "9007199254740992" not in private
+    assert "1.234567890123456789" in private
+    assert json.loads(private) == {
+        "temperature": 21, "list": [None, {"id": 9007199254740993}],
+        "group": {"decimal": 1.2345678901234567, "label": "chosen group"},
+    }
+    assert "NOT_FOR_SHARING" not in str(saved["result"]) and "UNMAPPED" not in str(saved["result"])
+    assert "chosen group" not in str(saved["result"]["example"])
+    assert all("chosen group" not in str(source.data) for source in entry.subentries.values())
+
+
+async def test_rediscovery_reports_null_shape_conflict_and_keeps_webhook_contract(
+    hass: HomeAssistant, hass_client, hass_ws_client, entry_factory,
+) -> None:
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    saved = await _ws_call(ws, _save_message(
+        replace_mappings=True, draft_id=await _paste(ws, '{"vehicle":null}'),
+        fields=[_mapping("/vehicle", "Vehicle")],
+    ))
+    assert saved["success"]
+    await hass.async_block_till_done()
+    async def current():
+        return await _snapshot(ws, saved["result"]["source_id"])
+
+    before = await current()
+    client = await hass_client()
+    url = urlsplit(before["webhook_url"]).path
+    registry = er.async_get(hass)
+    unique_id = f"{before['source_id']}:/vehicle"
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+    registry_id = registry.async_get(entity_id).id
+
+    result = await _ws_call(ws, _save_message(
+        before, replace_mappings=True,
+        draft_id=await _paste(ws, '{"vehicle":{"status":"ready"}}'),
+        fields=[_mapping("/vehicle", "Vehicle"), _mapping("/vehicle/status", "Status")],
+    ))
+    assert result["success"]
+    await hass.async_block_till_done()
+    after = await current()
+    example = after["example"]
+    assert example["body"] == {"vehicle": None}
+    assert example["conflicts"] == ["/vehicle/status"]
+    assert after["webhook_url"] == before["webhook_url"]
+    assert [field["path"] for field in after["fields"]] == ["/vehicle", "/vehicle/status"]
+    assert registry.async_get(entity_id).id == registry_id
+
+    response = await client.post(url, json=example["body"])
+    assert response.status == 200 and await response.json() == {"ok": True}
+    observed = (await current())["last_request"]
+    assert observed["applied"] == 1 and observed["unmatched"] == {"1": "missing"}
+    response = await client.post(url, json={"vehicle": {"status": "ready"}})
+    assert response.status == 200 and await response.json() == {"ok": True}
+    observed = (await current())["last_request"]
+    assert observed["applied"] == 1 and observed["unmatched"] == {"0": "structured_value"}
 
 
 async def test_sparse_rediscovery_and_everyday_edits_preserve_retained_entity_identity(
@@ -61,7 +274,7 @@ async def test_sparse_rediscovery_and_everyday_edits_preserve_retained_entity_id
     online = registry.async_get(online_id)
     save = {
         "type": f"{DOMAIN}/source/save", "source_id": "test-source-id", "name": "Test source",
-        "enabled": True, "local_only": True, "stale_after": 0,
+        "enabled": True, "local_only": True, "stale_after": 0, "revision": (await _snapshot(ws))["revision"],
     }
     draft = (await _ws_call(ws, {
         "type": f"{DOMAIN}/source/prepare_sample",
@@ -87,6 +300,7 @@ async def test_sparse_rediscovery_and_everyday_edits_preserve_retained_entity_id
     assert hass.states.get(temperature.entity_id).state == "19"
     assert hass.states.get(online.entity_id).state == "on"
 
+    save["revision"] = (await _snapshot(ws))["revision"]
     result = await _ws_call(ws, {
         **save, "replace_mappings": False, "remove_paths": ["/online"],
         "fields": [{FIELD_PATH: "/temperature", FIELD_NAME: "Room temperature", FIELD_PLATFORM: PLATFORM_SENSOR, FIELD_UNIT: "K"}],
@@ -101,6 +315,7 @@ async def test_sparse_rediscovery_and_everyday_edits_preserve_retained_entity_id
     draft = (await _ws_call(ws, {
         "type": f"{DOMAIN}/source/prepare_sample", "sample_payload": '{"temperature":true}',
     }))["result"]
+    save["revision"] = (await _snapshot(ws))["revision"]
     result = await _ws_call(ws, {
         **save, "replace_mappings": True, "draft_id": draft["draft_id"],
         "fields": [{FIELD_PATH: "/temperature", FIELD_NAME: "Warm", FIELD_PLATFORM: PLATFORM_BINARY_SENSOR}],
@@ -119,10 +334,11 @@ async def test_saved_settings_are_reported_before_the_endpoint_is_ready(
     await hass.async_block_till_done()
     ws = await hass_ws_client(hass)
     runtime = entry.runtime_data.sources["test-source-subentry"]
+    revision = (await _snapshot(ws))["revision"]
 
     with patch.object(hass.config_entries, "async_schedule_reload"):
         saved = await _ws_call(ws, {
-            "type": f"{DOMAIN}/source/save", "source_id": "test-source-id",
+            "type": f"{DOMAIN}/source/save", "source_id": "test-source-id", "revision": revision,
             "name": "Renamed source", "enabled": True, "local_only": True, "stale_after": 25,
             "replace_mappings": False,
         })
@@ -387,6 +603,7 @@ async def test_panel_edit_keep_mappings_preserves_source_and_webhook_identity(
         {
             "type": f"{DOMAIN}/source/save",
             "source_id": old_source_id,
+            "revision": (await _snapshot(ws_client))["revision"],
             "name": "Renamed from panel",
             "enabled": False,
             "local_only": True,
