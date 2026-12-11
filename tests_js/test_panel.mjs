@@ -78,7 +78,7 @@ assert.doesNotMatch(beforeGenerateHtml, /Ready-to-use code/);
 assert.doesNotMatch(beforeGenerateHtml, /JSON request preview/);
 
 assert.equal(panel._generateBuilder(blankBuilder), false);
-assert.equal(blankBuilder.generated, false);
+assert.equal(blankBuilder.generatedJson, null);
 assert.equal(blankBuilder.generationError, "Give every example value a name.");
 assert.match(panel._builderHtml(blankBuilder), /Give every example value a name/);
 
@@ -88,16 +88,14 @@ builder.rows = [
   { id: "2", name: "online", type: "boolean", value: "true" },
   { id: "3", name: "status", type: "text", value: "running" },
 ];
-assert.deepEqual(panel._builderPayload(builder), {
-  value: { temperature: 21.5, online: true, status: "running" },
-  error: "",
+assert.deepEqual(JSON.parse(panel._builderPayload(builder).json), {
+  temperature: 21.5, online: true, status: "running",
 });
-assert.equal(builder.generated, false);
+assert.equal(builder.generatedJson, null);
 assert.equal(panel._builderCode(builder).error, "Generate the request first.");
 
 assert.equal(panel._generateBuilder(builder), true);
-assert.equal(builder.generated, true);
-assert.deepEqual(builder.generatedValue, {
+assert.deepEqual(JSON.parse(builder.generatedJson), {
   temperature: 21.5,
   online: true,
   status: "running",
@@ -125,8 +123,7 @@ for (const [tab, expected] of Object.entries(codeExpectations)) {
 
 builder.rows[0].value = "23.0";
 panel._invalidateBuilder(builder);
-assert.equal(builder.generated, false);
-assert.equal(builder.generatedValue, null);
+assert.equal(builder.generatedJson, null);
 assert.equal(builder.generationError, "");
 assert.doesNotMatch(panel._builderHtml(builder), /Ready-to-use code/);
 assert.equal(panel._builderCode(builder).error, "Generate the request first.");
@@ -134,11 +131,11 @@ assert.equal(panel._builderCode(builder).error, "Generate the request first.");
 builder.mode = "json";
 builder.json = '{"nested":{"value":42},"items":[1,2]}';
 assert.deepEqual(panel._builderPayload(builder), {
-  value: { nested: { value: 42 }, items: [1, 2] },
+  json: builder.json,
   error: "",
 });
 assert.equal(panel._generateBuilder(builder), true);
-assert.deepEqual(builder.generatedValue, {
+assert.deepEqual(JSON.parse(builder.generatedJson), {
   nested: { value: 42 },
   items: [1, 2],
 });
@@ -170,7 +167,7 @@ panel._change({ target: nameInput });
 assert.equal(renderCount, 0, "leaving a builder text input must not rerender the panel");
 assert.equal(stableBuilder.rows[0].name, "state");
 
-let replacedRow = "";
+let replacedValue = "";
 const typeSelect = new HTMLSelectElement();
 typeSelect.dataset = {
   builder: stableBuilder.id,
@@ -179,19 +176,189 @@ typeSelect.dataset = {
 };
 typeSelect.value = "boolean";
 typeSelect.closest = () => ({
-  set outerHTML(value) {
-    replacedRow = value;
+  querySelector() {
+    return {
+      set outerHTML(value) { replacedValue = value; },
+    };
   },
 });
 panel._change({ target: typeSelect });
 assert.equal(renderCount, 0, "changing builder type must not rerender the panel");
 assert.equal(stableBuilder.rows[0].type, "boolean");
-assert.match(replacedRow, />Yes<\/option>/, "only the changed row should switch to a Yes/No control");
+assert.match(replacedValue, />Yes<\/option>/, "only the value control should switch to Yes/No");
+assert.doesNotMatch(replacedValue, /Value type/);
 
 const jsonInput = new HTMLTextAreaElement();
 jsonInput.dataset = { builder: stableBuilder.id, builderJson: "" };
 jsonInput.value = '{"status":"ok"}';
 panel._change({ target: jsonInput });
 assert.equal(renderCount, 0, "leaving the JSON editor must not rerender the panel");
+
+for (const [kind, example, platform] of [
+  ["number", "7", "sensor"],
+  ["boolean", "true", "binary_sensor"],
+  ["string", "ready", "sensor"],
+]) {
+  const scalar = new Panel();
+  scalar._editor = scalar._newEditor();
+  const node = {
+    path: "", kind, preview: example, is_number: kind === "number", is_boolean: kind === "boolean",
+  };
+  scalar._editor.nodes = [node];
+  assert.match(scalar._mappingsStep(), />Value<\/b>/);
+  assert.doesNotMatch(scalar._mappingsStep(), /Advanced options|No values were found/);
+  const mapping = scalar._defaultMap(node);
+  assert.equal(mapping.name, "Value");
+  assert.equal(mapping.platform, platform);
+  assert.equal(mapping.store_in_attribute, false);
+}
+
+const source = {
+  source_id: "lesson", name: "Lessons", webhook_url: "https://example.test/WEBHOOK_PLACEHOLDER",
+  revision: "initial", enabled: true, local_only: true, stale_after: 90,
+  fields: [
+    { path: "/lesson/start", name: "Next lesson", platform: "sensor" },
+    { path: "/online", name: "Online", platform: "binary_sensor" },
+  ],
+};
+const edits = new Panel();
+edits._editor = edits._newEditor(source, "mappings");
+edits._editor.nodes = [{ path: "/online", kind: "string", preview: "yes" }];
+edits._primeMappings();
+assert.equal(edits._editor.mappings.size, 2, "sparse samples must retain existing mappings");
+assert.equal(edits._editor.mappings.get("/online").platform, "binary_sensor");
+assert.equal(edits._mappingError(), "", "an incompatible example does not invalidate a retained mapping");
+edits._editor.reviewBack = "mappings";
+assert.match(edits._reviewStep(), /Missing from this example/);
+assert.match(edits._reviewStep(), /Incompatible example/);
+edits._editor.mappings.delete("/online");
+assert.match(edits._reviewStep(), /Remove<\/b>/);
+
+const generated = {
+  ...source, enabled: true, endpoint_ready: true,
+  example: { body: { lesson: { start: "example" } } },
+};
+edits._openSender(generated);
+assert.ok(edits._sender.builder.generatedJson);
+const shareable = edits._builderCode(edits._sender.builder, "WEBHOOK_URL", edits._sender.syntheticJson);
+assert.match(shareable.code, /"start": "example"/);
+assert.doesNotMatch(shareable.code, /Next lesson|WEBHOOK_PLACEHOLDER/);
+assert.match(edits._builderCode(edits._sender.builder, generated.webhook_url).code, /WEBHOOK_PLACEHOLDER/);
+edits._openSender({ ...generated, example: { body: null, inferred: true } });
+assert.equal(edits._sender.builder.json, "null");
+assert.match(edits._senderModal(), /shapes or types in the synthetic example were inferred/);
+
+const write = new Panel();
+write._hass = {};
+write._editor = write._newEditor(source, "settings");
+write._data = { sources: [source] };
+const requests = [];
+write._ws = async (type) => {
+  requests.push(type);
+  if (type === "source/save") return { source_id: source.source_id, created: false, example: generated.example };
+  if (type === "sources") return { sources: requests.includes("source/delete") ? [] : [generated] };
+};
+await write._save();
+assert.deepEqual(requests, ["source/save", "sources"]);
+assert.equal(write._data.sources[0].endpoint_ready, true);
+assert.equal(write._notice, "Changes saved.");
+write._delete = source;
+await write._deleteSource();
+assert.deepEqual(requests, ["source/save", "sources", "source/delete", "sources"]);
+assert.deepEqual(write._data.sources, []);
+assert.equal(write._notice, "Source deleted.");
+
+async function requestBody(tab, code) {
+  if (tab === "javascript") {
+    let body;
+    await vm.runInNewContext(code, {
+      fetch(_url, options) {
+        body = options.body;
+        return Promise.resolve({ ok: true, status: 200, text: async () => "OK" });
+      },
+      console: { log() {}, error() {} },
+    });
+    return body;
+  }
+  if (tab === "curl") {
+    const argument = code.split("--data-raw ")[1];
+    assert.ok(argument.startsWith("'") && argument.endsWith("'"));
+    return argument.slice(1, -1).replaceAll(`'"'"'`, "'");
+  }
+  if (tab === "php") {
+    assert.match(code, /CURLOPT_POSTFIELDS => \$payload/);
+    return code.match(/\$payload = <<<'JSON'\n([\s\S]*)\nJSON;/)[1];
+  }
+  assert.match(code, /-Body \(\[Text\.Encoding\]::UTF8\.GetBytes\(\$body\)\)/);
+  return code.match(/\$body = @'\n([\s\S]*)\n'@/)[1];
+}
+
+const exact = new Panel();
+const payload = '{"id":9007199254740993,"label":"Driver\'s seat","precise":1.234567890123456789}';
+const exactSource = { ...generated, example: { body: { id: 21.5, label: "example" } } };
+exact._openSender(exactSource, { sample_json: payload });
+const exampleEditor = exact._sender.builder;
+assert.equal(exampleEditor.json, payload, "opt-in JSON arrives as exact text");
+for (const tab of Object.keys(codeExpectations)) {
+  exampleEditor.tab = tab;
+  const withUrl = exact._builderCode(exampleEditor, exactSource.webhook_url);
+  assert.equal(await requestBody(tab, withUrl.code), payload);
+  const publicCopy = exact._builderCode(exampleEditor, "WEBHOOK_URL", exact._sender.syntheticJson);
+  assert.match(publicCopy.code, /WEBHOOK_URL/);
+  assert.doesNotMatch(publicCopy.code, /WEBHOOK_PLACEHOLDER|Driver|900719925/);
+  assert.deepEqual(JSON.parse(await requestBody(tab, publicCopy.code)), exactSource.example.body);
+}
+exampleEditor.json = '{\n  "id": 9007199254740993, "private_edit": "LOCAL_ONLY"\n}';
+exact._updateSenderCode = () => {};
+exact._builderEdited(exampleEditor);
+for (const tab of Object.keys(codeExpectations)) {
+  exampleEditor.tab = tab;
+  const privateCopy = exact._builderCode(exampleEditor, exactSource.webhook_url);
+  assert.equal(await requestBody(tab, privateCopy.code), exampleEditor.json);
+  const publicCopy = exact._builderCode(exampleEditor, "WEBHOOK_URL", exact._sender.syntheticJson);
+  assert.doesNotMatch(publicCopy.code, /LOCAL_ONLY/);
+}
+exampleEditor.json = '{"id":1e309}';
+exact._builderEdited(exampleEditor);
+assert.equal(exampleEditor.generatedJson, null);
+assert.match(exampleEditor.generationError, /supported range/);
+assert.ok(exact._builderCode(exampleEditor, "WEBHOOK_URL", exact._sender.syntheticJson).code);
+
+const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
+exactRows.rows = [{ name: "id", type: "number", value: "9007199254740993" }];
+assert.ok(exact._generateBuilder(exactRows));
+for (const tab of Object.keys(codeExpectations)) {
+  exactRows.tab = tab;
+  const body = await requestBody(tab, exact._builderCode(exactRows).code);
+  assert.equal(body, '{\n  "id": 9007199254740993\n}');
+}
+
+const pending = exact._newEditor(source, "review");
+pending.draftId = "pending-draft";
+pending.mappings.set("/new", { path: "/new", name: "New", platform: "sensor" });
+pending.mappings.get("/lesson/start").name = "Pending name";
+pending.staleDuration = "75";
+const current = {
+  ...source, revision: "latest", name: "Current settings", stale_after: 180,
+  fields: [{ ...source.fields[0], name: "Current name" }],
+};
+assert.equal(exact._restorePendingEdits(pending, current), true);
+assert.deepEqual([...pending.mappings.keys()], ["/lesson/start", "/new"]);
+assert.equal(pending.mappings.get("/lesson/start").name, "Current name");
+assert.equal(pending.staleDuration, "180");
+assert.equal(pending.name, "Current settings");
+assert.equal(pending.revision, "latest");
+assert.equal(pending.draftId, "pending-draft");
+
+const timeout = new Panel();
+timeout._editor = timeout._newEditor(source);
+timeout._editor.staleDuration = "";
+timeout._ws = () => assert.fail("A blank duration must not issue a save");
+await timeout._save();
+assert.equal(timeout._editor.staleMode, "duration");
+assert.match(timeout._settingsStep(), /Duration in seconds/);
+assert.match(timeout._settingsStep(), /Enter a positive whole number of seconds/);
+timeout._editor.staleMode = "never";
+assert.equal(timeout._validateSettings(), "");
 
 console.log("HTTP Data Bridge panel helper tests passed");

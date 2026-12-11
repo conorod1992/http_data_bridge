@@ -22,11 +22,12 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er, selector
+from homeassistant.helpers import selector
 
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
+    CONF_FIELD_SHAPES,
     CONF_FIELDS,
     CONF_LOCAL_ONLY,
     CONF_SAMPLE_METHOD,
@@ -51,12 +52,15 @@ from .const import (
     SAMPLE_METHOD_PASTE,
     SUBENTRY_TYPE_SOURCE,
 )
+from .examples import field_shape, sender_example
 from .helpers import (
     JsonValue,
     iter_json_nodes,
+    mapping_value_problem,
     parse_json,
     pointer_to_label,
     sample_display,
+    source_revision,
     suggested_name,
 )
 from .webhooks import (
@@ -102,11 +106,11 @@ _RECONFIGURE_SAMPLE_METHOD_SELECTOR = selector.SelectSelector(
             ),
             selector.SelectOptionDict(
                 value=SAMPLE_METHOD_LIVE,
-                label="Capture a live request and replace mappings",
+                label="Capture a live request to discover new fields",
             ),
             selector.SelectOptionDict(
                 value=SAMPLE_METHOD_PASTE,
-                label="Paste example JSON and replace mappings",
+                label="Paste example JSON to discover new fields",
             ),
         ]
     )
@@ -157,17 +161,6 @@ def _storage_guidance(value: JsonValue) -> str:
         "Leave attribute storage off for a normal sensor state. Enable it when you "
         "want the complete value kept in the sensor's value attribute instead."
     )
-
-
-async def _async_cleanup_previous_cloudhook(
-    hass: HomeAssistant,
-    data: dict[str, Any],
-    webhook_id: str,
-    cloudhook_url: str,
-) -> None:
-    """Delete an obsolete cloudhook or retain a durable retry marker."""
-    if not await async_delete_cloudhook(hass, webhook_id):
-        data[CONF_CLOUDHOOK_URL] = cloudhook_url
 
 
 class HttpDataBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -227,6 +220,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self._field_index = 0
         self._pending_field: dict[str, Any] | None = None
         self._reconfiguring = False
+        self._source_revision: str | None = None
         self._created_cloudhook = False
         self._committed = False
 
@@ -279,6 +273,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         if not self._source_id:
             self._source_id = str(subentry.data[CONF_SOURCE_ID])
+            self._source_revision = source_revision(subentry.title, subentry.data)
             self._webhook_id = str(subentry.data[CONF_WEBHOOK_ID])
             cloudhook = subentry.data.get(CONF_CLOUDHOOK_URL)
             self._cloudhook_url = str(cloudhook) if cloudhook else None
@@ -296,7 +291,6 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
                 method = str(user_input[CONF_SAMPLE_METHOD])
                 if method == SAMPLE_METHOD_KEEP:
-                    self._field_configs = list(subentry.data.get(CONF_FIELDS, []))
                     return await self.async_step_confirm_existing()
                 if method == SAMPLE_METHOD_LIVE:
                     return await self.async_step_capture()
@@ -411,31 +405,38 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     ) -> SubentryFlowResult:
         """Choose JSON values that should become Home Assistant entities."""
         errors: dict[str, str] = {}
+        existing_paths = {field[FIELD_PATH] for field in self._existing_fields()}
 
         if user_input is not None:
-            selected = list(user_input.get(CONF_FIELDS, []))
-            if not selected:
+            selected = [
+                path for path in user_input.get(CONF_FIELDS, [])
+                if path in self._sample_fields and path not in existing_paths
+            ]
+            if not selected and not self._reconfiguring:
                 errors[CONF_FIELDS] = "select_at_least_one"
             else:
                 self._selected_paths = selected
                 self._field_configs = []
                 self._field_index = 0
                 self._pending_field = None
-                return await self.async_step_configure_field()
+                if selected:
+                    return await self.async_step_configure_field()
+                return await self.async_step_confirm()
 
         options = [
             selector.SelectOptionDict(
                 value=path,
-                label=f"{pointer_to_label(path)} — {sample_display(value)}",
+                label=f"{self._sample_label(path, value)} — {sample_display(value)}",
             )
             for path, value in self._sample_fields.items()
+            if path not in existing_paths
         ]
 
         return self.async_show_form(
             step_id="select_fields",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_FIELDS): selector.SelectSelector(
+                    (vol.Optional if self._reconfiguring else vol.Required)(CONF_FIELDS): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options,
                             multiple=True,
@@ -447,12 +448,22 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             errors=errors,
         )
 
+    @staticmethod
+    def _sample_label(path: str, value: JsonValue) -> str:
+        return "Value" if path == "" and not isinstance(value, (dict, list)) else pointer_to_label(path)
+
+    def _existing_fields(self) -> list[dict[str, Any]]:
+        if self._reconfiguring:
+            return list(self._get_reconfigure_subentry().data.get(CONF_FIELDS, []))
+        return []
+
     async def async_step_configure_field(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Configure name and entity type for one selected JSON value."""
         path = self._selected_paths[self._field_index]
         sample = self._sample_fields[path]
+        default_name = "Value" if self._sample_label(path, sample) == "Value" else suggested_name(path)
         is_boolean = isinstance(sample, bool)
         default_platform = PLATFORM_BINARY_SENSOR if is_boolean else PLATFORM_SENSOR
         errors: dict[str, str] = {}
@@ -495,9 +506,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             vol.Required(
                 FIELD_NAME,
                 default=(
-                    user_input.get(FIELD_NAME, suggested_name(path))
+                    user_input.get(FIELD_NAME, default_name)
                     if user_input
-                    else suggested_name(path)
+                    else default_name
                 ),
             ): _TEXT_SELECTOR,
             vol.Required(
@@ -523,7 +534,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             step_id="configure_field",
             data_schema=vol.Schema(schema),
             description_placeholders={
-                "field_path": pointer_to_label(path),
+                "field_path": self._sample_label(path, sample),
                 "sample_value": sample_display(sample),
                 "current": str(self._field_index + 1),
                 "total": str(len(self._selected_paths)),
@@ -606,7 +617,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             return await self._finish_flow()
 
         assert self._sample_available
-        sample = self._sample_payload
+        fields, shapes = self._mappings_for_save()
+        example = sender_example(fields, shapes)
+        sample = example["body"]
         url = await self._webhook_url()
         payload = json.dumps(sample, ensure_ascii=False, separators=(",", ":"))
 
@@ -617,8 +630,39 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 "curl_example": self._curl_example(url, payload),
                 "javascript_example": self._javascript_example(url, sample),
                 "php_example": self._php_example(url, payload),
+                "mapping_review": self._mapping_review(),
+                "example_note": (
+                    "No single example can match all configured shapes. Check the conflicting paths in the panel."
+                    if example.get("conflicts")
+                    else "Check the inferred keys and types, group contents, and array positions against your sender."
+                    if any(example[key] for key in ("inferred", "illustrative", "omitted")) else ""
+                ),
             },
         )
+
+    def _mappings_for_save(self) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+        existing = self._existing_fields()
+        paths = {field[FIELD_PATH] for field in existing}
+        fields = existing + [field for field in self._field_configs if field[FIELD_PATH] not in paths]
+        shapes = dict(self._get_reconfigure_subentry().data.get(CONF_FIELD_SHAPES, {})) if self._reconfiguring else {}
+        if self._sample_available:
+            for field in fields:
+                path = field[FIELD_PATH]
+                if path in self._sample_fields and not mapping_value_problem(field, self._sample_fields[path]):
+                    shapes[path] = field_shape(self._sample_payload, path)
+        return fields, shapes
+
+    def _mapping_review(self) -> str:
+        lines = [f"- Add {field[FIELD_NAME]}" for field in self._field_configs]
+        for field in self._existing_fields():
+            path = field[FIELD_PATH]
+            note = ""
+            if path not in self._sample_fields:
+                note = " (missing from this example)"
+            elif mapping_value_problem(field, self._sample_fields[path]):
+                note = " (example is incompatible with the current entity)"
+            lines.append(f"- Keep {field[FIELD_NAME]}{note}")
+        return "\n".join(lines)
 
     async def async_step_confirm_existing(
         self, user_input: dict[str, Any] | None = None
@@ -715,6 +759,13 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Create or update the source subentry."""
         await self._async_cleanup_capture()
 
+        subentry = None
+        if self._reconfiguring:
+            subentry = self._get_reconfigure_subentry()
+            if self._source_revision != source_revision(subentry.title, subentry.data):
+                return self.async_abort(reason="source_changed")
+
+        fields, shapes = self._mappings_for_save()
         data: dict[str, Any] = {
             CONF_SOURCE_NAME: self._source_name,
             CONF_SOURCE_ID: self._source_id,
@@ -722,64 +773,28 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             CONF_STALE_AFTER: self._stale_after,
             CONF_LOCAL_ONLY: self._local_only,
             CONF_ENABLED: self._enabled,
-            CONF_FIELDS: self._field_configs,
+            CONF_FIELDS: fields,
         }
-        if self._cloudhook_url and not self._local_only:
-            data[CONF_CLOUDHOOK_URL] = self._cloudhook_url
+        if shapes:
+            data[CONF_FIELD_SHAPES] = shapes
 
-        if self._reconfiguring:
-            entry = self._get_entry()
-            old_subentry = self._get_reconfigure_subentry()
-            self._cleanup_removed_entities(old_subentry, self._field_configs)
-
-            if self._local_only and (
-                old_cloudhook := old_subentry.data.get(CONF_CLOUDHOOK_URL)
-            ):
-                # Stop relying on the cloudhook immediately. If Home Assistant
-                # Cloud is temporarily unavailable, retain the URL only as a
-                # durable cleanup marker so manager setup can retry later.
-                await _async_cleanup_previous_cloudhook(
-                    self.hass,
-                    data,
-                    self._webhook_id,
-                    str(old_cloudhook),
-                )
-
+        if subentry is not None:
+            # Keep current Cloud metadata through the commit. The runtime
+            # decides whether to reuse the URL or clean it up after the reload.
+            if cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL):
+                data[CONF_CLOUDHOOK_URL] = cloudhook_url
             self._committed = True
             return self.async_update_and_abort(
-                entry,
-                old_subentry,
+                self._get_entry(),
+                subentry,
                 title=self._source_name,
                 data=data,
             )
 
+        if self._cloudhook_url and not self._local_only:
+            data[CONF_CLOUDHOOK_URL] = self._cloudhook_url
         self._committed = True
         return self.async_create_entry(title=self._source_name, data=data)
-
-    def _cleanup_removed_entities(
-        self,
-        old_subentry,
-        new_fields: list[dict[str, Any]],
-    ) -> None:
-        """Remove registry entries for mappings deleted or moved to another platform."""
-        registry = er.async_get(self.hass)
-        new_by_path = {
-            str(field[FIELD_PATH]): str(field[FIELD_PLATFORM]) for field in new_fields
-        }
-
-        for old_field in old_subentry.data.get(CONF_FIELDS, []):
-            path = str(old_field[FIELD_PATH])
-            old_platform = str(old_field[FIELD_PLATFORM])
-            if new_by_path.get(path) == old_platform:
-                continue
-
-            unique_id = f"{self._source_id}:{path}"
-            if entity_id := registry.async_get_entity_id(
-                old_platform,
-                DOMAIN,
-                unique_id,
-            ):
-                registry.async_remove(entity_id)
 
     async def _webhook_url(self) -> str:
         """Resolve a useful local/external/cloudhook URL for the pending source."""
@@ -791,7 +806,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             pending[CONF_CLOUDHOOK_URL] = self._cloudhook_url
 
         url, cloudhook_url, created = await async_resolve_webhook_url(
-            self.hass, pending
+            self.hass, pending, create_cloudhook=not self._reconfiguring
         )
         if self._local_only:
             self._cloudhook_url = None
@@ -833,28 +848,35 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     def _curl_example(url: str, payload: str) -> str:
         """Build a cURL example."""
         escaped = payload.replace("'", "'\\''")
+        escaped_url = url.replace("'", "'\\''")
         return (
-            "curl -X POST -H 'Content-Type: application/json' "
-            f"--data '{escaped}' '{url}'"
+            "curl -X POST --fail-with-body --show-error --include "
+            "-H 'Content-Type: application/json' "
+            f"--data-raw '{escaped}' '{escaped_url}'"
         )
 
     @staticmethod
     def _javascript_example(url: str, sample: JsonValue) -> str:
         """Build a JavaScript fetch example."""
-        payload = json.dumps(sample, ensure_ascii=False, indent=2)
+        payload = json.dumps(json.dumps(sample, ensure_ascii=False))
         return (
-            f"const payload = {payload};\n\n"
-            f'await fetch("{url}", {{\n'
+            f"fetch({json.dumps(url)}, {{\n"
             '  method: "POST",\n'
             '  headers: {"Content-Type": "application/json"},\n'
-            '  body: JSON.stringify(payload)\n'
+            f"  body: {payload}\n"
+            "}).then(async (response) => {\n"
+            "  console.log(response.status, await response.text());\n"
+            "  if (!response.ok) process.exitCode = 1;\n"
+            "}).catch((error) => {\n"
+            "  console.error(error);\n"
+            "  process.exitCode = 1;\n"
             '});'
         )
 
     @staticmethod
     def _php_example(url: str, payload: str) -> str:
         """Build a PHP cURL example."""
-        escaped_url = url.replace("'", "\\'")
+        escaped_url = url.replace("\\", "\\\\").replace("'", "\\'")
         escaped_payload = payload.replace("\\", "\\\\").replace("'", "\\'")
         return (
             "$ch = curl_init('" + escaped_url + "');\n"
@@ -864,6 +886,12 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             "    CURLOPT_POSTFIELDS => '" + escaped_payload + "',\n"
             "    CURLOPT_RETURNTRANSFER => true,\n"
             "]);\n"
-            "curl_exec($ch);\n"
-            "curl_close($ch);"
+            "$response = curl_exec($ch);\n"
+            "if ($response === false) {\n"
+            "    fwrite(STDERR, curl_error($ch) . PHP_EOL);\n"
+            "    exit(1);\n"
+            "}\n"
+            "$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);\n"
+            "echo \"HTTP $status\", PHP_EOL, $response, PHP_EOL;\n"
+            "exit($status >= 400 ? 1 : 0);"
         )

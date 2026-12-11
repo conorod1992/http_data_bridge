@@ -10,11 +10,12 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
 
 from .const import (
     CONF_ENABLED,
+    CONF_FIELD_SHAPES,
     CONF_FIELDS,
     CONF_LOCAL_ONLY,
     CONF_SOURCE_ID,
@@ -31,11 +32,12 @@ from .const import (
     SUBENTRY_TYPE_SOURCE,
 )
 from .data import HttpDataBridgeManager, HttpDataBridgeRuntime
+from .examples import sender_example
 from .frontend_management import (
     async_cleanup_management_drafts,
     async_register_management_commands,
 )
-from .helpers import mapping_value_is_available, pointer_to_label
+from .helpers import mapping_value_is_available, pointer_to_label, source_revision
 from .webhooks import async_resolve_webhook_url
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
@@ -140,6 +142,11 @@ async def _source_snapshot(
     runtime: HttpDataBridgeRuntime | None = None
     if isinstance(manager, HttpDataBridgeManager):
         runtime = manager.sources.get(subentry.subentry_id)
+    if (
+        entry.state is not ConfigEntryState.LOADED
+        or (runtime and not runtime.matches_subentry(subentry))
+    ):
+        runtime = None
 
     enabled = bool(subentry.data.get(CONF_ENABLED, True))
     local_only = bool(subentry.data.get(CONF_LOCAL_ONLY, False))
@@ -153,7 +160,7 @@ async def _source_snapshot(
 
     if not enabled:
         status = "disabled"
-    elif runtime is None:
+    elif runtime is None or not runtime.webhook_registered:
         status = "unloaded"
     elif runtime.last_received is None:
         status = "waiting"
@@ -162,8 +169,10 @@ async def _source_snapshot(
     else:
         status = "stale"
 
+    shapes = subentry.data.get(CONF_FIELD_SHAPES, {})
+    configured_fields = subentry.data.get(CONF_FIELDS, [])
     fields: list[dict[str, Any]] = []
-    for field in subentry.data.get(CONF_FIELDS, []):
+    for field in configured_fields:
         path = str(field[FIELD_PATH])
         value_present = runtime is not None and path in runtime.values
         attribute_backed = bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False))
@@ -180,6 +189,7 @@ async def _source_snapshot(
                 "path_label": pointer_to_label(path),
                 "platform": str(field[FIELD_PLATFORM]),
                 "unit": str(field.get(FIELD_UNIT, "")),
+                "example_kind": shapes[path][-1] if shapes.get(path) else None,
                 "attribute_backed": attribute_backed,
                 "available": field_available,
                 # Attribute-backed values can approach the full 256 KiB webhook
@@ -196,6 +206,7 @@ async def _source_snapshot(
     return {
         "subentry_id": subentry.subentry_id,
         "source_id": str(subentry.data.get(CONF_SOURCE_ID, "")),
+        "revision": source_revision(subentry.title, subentry.data),
         "name": subentry.title,
         "enabled": enabled,
         "local_only": local_only,
@@ -208,6 +219,10 @@ async def _source_snapshot(
         ),
         "webhook_url": webhook_url,
         "uses_cloudhook": bool(cloudhook_url),
+        "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered),
+        "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
+        "example": sender_example(configured_fields, shapes),
+        "last_request": runtime.last_request if runtime else None,
         "fields": fields,
     }
 
@@ -228,7 +243,7 @@ async def websocket_sources(
 
     sources = [
         await _source_snapshot(hass, entry, subentry)
-        for subentry in entry.subentries.values()
+        for subentry in tuple(entry.subentries.values())
         if subentry.subentry_type == SUBENTRY_TYPE_SOURCE
     ]
     sources.sort(key=lambda item: item["name"].casefold())

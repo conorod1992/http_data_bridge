@@ -31,7 +31,7 @@ from .const import (
     STORAGE_VERSION,
     SUBENTRY_TYPE_SOURCE,
 )
-from .helpers import JsonValue, get_by_pointer
+from .helpers import JsonValue, get_by_pointer, mapping_value_problem
 from .webhooks import (
     async_delete_cloudhook,
     async_handle_payload_request,
@@ -63,65 +63,131 @@ class HttpDataBridgeManager:
 
     async def async_setup(self) -> None:
         """Load source state, resolve cloudhooks, and register webhooks transactionally."""
+        pending = {
+            subentry.subentry_id: subentry
+            for subentry in self.entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_SOURCE
+        }
         try:
-            for subentry in tuple(self.entry.subentries.values()):
-                if subentry.subentry_type != SUBENTRY_TYPE_SOURCE:
-                    continue
-
-                runtime = HttpDataBridgeRuntime(self.hass, self.entry, subentry)
-                await runtime.async_load()
-                self.sources[subentry.subentry_id] = runtime
-
-                source_data = dict(subentry.data)
-                # A failed remote->local cloudhook deletion is intentionally kept
-                # as a cleanup marker in source data. Local-only enforcement does
-                # not use this URL; retry cleanup at every setup until Cloud is
-                # reachable (or reports the hook already absent), then forget it.
-                if runtime.local_only and source_data.get(CONF_CLOUDHOOK_URL):
-                    if await async_delete_cloudhook(self.hass, runtime.webhook_id):
-                        source_data.pop(CONF_CLOUDHOOK_URL, None)
-                        runtime.cloudhook_url = None
-                        self.hass.config_entries.async_update_subentry(
-                            self.entry,
-                            subentry,
-                            data=source_data,
-                        )
-
-                if not runtime.enabled:
-                    continue
-
-                _, cloudhook_url, created = await async_resolve_webhook_url(
-                    self.hass, source_data
-                )
-                if cloudhook_url:
-                    runtime.cloudhook_url = cloudhook_url
-                    if created or source_data.get(CONF_CLOUDHOOK_URL) != cloudhook_url:
-                        source_data[CONF_CLOUDHOOK_URL] = cloudhook_url
-                        self.hass.config_entries.async_update_subentry(
-                            self.entry,
-                            subentry,
-                            data=source_data,
-                        )
-
-                webhook.async_register(
-                    self.hass,
-                    DOMAIN,
-                    subentry.title,
-                    runtime.webhook_id,
-                    self._handler_for(runtime),
-                    local_only=runtime.local_only,
-                    allowed_methods={"POST"},
-                )
-                runtime.webhook_registered = True
+            for subentry_id, subentry in tuple(pending.items()):
+                await self._async_setup_source(subentry)
+                del pending[subentry_id]
         except Exception:
             # A later source must not leave earlier webhooks/listeners/storage
             # runtimes active when the parent entry fails setup. Otherwise a
             # retry can immediately fail on duplicate webhook registration.
-            try:
-                await self.async_shutdown()
-            except Exception:  # pragma: no cover - defensive cleanup logging
-                _LOGGER.exception("Error rolling back partial HTTP Data Bridge setup")
+            started = {
+                subentry_id: runtime.subentry
+                for subentry_id, runtime in self.sources.items()
+            }
+            # Include sources deleted before their runtime could be built.
+            for subentry_id, subentry in (started | pending).items():
+                try:
+                    if runtime := self.sources.get(subentry_id):
+                        await self._async_shutdown_source(runtime)
+                    else:
+                        await self._async_cleanup_removed_source(subentry)
+                except Exception:
+                    _LOGGER.exception(
+                        "Error rolling back HTTP Data Bridge source %s", subentry_id
+                    )
             raise
+
+    async def _async_setup_source(self, subentry: ConfigSubentry) -> None:
+        cloudhook_deleted = await self._async_reconcile_cloudhook(subentry)
+        subentry_id = subentry.subentry_id
+        if self.entry.subentries.get(subentry_id) is not subentry:
+            await self._async_cleanup_removed_source(
+                subentry, cloudhook_deleted=cloudhook_deleted
+            )
+            return
+
+        runtime = HttpDataBridgeRuntime(self.hass, self.entry, subentry)
+        self.sources[subentry_id] = runtime
+        await runtime.async_load()
+        current = self.entry.subentries.get(subentry_id)
+        if current is not subentry:
+            await runtime.async_shutdown()
+            await self._async_cleanup_removed_source(subentry)
+            del self.sources[subentry_id]
+            return
+
+        if runtime.enabled and runtime.matches_subentry(current):
+            webhook.async_register(
+                self.hass,
+                DOMAIN,
+                subentry.title,
+                runtime.webhook_id,
+                self._handler_for(runtime),
+                local_only=runtime.local_only,
+                allowed_methods={"POST"},
+            )
+            runtime.webhook_registered = True
+
+    def _same_webhook(self, subentry: ConfigSubentry, webhook_id: str) -> bool:
+        return (
+            self.entry.subentries.get(subentry.subentry_id) is subentry
+            and subentry.data.get(CONF_WEBHOOK_ID) == webhook_id
+        )
+
+    def _update_cloudhook_url(
+        self, subentry: ConfigSubentry, webhook_id: str,
+        expected_url: str | None, url: str | None,
+    ) -> None:
+        """Apply a Cloud result to the current source, without replacing other edits."""
+        if (
+            not self._same_webhook(subentry, webhook_id)
+            or subentry.data.get(CONF_CLOUDHOOK_URL) != expected_url
+            or expected_url == url
+        ):
+            return
+
+        data = dict(subentry.data)
+        if url is None:
+            data.pop(CONF_CLOUDHOOK_URL, None)
+        else:
+            data[CONF_CLOUDHOOK_URL] = url
+        self.hass.config_entries.async_update_subentry(self.entry, subentry, data=data)
+
+    async def _async_reconcile_cloudhook(self, subentry: ConfigSubentry) -> bool:
+        """Align the endpoint with committed settings and report any orphan hook removed."""
+        webhook_id = str(subentry.data[CONF_WEBHOOK_ID])
+        while self._same_webhook(subentry, webhook_id):
+            data = dict(subentry.data)
+            previous_url = data.get(CONF_CLOUDHOOK_URL)
+            local_only = bool(data.get(CONF_LOCAL_ONLY, False))
+            if local_only:
+                # Leave the cleanup marker on failure. If deletion succeeds,
+                # clear the dead URL even if another save made the source remote.
+                if previous_url and await async_delete_cloudhook(self.hass, webhook_id):
+                    if self.entry.subentries.get(subentry.subentry_id) is not subentry:
+                        return True
+                    self._update_cloudhook_url(subentry, webhook_id, previous_url, None)
+            elif data.get(CONF_ENABLED, True):
+                _, url, created = await async_resolve_webhook_url(self.hass, data)
+                if not self._same_webhook(subentry, webhook_id):
+                    return created and await async_delete_cloudhook(self.hass, webhook_id)
+                if url:
+                    self._update_cloudhook_url(subentry, webhook_id, previous_url, url)
+
+            if local_only == bool(subentry.data.get(CONF_LOCAL_ONLY, False)):
+                break
+            # The mode changed during Cloud I/O. Use the result as metadata for
+            # the next pass so a deleted URL is never reused as if it were live.
+        return False
+
+    def matches_configured_sources(self) -> bool:
+        """Check for source edits made while parent setup was awaiting I/O."""
+        configured = {
+            subentry_id: subentry
+            for subentry_id, subentry in self.entry.subentries.items()
+            if subentry.subentry_type == SUBENTRY_TYPE_SOURCE
+        }
+        return self.sources.keys() == configured.keys() and all(
+            runtime.matches_subentry(configured[subentry_id])
+            and runtime.enabled == runtime.webhook_registered
+            for subentry_id, runtime in self.sources.items()
+        )
 
     def _handler_for(self, runtime: HttpDataBridgeRuntime):
         """Build the Home Assistant webhook handler for one source."""
@@ -135,24 +201,37 @@ class HttpDataBridgeManager:
 
     async def async_shutdown(self) -> None:
         """Unload all source runtimes and clean sources removed by an update."""
-        current_by_source_id = {
-            str(subentry.data.get(CONF_SOURCE_ID, "")): subentry
-            for subentry in self.entry.subentries.values()
-            if subentry.subentry_type == SUBENTRY_TYPE_SOURCE
-        }
-
         for runtime in self.sources.values():
-            if runtime.webhook_registered:
-                webhook.async_unregister(self.hass, runtime.webhook_id)
-                runtime.webhook_registered = False
+            await self._async_shutdown_source(runtime)
 
-            await runtime.async_shutdown()
+    async def _async_shutdown_source(self, runtime: HttpDataBridgeRuntime) -> None:
+        if runtime.webhook_registered:
+            webhook.async_unregister(self.hass, runtime.webhook_id)
+            runtime.webhook_registered = False
 
-            current = current_by_source_id.get(runtime.source_id)
-            if current is None:
-                if runtime.cloudhook_url or not runtime.local_only:
-                    await async_delete_cloudhook(self.hass, runtime.webhook_id)
-                await async_remove_storage(self.hass, runtime.source_id)
+        await runtime.async_shutdown()
+        await self._async_cleanup_removed_source(runtime.subentry)
+
+    async def _async_cleanup_removed_source(
+        self, subentry: ConfigSubentry, *, cloudhook_deleted: bool = False
+    ) -> None:
+        """Remove a deleted source's Cloud hook and storage, even without a runtime."""
+        data = subentry.data
+        source_id = str(data[CONF_SOURCE_ID])
+        if self.entry.subentries.get(subentry.subentry_id) is subentry or any(
+            current.subentry_type == SUBENTRY_TYPE_SOURCE
+            and str(current.data.get(CONF_SOURCE_ID)) == source_id
+            for current in self.entry.subentries.values()
+        ):
+            return
+
+        try:
+            if not cloudhook_deleted and (
+                data.get(CONF_CLOUDHOOK_URL) or not data.get(CONF_LOCAL_ONLY, False)
+            ):
+                await async_delete_cloudhook(self.hass, str(data[CONF_WEBHOOK_ID]))
+        finally:
+            await async_remove_storage(self.hass, source_id)
 
 
 class HttpDataBridgeRuntime:
@@ -168,39 +247,46 @@ class HttpDataBridgeRuntime:
         self.hass = hass
         self.entry = entry
         self.subentry = subentry
+        # HA mutates ConfigSubentry in place before scheduling a reload. The
+        # registered handler and its entities must use the same configuration.
+        self.config = subentry.data
+        self.title = subentry.title
         self.source_id = str(subentry.data[CONF_SOURCE_ID])
         self.values: dict[str, JsonValue] = {}
         self.last_received: datetime | None = None
-        self.cloudhook_url = (
-            str(subentry.data[CONF_CLOUDHOOK_URL])
-            if subentry.data.get(CONF_CLOUDHOOK_URL)
-            else None
-        )
+        self.last_request: dict[str, Any] | None = None
         self.webhook_registered = False
 
         self._listeners: set[UpdateListener] = set()
         self._cancel_stale_timer: Callable[[], None] | None = None
         self._store = _storage(hass, self.source_id)
 
+    def matches_subentry(self, subentry: ConfigSubentry | None) -> bool:
+        """Check whether the runtime reflects the current non-Cloud settings."""
+        if subentry is None or subentry is not self.subentry or self.title != subentry.title:
+            return False
+        keys = (self.config.keys() | subentry.data.keys()) - {CONF_CLOUDHOOK_URL}
+        return all(self.config.get(key) == subentry.data.get(key) for key in keys)
+
     @property
     def enabled(self) -> bool:
         """Return whether this source should accept pushes."""
-        return bool(self.subentry.data.get(CONF_ENABLED, True))
+        return bool(self.config.get(CONF_ENABLED, True))
 
     @property
     def webhook_id(self) -> str:
         """Return the stable secret webhook id."""
-        return str(self.subentry.data[CONF_WEBHOOK_ID])
+        return str(self.config[CONF_WEBHOOK_ID])
 
     @property
     def local_only(self) -> bool:
         """Return whether the webhook only accepts local requests."""
-        return bool(self.subentry.data.get(CONF_LOCAL_ONLY, False))
+        return bool(self.config.get(CONF_LOCAL_ONLY, False))
 
     @property
     def stale_after(self) -> int:
         """Return stale timeout in seconds; zero disables expiry."""
-        value = self.subentry.data.get(CONF_STALE_AFTER, 0)
+        value = self.config.get(CONF_STALE_AFTER, 0)
         try:
             return max(0, int(value))
         except (TypeError, ValueError):
@@ -226,7 +312,7 @@ class HttpDataBridgeRuntime:
             return
 
         configured_paths = {
-            str(field[FIELD_PATH]) for field in self.subentry.data.get(CONF_FIELDS, [])
+            str(field[FIELD_PATH]) for field in self.config.get(CONF_FIELDS, [])
         }
 
         stored_values = stored.get("values")
@@ -251,12 +337,18 @@ class HttpDataBridgeRuntime:
     async def async_accept_payload(self, payload: JsonValue) -> None:
         """Extract configured values from a new payload and persist only those."""
         new_values: dict[str, JsonValue] = {}
-        for field in self.subentry.data.get(CONF_FIELDS, []):
+        fields = self.config.get(CONF_FIELDS, [])
+        unmatched: dict[str, str] = {}
+        for index, field in enumerate(fields):
             path = str(field[FIELD_PATH])
             try:
                 value = get_by_pointer(payload, path)
             except KeyError:
+                unmatched[str(index)] = "missing"
                 continue
+
+            if problem := mapping_value_problem(field, value):
+                unmatched[str(index)] = problem
 
             if isinstance(value, (dict, list)) and not bool(
                 field.get(FIELD_STORE_IN_ATTRIBUTE, False)
@@ -266,9 +358,24 @@ class HttpDataBridgeRuntime:
 
         self.values = new_values
         self.last_received = dt_util.utcnow()
+        self.last_request = {
+            "at": self.last_received.isoformat(),
+            "result": "partial" if unmatched else "applied",
+            "applied": len(fields) - len(unmatched),
+            "total": len(fields),
+            "unmatched": unmatched,
+        }
         self._store.async_delay_save(self._storage_payload, STORAGE_SAVE_DELAY)
         self._schedule_stale_timer()
         self._notify_listeners()
+
+    def record_rejection(self, reason: str) -> None:
+        """Record only the timing and fixed validation reason of a rejection."""
+        self.last_request = {
+            "at": dt_util.utcnow().isoformat(),
+            "result": "rejected",
+            "reason": reason,
+        }
 
     def _storage_payload(self) -> dict[str, Any]:
         """Return the minimal data persisted for this source."""

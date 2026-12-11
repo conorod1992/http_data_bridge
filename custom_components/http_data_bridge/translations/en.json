@@ -38,7 +38,7 @@
         },
         "reconfigure": {
           "title": "Reconfigure push source",
-          "description": "Change source settings and decide whether to keep the current entity mappings or rediscover them from a new payload. The source ID and real webhook ID are preserved.",
+          "description": "Change source settings or discover additional fields. Use Edit entities in the HTTP Data Bridge panel to edit or remove existing mappings.",
           "data": {
             "source_name": "Source name",
             "sample_method": "Entity mappings",
@@ -47,7 +47,7 @@
             "enabled": "Enable source"
           },
           "data_description": {
-            "sample_method": "Keep the existing mappings, or replace them by capturing/pasting a new payload.",
+            "sample_method": "Keep your mappings as they are or provide an example to discover more fields.",
             "stale_after": "Seconds without a valid payload before the selected entities become unavailable. Use 0 to disable expiry.",
             "local_only": "Reject requests that do not come from the local network. When disabled and Home Assistant Cloud is available, the shown webhook URL is a Nabu Casa cloudhook.",
             "enabled": "Disable this source without deleting its mappings, entities, or webhook ID."
@@ -69,7 +69,7 @@
         },
         "select_fields": {
           "title": "Choose values",
-          "description": "Select what should become Home Assistant entities. You can choose scalar values, nested objects/arrays, or `$` for the complete JSON payload. Structured or long values can be stored in a sensor attribute.",
+          "description": "Select what should become Home Assistant entities. You can choose scalar values, nested objects/arrays, or `$` for the complete structured payload. When rediscovering, this list shows new fields and keeps your current mappings.",
           "data": {
             "fields": "Values to expose"
           }
@@ -98,8 +98,8 @@
           }
         },
         "confirm": {
-          "title": "Ready to receive data",
-          "description": "Keep the webhook URL secret: anyone who knows it can submit values to this source.\n\n**Webhook URL**\n\n`{webhook_url}`\n\n### cURL\n```bash\n{curl_example}\n```\n\n### JavaScript\n```javascript\n{javascript_example}\n```\n\n### PHP\n```php\n{php_example}\n```\n\nSave the source, then send JSON to this URL with an HTTP POST request."
+          "title": "Review mappings and save",
+          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check which entities received values. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### curl (Bash)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
         },
         "confirm_existing": {
           "title": "Ready to save changes",
@@ -117,6 +117,7 @@
         "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state."
       },
       "abort": {
+        "source_changed": "This source changed in another session. Open its current configuration to review your edits.",
         "reconfigure_successful": "HTTP Data Bridge source was reconfigured successfully."
       }
     }

@@ -525,6 +525,40 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     assert updated.data[CONF_LOCAL_ONLY] is True
 
 
+async def test_native_confirmation_rejects_stale_source_settings(
+    hass: HomeAssistant, entry_factory,
+) -> None:
+    original_url = "https://hooks.example/ORIGINAL_PLACEHOLDER"
+    parent = entry_factory(extra_source_data={CONF_CLOUDHOOK_URL: original_url})
+    source = parent.subentries["test-source-subentry"]
+    result = await parent.start_subentry_reconfigure_flow(hass, source.subentry_id)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        user_input={
+            CONF_SOURCE_NAME: "Pending name",
+            CONF_SAMPLE_METHOD: SAMPLE_METHOD_KEEP,
+            CONF_STALE_AFTER: 300,
+            CONF_LOCAL_ONLY: True,
+            CONF_ENABLED: True,
+        },
+    )
+    assert result["step_id"] == "confirm_existing"
+    hass.config_entries.async_update_subentry(
+        parent, source, title="Current source", data={**source.data, CONF_STALE_AFTER: 90},
+    )
+    with patch(
+        "custom_components.http_data_bridge.config_flow.async_delete_cloudhook",
+        new_callable=AsyncMock,
+    ) as delete_cloudhook:
+        result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "source_changed"
+    assert source.title == "Current source" and source.data[CONF_STALE_AFTER] == 90
+    assert not source.data[CONF_LOCAL_ONLY]
+    assert source.data[CONF_CLOUDHOOK_URL] == original_url
+    delete_cloudhook.assert_not_awaited()
+
+
 async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
     hass: HomeAssistant,
     hass_client,
@@ -567,13 +601,18 @@ async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
             result["flow_id"], user_input={CONF_FIELDS: ["/new_value"]}
         )
         result = await _configure_normal_sensor(hass, result, name="New value")
+        review = result["description_placeholders"]["mapping_review"]
+        assert "Add New value" in review
+        assert "Keep Temperature (missing from this example)" in review
         result = await hass.config_entries.subentries.async_configure(
             result["flow_id"], user_input={}
         )
 
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
-    assert updated.data[CONF_FIELDS][0][FIELD_PATH] == "/new_value"
+    assert {field[FIELD_PATH] for field in updated.data[CONF_FIELDS]} == {
+        "/temperature", "/online", "/new_value",
+    }
 
 
 async def test_invalid_pasted_samples_are_recoverable(
@@ -611,11 +650,11 @@ async def test_invalid_pasted_samples_are_recoverable(
             hass.config_entries.subentries.async_abort(result["flow_id"])
 
 
-async def test_reconfigure_remote_source_to_local_removes_cloudhook_marker(
+async def test_reconfigure_remote_source_to_local_defers_cloud_cleanup(
     hass: HomeAssistant,
     entry_factory,
 ) -> None:
-    """Local-only should immediately stop advertising/relying on an old cloudhook."""
+    """Keep the cleanup marker through the commit and leave Cloud I/O to setup."""
     parent = entry_factory(
         extra_source_data={CONF_CLOUDHOOK_URL: "https://hooks.nabu.casa/old"}
     )
@@ -649,9 +688,7 @@ async def test_reconfigure_remote_source_to_local_removes_cloudhook_marker(
         )
 
     assert result["type"] is FlowResultType.ABORT
-    delete_cloudhook.assert_awaited_once_with(
-        hass, "test-http-data-bridge-webhook"
-    )
+    delete_cloudhook.assert_not_awaited()
     updated = parent.subentries[source.subentry_id]
-    assert CONF_CLOUDHOOK_URL not in updated.data
+    assert updated.data[CONF_CLOUDHOOK_URL] == "https://hooks.nabu.casa/old"
     assert updated.data[CONF_LOCAL_ONLY] is True

@@ -21,6 +21,7 @@ from homeassistant.helpers.event import async_call_later
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
+    CONF_FIELD_SHAPES,
     CONF_FIELDS,
     CONF_LOCAL_ONLY,
     CONF_SOURCE_ID,
@@ -38,14 +39,18 @@ from .const import (
     PLATFORM_SENSOR,
     SUBENTRY_TYPE_SOURCE,
 )
+from .examples import field_shape, mapped_sample_json, sender_example
 from .helpers import (
     JsonValue,
     get_by_pointer,
     iter_json_nodes,
+    json_kind,
+    mapping_value_problem,
     mapping_value_is_available,
     parse_json,
     pointer_to_label,
     sample_display,
+    source_revision,
     suggested_name,
 )
 from .webhooks import (
@@ -59,6 +64,7 @@ from .webhooks import (
 _DRAFTS_KEY = "frontend_management_drafts"
 _DRAFT_TTL_SECONDS = 15 * 60
 _UNSET = object()
+_SOURCE_CHANGED = "This source changed in another session. Review your edits against the current configuration."
 
 
 @dataclass
@@ -72,6 +78,7 @@ class FrontendDraft:
     capture_cloudhook_url: str | None = None
     capture_url: str | None = None
     capture_registered: bool = False
+    capture_error: str | None = None
     cancel_expiry: Callable[[], None] | None = None
 
 
@@ -106,21 +113,6 @@ def _requires_attribute_storage(value: JsonValue) -> bool:
     return not mapping_value_is_available({FIELD_PLATFORM: PLATFORM_SENSOR}, value)
 
 
-def _node_kind(value: JsonValue) -> str:
-    """Return a compact JSON type label for the frontend."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, dict):
-        return "object"
-    if isinstance(value, list):
-        return "array"
-    if isinstance(value, (int, float)):
-        return "number"
-    return "string"
-
-
 def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
     """Serialize sample-node metadata without duplicating large container values."""
     nodes: list[dict[str, Any]] = []
@@ -132,8 +124,8 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 "path": path,
                 "label": pointer_to_label(path),
                 "preview": sample_display(value),
-                "suggested_name": suggested_name(path),
-                "kind": _node_kind(value),
+                "suggested_name": "Value" if path == "" and not isinstance(value, (dict, list)) else suggested_name(path),
+                "kind": json_kind(value),
                 "is_boolean": is_boolean,
                 "is_number": is_number,
                 "requires_attribute": _requires_attribute_storage(value),
@@ -208,30 +200,40 @@ def _validate_stale_after(value: Any) -> int:
     return stale_after
 
 
-def _validate_fields(sample: JsonValue, raw_fields: Any) -> list[dict[str, Any]]:
-    """Validate frontend mapping configuration against the sampled JSON shape."""
-    if not isinstance(raw_fields, list) or not raw_fields:
-        raise ValueError("Select at least one value")
-
-    fields: list[dict[str, Any]] = []
+def _update_mappings(
+    old_fields: list[dict[str, Any]],
+    old_shapes: dict[str, list[str]],
+    raw_fields: list[Any],
+    removed: list[str],
+    sample: JsonValue | object = _UNSET,
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Apply explicit edits, keeping all other mappings even if absent in a draft."""
+    fields = {field[FIELD_PATH]: field for field in old_fields}
+    shapes = dict(old_shapes)
+    if not set(removed) <= fields.keys():
+        raise ValueError("A mapping selected for removal is no longer configured")
+    for path in removed:
+        fields.pop(path, None)
+        shapes.pop(path, None)
     seen_paths: set[str] = set()
     for raw_field in raw_fields:
         if not isinstance(raw_field, dict):
             raise ValueError("Invalid field mapping")
 
         path = str(raw_field.get(FIELD_PATH, ""))
-        if path in seen_paths:
+        if path in seen_paths or path in removed:
             raise ValueError(
                 f"The JSON path {pointer_to_label(path)} is selected more than once"
             )
         seen_paths.add(path)
 
-        try:
-            sample_value = get_by_pointer(sample, path)
-        except (KeyError, TypeError) as err:
-            raise ValueError(
-                f"JSON path {pointer_to_label(path)} is not in the sample"
-            ) from err
+        old = fields.get(path)
+        value = _UNSET
+        if sample is not _UNSET:
+            try:
+                value = get_by_pointer(sample, path)
+            except KeyError:
+                pass
 
         name = _validate_name(raw_field.get(FIELD_NAME, ""))
         platform = str(raw_field.get(FIELD_PLATFORM, ""))
@@ -244,45 +246,42 @@ def _validate_fields(sample: JsonValue, raw_fields: Any) -> list[dict[str, Any]]
             FIELD_PLATFORM: platform,
         }
 
-        if platform == PLATFORM_BINARY_SENSOR:
-            if not isinstance(sample_value, bool):
-                raise ValueError(
-                    f"{pointer_to_label(path)} can only be a binary sensor when the sample is true or false"
-                )
-            fields.append(field)
-            continue
-
-        store_in_attribute = bool(raw_field.get(FIELD_STORE_IN_ATTRIBUTE, False))
-        unit = str(raw_field.get(FIELD_UNIT, "")).strip()
-        if _requires_attribute_storage(sample_value) and not store_in_attribute:
-            raise ValueError(
-                f"{pointer_to_label(path)} must use attribute storage because it cannot fit in a normal sensor state"
-            )
-        if store_in_attribute:
+        if platform == PLATFORM_SENSOR:
+            store_in_attribute = bool(raw_field.get(FIELD_STORE_IN_ATTRIBUTE, False))
+            unit = str(raw_field.get(FIELD_UNIT, "")).strip()
+            if store_in_attribute:
+                field[FIELD_STORE_IN_ATTRIBUTE] = True
             if unit:
-                raise ValueError(
-                    "Attribute-backed sensors cannot have a unit of measurement"
-                )
-            field[FIELD_STORE_IN_ATTRIBUTE] = True
-        elif unit:
-            if not (
-                isinstance(sample_value, (int, float))
-                and not isinstance(sample_value, bool)
-            ):
-                raise ValueError(
-                    "A unit of measurement requires a numeric sample value"
-                )
-            field[FIELD_UNIT] = unit
+                if store_in_attribute:
+                    raise ValueError("Attribute-backed sensors cannot have a unit of measurement")
+                field[FIELD_UNIT] = unit
 
-        fields.append(field)
+        same_type = bool(old) and (
+            (old[FIELD_PLATFORM], bool(old.get(FIELD_STORE_IN_ATTRIBUTE)))
+            == (platform, bool(field.get(FIELD_STORE_IN_ATTRIBUTE)))
+        )
+        unit_changed = field.get(FIELD_UNIT) != (old or {}).get(FIELD_UNIT)
+        problem = mapping_value_problem(field, value) if value is not _UNSET else None
+        if not same_type and value is _UNSET:
+            raise ValueError(f"Provide an example containing {pointer_to_label(path)} to add it or change its type")
+        if problem and (not same_type or (unit_changed and field.get(FIELD_UNIT))):
+            raise ValueError(f"The example value at {pointer_to_label(path)} cannot be used with this entity type or unit")
+        if unit_changed and field.get(FIELD_UNIT) and value is _UNSET:
+            known_number = shapes.get(path, [None])[-1] == "number" or bool(old and old.get(FIELD_UNIT))
+            if not known_number:
+                raise ValueError("Provide a numeric example before adding a unit to this sensor")
 
-    return fields
+        fields[path] = field
+        if value is not _UNSET and not problem:
+            shapes[path] = field_shape(sample, path)
+
+    return list(fields.values()), shapes
 
 
 def _cleanup_removed_entities(
     hass: HomeAssistant,
     source_id: str,
-    old_subentry: ConfigSubentry,
+    old_fields: list[dict[str, Any]],
     new_fields: list[dict[str, Any]],
 ) -> None:
     """Remove registry entries for mappings deleted or moved to another platform."""
@@ -291,7 +290,7 @@ def _cleanup_removed_entities(
         str(field[FIELD_PATH]): str(field[FIELD_PLATFORM]) for field in new_fields
     }
 
-    for old_field in old_subentry.data.get(CONF_FIELDS, []):
+    for old_field in old_fields:
         path = str(old_field[FIELD_PATH])
         old_platform = str(old_field[FIELD_PLATFORM])
         if new_by_path.get(path) == old_platform:
@@ -305,34 +304,11 @@ def _cleanup_removed_entities(
 async def _prepare_endpoint(
     hass: HomeAssistant,
     data: dict[str, Any],
-    *,
-    old_cloudhook_url: str | None = None,
 ) -> tuple[str, bool]:
-    """Prepare source reachability and return URL plus cloudhook creation state."""
-    webhook_id = str(data[CONF_WEBHOOK_ID])
-    local_only = bool(data.get(CONF_LOCAL_ONLY, False))
-
-    if local_only:
-        data.pop(CONF_CLOUDHOOK_URL, None)
-        if old_cloudhook_url and not await async_delete_cloudhook(hass, webhook_id):
-            # Keep only as a cleanup marker. Local-only registration ignores it.
-            data[CONF_CLOUDHOOK_URL] = old_cloudhook_url
-        url, _cloudhook_url, _created = await async_resolve_webhook_url(
-            hass, data, create_cloudhook=False
-        )
-        return url, False
-
-    if old_cloudhook_url:
-        data[CONF_CLOUDHOOK_URL] = old_cloudhook_url
-
+    """Resolve the initial URL and remember any newly created cloudhook."""
     url, cloudhook_url, created = await async_resolve_webhook_url(hass, data)
     if cloudhook_url:
         data[CONF_CLOUDHOOK_URL] = cloudhook_url
-    elif old_cloudhook_url:
-        # Preserve the existing cloudhook identity during a temporary Cloud outage.
-        data[CONF_CLOUDHOOK_URL] = old_cloudhook_url
-    else:
-        data.pop(CONF_CLOUDHOOK_URL, None)
     return url, created
 
 
@@ -345,8 +321,10 @@ async def _capture_handler(
         return json_response({"ok": False, "error": "capture_expired"}, status=410)
 
     try:
-        sample = await async_read_json_payload(request)
+        sample = await async_read_json_payload(request, preserve_numbers=True)
     except PayloadValidationError as err:
+        if not draft.sample_available:
+            draft.capture_error = err.error
         return payload_error_response(err)
 
     if not draft.sample_available:
@@ -379,7 +357,7 @@ async def websocket_prepare_sample(
         return
 
     try:
-        sample = parse_json(raw)
+        sample = parse_json(raw, preserve_numbers=True)
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         connection.send_error(msg["id"], "invalid_json", "Enter valid JSON")
         return
@@ -444,7 +422,11 @@ async def websocket_capture_start(
     draft.capture_cloudhook_url = cloudhook_url
     connection.send_result(
         msg["id"],
-        {"draft_id": draft.draft_id, "capture_url": url},
+        {
+            "draft_id": draft.draft_id,
+            "capture_url": url,
+            "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
+        },
     )
 
 
@@ -468,7 +450,9 @@ async def websocket_capture_status(
         return
 
     if not draft.sample_available:
-        connection.send_result(msg["id"], {"captured": False})
+        connection.send_result(
+            msg["id"], {"captured": False, "rejection": draft.capture_error}
+        )
         return
 
     connection.send_result(
@@ -499,6 +483,7 @@ async def websocket_draft_cancel(
     {
         vol.Required("type"): f"{DOMAIN}/source/save",
         vol.Optional("source_id"): str,
+        vol.Optional("revision"): str,
         vol.Required("name"): str,
         vol.Required("enabled"): bool,
         vol.Required("local_only"): bool,
@@ -506,6 +491,8 @@ async def websocket_draft_cancel(
         vol.Required("replace_mappings"): bool,
         vol.Optional("draft_id"): str,
         vol.Optional("fields", default=[]): list,
+        vol.Optional("remove_paths", default=[]): [str],
+        vol.Optional("use_sample_values", default=False): bool,
     }
 )
 @websocket_api.require_admin
@@ -535,30 +522,45 @@ async def websocket_source_save(
     if source_id_arg and old_subentry is None:
         connection.send_error(msg["id"], "not_found", "Push source not found")
         return
+    expected_revision = msg.get("revision")
+    if old_subentry and expected_revision != source_revision(old_subentry.title, old_subentry.data):
+        connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+        return
 
-    replace_mappings = bool(msg["replace_mappings"])
+    old_fields = list(old_subentry.data.get(CONF_FIELDS, [])) if old_subentry else []
+    old_shapes = dict(old_subentry.data.get(CONF_FIELD_SHAPES, {})) if old_subentry else {}
     draft: FrontendDraft | None = None
-    if old_subentry is None or replace_mappings:
+    if old_subentry is None or msg["replace_mappings"]:
         draft_id = str(msg.get("draft_id", ""))
         draft = _drafts(hass).get(draft_id)
         if draft is None or not draft.sample_available:
             connection.send_error(
                 msg["id"],
                 "sample_required",
-                "Capture or paste an example payload before saving mappings",
+                "The setup example is missing or expired. Use another example to continue.",
             )
             return
-        try:
-            fields = _validate_fields(draft.sample, msg.get("fields", []))
-        except ValueError as err:
-            connection.send_error(msg["id"], "invalid_mapping", str(err))
-            return
-    else:
-        fields = [dict(field) for field in old_subentry.data.get(CONF_FIELDS, [])]
+    try:
+        fields, shapes = _update_mappings(
+            old_fields, old_shapes, msg["fields"], msg["remove_paths"],
+            draft.sample if draft is not None else _UNSET,
+        )
+        if old_subentry is None and not fields:
+            raise ValueError("Select at least one value")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_mapping", str(err))
+        return
 
     enabled = bool(msg["enabled"])
     local_only = bool(msg["local_only"])
     created_cloudhook = False
+    sample_fields = {}
+    if draft is not None and msg["use_sample_values"]:
+        private_json = mapped_sample_json(draft.sample, fields)
+        sample_fields = (
+            {"sample_json": private_json} if private_json is not None
+            else {"sample_warning": "The selected setup values could not fit in a usable example. The working example uses synthetic values."}
+        )
 
     if old_subentry is None:
         source_id = uuid4().hex
@@ -571,6 +573,7 @@ async def websocket_source_save(
             CONF_LOCAL_ONLY: local_only,
             CONF_ENABLED: enabled,
             CONF_FIELDS: fields,
+            CONF_FIELD_SHAPES: shapes,
         }
         try:
             webhook_url, created_cloudhook = await _prepare_endpoint(hass, data)
@@ -600,15 +603,22 @@ async def websocket_source_save(
                 CONF_LOCAL_ONLY: local_only,
                 CONF_ENABLED: enabled,
                 CONF_FIELDS: fields,
+                CONF_FIELD_SHAPES: shapes,
             }
         )
-        old_cloudhook = old_subentry.data.get(CONF_CLOUDHOOK_URL)
         try:
-            webhook_url, created_cloudhook = await _prepare_endpoint(
-                hass,
-                data,
-                old_cloudhook_url=str(old_cloudhook) if old_cloudhook else None,
+            # Reload owns endpoint transitions for an existing source. Do not
+            # delete or create a Cloud endpoint while its old handler is serving.
+            webhook_url, _cloudhook_url, _created = await async_resolve_webhook_url(
+                hass, data, create_cloudhook=False
             )
+            # Compare immediately before the write, with no await in between.
+            if entry.subentries.get(old_subentry.subentry_id) is not old_subentry:
+                connection.send_error(msg["id"], "not_found", "Push source not found")
+                return
+            if expected_revision != source_revision(old_subentry.title, old_subentry.data):
+                connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+                return
             hass.config_entries.async_update_subentry(
                 entry,
                 old_subentry,
@@ -621,8 +631,7 @@ async def websocket_source_save(
             connection.send_error(msg["id"], "save_failed", str(err))
             return
 
-        if replace_mappings:
-            _cleanup_removed_entities(hass, source_id, old_subentry, fields)
+        _cleanup_removed_entities(hass, source_id, old_fields, fields)
 
     if draft is not None:
         await async_delete_management_draft(hass, draft.draft_id)
@@ -633,6 +642,9 @@ async def websocket_source_save(
             "source_id": source_id,
             "webhook_url": webhook_url,
             "created": old_subentry is None,
+            "revision": source_revision(name, data),
+            "example": sender_example(fields, shapes),
+            **sample_fields,
         },
     )
 

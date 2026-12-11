@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from hashlib import sha256
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from typing import Any
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 
 from .const import (
+    CONF_CLOUDHOOK_URL,
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
@@ -22,6 +24,31 @@ JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "Jso
 
 _CANONICAL_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _MAX_JSON_DEPTH = 128
+
+
+def source_revision(title: str, data: Mapping[str, Any]) -> str:
+    """Fingerprint source configuration independently of runtime and Cloud status."""
+    settings = {key: value for key, value in data.items() if key != CONF_CLOUDHOOK_URL}
+    encoded = json.dumps([title, settings], sort_keys=True, separators=(",", ":"))
+    return sha256(encoded.encode()).hexdigest()
+
+
+class SampleInt(int):
+    """A setup-only integer with its original JSON spelling."""
+
+    def __new__(cls, literal: str):
+        value = super().__new__(cls, literal)
+        value.literal = literal
+        return value
+
+
+class SampleFloat(float):
+    """A setup-only finite float with its original JSON spelling."""
+
+    def __new__(cls, literal: str):
+        value = super().__new__(cls, _parse_finite_float(literal))
+        value.literal = literal
+        return value
 
 
 def _reject_json_constant(value: str) -> None:
@@ -52,12 +79,13 @@ def _validate_json_depth(value: JsonValue) -> None:
             stack.extend((child, depth + 1) for child in current)
 
 
-def parse_json(raw: str) -> JsonValue:
+def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
     """Parse strict JSON into the scalar/container types supported by the bridge."""
     parsed: JsonValue = json.loads(
         raw,
         parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_float,
+        parse_int=SampleInt if preserve_numbers else int,
+        parse_float=SampleFloat if preserve_numbers else _parse_finite_float,
     )
     _validate_json_depth(parsed)
     return parsed
@@ -71,6 +99,26 @@ def _escape_pointer_part(part: str) -> str:
 def _unescape_pointer_part(part: str) -> str:
     """Unescape one JSON Pointer segment."""
     return part.replace("~1", "/").replace("~0", "~")
+
+
+def pointer_parts(pointer: str) -> list[str]:
+    """Return decoded segments of a JSON Pointer."""
+    return [_unescape_pointer_part(part) for part in pointer.split("/")[1:]]
+
+
+def json_kind(value: JsonValue) -> str:
+    """Name the type of a JSON value."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    return "number"
 
 
 def iter_json_nodes(value: JsonValue, pointer: str = "") -> Iterator[tuple[str, JsonValue]]:
@@ -110,8 +158,7 @@ def get_by_pointer(value: JsonValue, pointer: str) -> JsonValue:
         raise KeyError(pointer)
 
     current: Any = value
-    for raw_part in pointer[1:].split("/"):
-        part = _unescape_pointer_part(raw_part)
+    for part in pointer_parts(pointer):
         if isinstance(current, dict):
             current = current[part]
             continue
@@ -120,7 +167,10 @@ def get_by_pointer(value: JsonValue, pointer: str) -> JsonValue:
             # non-negative decimal indexes. Reject Python-style negative indexes
             # and leading-zero aliases so an upstream object-to-array shape change
             # cannot silently redirect an existing mapping to a different element.
-            if _CANONICAL_ARRAY_INDEX.fullmatch(part) is None:
+            if (
+                len(part) > len(str(len(current)))
+                or _CANONICAL_ARRAY_INDEX.fullmatch(part) is None
+            ):
                 raise KeyError(pointer)
             try:
                 current = current[int(part)]
@@ -137,7 +187,7 @@ def pointer_to_label(pointer: str) -> str:
     if pointer == "":
         return "$"
 
-    parts = [_unescape_pointer_part(part) for part in pointer[1:].split("/")]
+    parts = pointer_parts(pointer)
     label = ""
     for part in parts:
         if part.isdigit():
@@ -189,26 +239,33 @@ def normalise_sensor_value(value: JsonValue) -> str | int | float | None:
     return None
 
 
-def mapping_value_is_available(field: dict[str, Any], value: JsonValue) -> bool:
-    """Return whether a mapped JSON value can be represented by its HA entity."""
+def mapping_value_problem(field: dict[str, Any], value: JsonValue) -> str | None:
+    """Return a fixed diagnostic code when the entity cannot represent a value."""
     platform = str(field.get(FIELD_PLATFORM, ""))
 
     if platform == PLATFORM_BINARY_SENSOR:
-        return isinstance(value, bool)
+        return None if isinstance(value, bool) else "expected_boolean"
 
     if platform != PLATFORM_SENSOR:
-        return False
+        return "unsupported_entity"
 
     if bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False)):
-        return True
+        return None
 
     if isinstance(value, (dict, list)):
-        return False
+        return "structured_value"
 
     if field.get(FIELD_UNIT) and not (
         isinstance(value, (int, float)) and not isinstance(value, bool)
     ):
-        return False
+        return "expected_number"
 
     normalised = normalise_sensor_value(value)
-    return normalised is None or len(str(normalised)) <= MAX_LENGTH_STATE_STATE
+    if normalised is not None and len(str(normalised)) > MAX_LENGTH_STATE_STATE:
+        return "value_too_long"
+    return None
+
+
+def mapping_value_is_available(field: dict[str, Any], value: JsonValue) -> bool:
+    """Return whether a mapped JSON value can be represented by its HA entity."""
+    return mapping_value_problem(field, value) is None
