@@ -76,17 +76,21 @@ class HttpDataBridgeManager:
             # A later source must not leave earlier webhooks/listeners/storage
             # runtimes active when the parent entry fails setup. Otherwise a
             # retry can immediately fail on duplicate webhook registration.
-            try:
+            started = {
+                subentry_id: runtime.subentry
+                for subentry_id, runtime in self.sources.items()
+            }
+            # Include sources deleted before their runtime could be built.
+            for subentry_id, subentry in (started | pending).items():
                 try:
-                    await self.async_shutdown()
-                finally:
-                    # A different source may have been deleted while the failed
-                    # setup was still waiting, before it could acquire a runtime.
-                    for subentry_id, subentry in pending.items():
-                        if subentry_id not in self.sources:
-                            await self._async_cleanup_removed_source(subentry)
-            except Exception:  # pragma: no cover - defensive cleanup logging
-                _LOGGER.exception("Error rolling back partial HTTP Data Bridge setup")
+                    if runtime := self.sources.get(subentry_id):
+                        await self._async_shutdown_source(runtime)
+                    else:
+                        await self._async_cleanup_removed_source(subentry)
+                except Exception:
+                    _LOGGER.exception(
+                        "Error rolling back HTTP Data Bridge source %s", subentry_id
+                    )
             raise
 
     async def _async_setup_source(self, subentry: ConfigSubentry) -> None:
@@ -198,12 +202,15 @@ class HttpDataBridgeManager:
     async def async_shutdown(self) -> None:
         """Unload all source runtimes and clean sources removed by an update."""
         for runtime in self.sources.values():
-            if runtime.webhook_registered:
-                webhook.async_unregister(self.hass, runtime.webhook_id)
-                runtime.webhook_registered = False
+            await self._async_shutdown_source(runtime)
 
-            await runtime.async_shutdown()
-            await self._async_cleanup_removed_source(runtime.subentry)
+    async def _async_shutdown_source(self, runtime: HttpDataBridgeRuntime) -> None:
+        if runtime.webhook_registered:
+            webhook.async_unregister(self.hass, runtime.webhook_id)
+            runtime.webhook_registered = False
+
+        await runtime.async_shutdown()
+        await self._async_cleanup_removed_source(runtime.subentry)
 
     async def _async_cleanup_removed_source(
         self, subentry: ConfigSubentry, *, cloudhook_deleted: bool = False

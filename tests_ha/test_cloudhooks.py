@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import MappingProxyType
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
@@ -368,6 +368,77 @@ async def test_source_deleted_during_another_sources_cloud_setup_is_cleaned(
             await hass.async_block_till_done()
             assert store.key not in hass_storage
             cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "REMOVED_WEBHOOK_PLACEHOLDER")
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_setup_rollback_after_deleted_source_cleanup_error(
+    hass: HomeAssistant, hass_storage, entry_factory, caplog, cancelled: bool,
+) -> None:
+    hass.config.components.add("cloud")
+    entry = entry_factory()
+    waiting_source = entry.subentries["test-source-subentry"]
+    removed = []
+    for label in ("B", "C"):
+        source_id = f"removed-{label}"
+        subentry = ConfigSubentry(
+            data=MappingProxyType({
+                **waiting_source.data,
+                CONF_SOURCE_ID: source_id,
+                CONF_WEBHOOK_ID: f"{label}_WEBHOOK_PLACEHOLDER",
+                CONF_CLOUDHOOK_URL: f"https://hooks.example/{label}_PLACEHOLDER",
+            }),
+            subentry_type=SUBENTRY_TYPE_SOURCE,
+            title=f"Source {label}",
+            unique_id=None,
+        )
+        hass.config_entries.async_add_subentry(entry, subentry)
+        store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{source_id}")
+        await store.async_save({"values": {"/temperature": 21}, "last_received": None})
+        assert store.key in hass_storage
+        removed.append((subentry, store.key))
+
+    creating, resume = asyncio.Event(), asyncio.Event()
+    setup_error = RuntimeError("Source A setup failed")
+    cloud = _fake_cloud()
+    cloud.CloudNotAvailable = ConnectionError
+
+    async def create(_hass, _webhook_id):
+        creating.set()
+        await resume.wait()
+        raise setup_error
+
+    cloud.async_get_or_create_cloudhook.side_effect = create
+    cleanup_error = asyncio.CancelledError("Rollback cancelled") if cancelled else OSError("Source B Cloud cleanup failed")
+    cloud.async_delete_cloudhook.side_effect = [cleanup_error, None]
+    with (
+        patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud),
+        patch("custom_components.http_data_bridge.data.webhook.async_register", wraps=webhook.async_register) as register,
+    ):
+        manager = HttpDataBridgeManager(hass, entry)
+        setup = asyncio.create_task(manager.async_setup())
+        try:
+            await asyncio.wait_for(creating.wait(), timeout=5)
+            for subentry, _ in removed:
+                assert hass.config_entries.async_remove_subentry(entry, subentry.subentry_id)
+        finally:
+            resume.set()
+            expected = asyncio.CancelledError if cancelled else RuntimeError
+            with pytest.raises(expected) as error:
+                await setup
+
+    register.assert_not_called()
+    if cancelled:
+        assert str(error.value) == "Rollback cancelled"
+        cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "B_WEBHOOK_PLACEHOLDER")
+        return
+
+    assert error.value is setup_error
+    assert cloud.async_delete_cloudhook.await_args_list == [
+        call(hass, "B_WEBHOOK_PLACEHOLDER"),
+        call(hass, "C_WEBHOOK_PLACEHOLDER"),
+    ]
+    assert all(key not in hass_storage for _, key in removed)
+    assert "Source B Cloud cleanup failed" in caplog.text
 
 
 async def test_already_absent_cloudhook_counts_as_successful_cleanup(
