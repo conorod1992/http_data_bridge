@@ -33,6 +33,17 @@ def source_revision(title: str, data: Mapping[str, Any]) -> str:
     return sha256(encoded.encode()).hexdigest()
 
 
+class IntegerOutOfRange(ValueError):
+    """An integer would be rejected by Home Assistant's JSON serializer."""
+
+
+def _parse_integer(literal: str, *, preserve: bool) -> int:
+    """Bound even very long literals before converting them to Python integers."""
+    if len(literal) > 20 or not -(2**63) <= (value := int(literal)) < 2**64:
+        raise IntegerOutOfRange("Quote large identifiers as JSON strings")
+    return SampleInt(literal) if preserve else value
+
+
 class SampleInt(int):
     """A setup-only integer with its original JSON spelling."""
 
@@ -74,9 +85,14 @@ def _validate_json_depth(value: JsonValue) -> None:
             raise ValueError("JSON nesting is too deep")
 
         if isinstance(current, dict):
+            for key in current:
+                # Escaped lone surrogates parse in Python but cannot be sent to HA.
+                key.encode("utf-8")
             stack.extend((child, depth + 1) for child in current.values())
         elif isinstance(current, list):
             stack.extend((child, depth + 1) for child in current)
+        elif isinstance(current, str):
+            current.encode("utf-8")
 
 
 def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
@@ -84,7 +100,7 @@ def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
     parsed: JsonValue = json.loads(
         raw,
         parse_constant=_reject_json_constant,
-        parse_int=SampleInt if preserve_numbers else int,
+        parse_int=lambda literal: _parse_integer(literal, preserve=preserve_numbers),
         parse_float=SampleFloat if preserve_numbers else _parse_finite_float,
     )
     _validate_json_depth(parsed)

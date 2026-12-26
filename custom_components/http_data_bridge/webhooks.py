@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.network import NoURLAvailableError
 
 from .const import CONF_CLOUDHOOK_URL, CONF_LOCAL_ONLY, CONF_WEBHOOK_ID, MAX_PAYLOAD_BYTES
-from .helpers import JsonValue, parse_json
+from .helpers import IntegerOutOfRange, JsonValue, parse_json
 
 
 class PayloadValidationError(Exception):
@@ -141,6 +141,8 @@ async def async_read_json_payload(
 
     try:
         return parse_json(raw.decode("utf-8"), preserve_numbers=preserve_numbers)
+    except IntegerOutOfRange as err:
+        raise PayloadValidationError("integer_out_of_range", HTTPStatus.BAD_REQUEST) from err
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as err:
         raise PayloadValidationError("invalid_json", HTTPStatus.BAD_REQUEST) from err
 
@@ -158,5 +160,6 @@ async def async_handle_payload_request(runtime: Any, request: Request) -> Respon
         runtime.record_rejection(err.error)
         return payload_error_response(err)
 
-    await runtime.async_accept_payload(payload)
+    if not await runtime.async_accept_payload(payload):
+        return json_response({"ok": False, "error": "source_changed"}, status=503)
     return json_response({"ok": True})

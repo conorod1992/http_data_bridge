@@ -33,20 +33,18 @@ async def async_setup_entry(
     """Set up sensors for every configured push-source subentry."""
     manager: HttpDataBridgeManager = entry.runtime_data
 
-    for runtime in manager.sources.values():
-        fields = [
-            field
-            for field in runtime.config.get(CONF_FIELDS, [])
-            if field.get(FIELD_PLATFORM) == PLATFORM_SENSOR
-        ]
-        entities: list[SensorEntity] = [
-            HttpDataBridgeSensor(runtime, field) for field in fields
-        ]
-        entities.append(HttpDataBridgeLastReceivedSensor(runtime))
-        async_add_entities(
-            entities,
-            config_subentry_id=runtime.subentry.subentry_id,
-        )
+    manager.register_platform(async_add_entities, _entities)
+
+
+def _entities(runtime: HttpDataBridgeRuntime) -> list[SensorEntity]:
+    """Build sensors for one source."""
+    entities: list[SensorEntity] = [
+        HttpDataBridgeSensor(runtime, field)
+        for field in runtime.config.get(CONF_FIELDS, [])
+        if field.get(FIELD_PLATFORM) == PLATFORM_SENSOR
+    ]
+    entities.append(HttpDataBridgeLastReceivedSensor(runtime))
+    return entities
 
 
 class HttpDataBridgeSensor(HttpDataBridgeEntity, SensorEntity):
@@ -132,6 +130,7 @@ class HttpDataBridgeLastReceivedSensor(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to runtime updates."""
+        self._runtime.track_entity(self)
         self.async_on_remove(
             self._runtime.async_add_listener(self._async_handle_runtime_update)
         )

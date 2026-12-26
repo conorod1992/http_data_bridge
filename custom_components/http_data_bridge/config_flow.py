@@ -58,6 +58,7 @@ from .helpers import (
     iter_json_nodes,
     mapping_value_problem,
     parse_json,
+    IntegerOutOfRange,
     pointer_to_label,
     sample_display,
     source_revision,
@@ -357,6 +358,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         if user_input is not None:
             try:
                 sample = _parse_sample(raw_sample)
+            except IntegerOutOfRange:
+                errors[CONF_SAMPLE_PAYLOAD] = "integer_out_of_range"
             except OverflowError:
                 errors[CONF_SAMPLE_PAYLOAD] = "payload_too_large"
             except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):

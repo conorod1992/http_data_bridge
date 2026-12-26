@@ -108,6 +108,7 @@
       },
       "error": {
         "invalid_json": "Enter valid JSON.",
+        "integer_out_of_range": "Quote large identifiers as JSON strings. Integers must fit in a signed or unsigned 64-bit value.",
         "payload_too_large": "The example payload is too large. The maximum size is 256 KiB.",
         "no_payload_received": "No valid payload has been captured yet. Send a JSON POST to the temporary URL, then continue.",
         "select_at_least_one": "Select at least one value.",

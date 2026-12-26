@@ -202,24 +202,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_register_frontend(hass)
     if not manager.matches_configured_sources():
         # An edit during setup may have landed before the listener was attached.
-        hass.config_entries.async_schedule_reload(entry.entry_id)
+        await manager.async_sync()
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload all HTTP Data Bridge source entities and webhooks."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if not unload_ok:
-        return False
-
     manager: HttpDataBridgeManager = entry.runtime_data
-    await manager.async_shutdown()
-    return True
+    async with manager.lock:
+        if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+            return False
+        await manager.async_shutdown()
+        return True
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the parent when a source subentry is added, changed, or removed."""
-    hass.config_entries.async_schedule_reload(entry.entry_id)
+    """Reconcile only changed sources, including edits from the native flow."""
+    if manager := getattr(entry, "runtime_data", None):
+        await manager.async_sync()
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

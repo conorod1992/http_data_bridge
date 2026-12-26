@@ -1,0 +1,184 @@
+"""Exercise real streaming requests, entry changes and disk-backed checkpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import patch
+
+import pytest
+
+from homeassistant.config_entries import ConfigSubentry
+from homeassistant.helpers import entity_registry as er
+
+from custom_components.http_data_bridge import data, webhooks
+from custom_components.http_data_bridge.const import DOMAIN
+
+SUB = "test-source-subentry"
+URL = "/api/webhook/test-http-data-bridge-webhook"
+
+
+@pytest.fixture
+def hass_config_dir(tmp_path):
+    """Use a private on-disk HA configuration for each test."""
+    (tmp_path / ".storage").mkdir(exist_ok=True)
+    return str(tmp_path)
+
+
+@pytest.fixture
+def hass_storage():
+    """Disable the pytest plugin's in-memory storage for this module."""
+    return {}
+
+
+async def _start(hass, entry_factory, **options):
+    entry = entry_factory(local_only=True, **options)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry, entry.runtime_data.sources[SUB]
+
+
+def _snapshot(path):
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))["data"]["values"]
+
+
+async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_client):
+    """Pause a rename mid-swap. Another source must still ingest and publish."""
+    entry, original = await _start(hass, entry_factory)
+    registry = er.async_get(hass)
+    original_id = registry.async_get_entity_id("sensor", DOMAIN, "test-source-id:/temperature")
+    registry.async_update_entity(original_id, new_entity_id="sensor.custom_reading")
+    other = ConfigSubentry(
+        data=MappingProxyType({
+            **original.config, "source_id": "b", "source_name": "Second", "webhook_id": "second",
+        }),
+        subentry_type="source", title="Second", unique_id=None,
+    )
+    assert hass.config_entries.async_add_subentry(entry, other)
+    await hass.async_block_till_done()
+    second = entry.runtime_data.sources[other.subentry_id]
+    client = await hass_client()
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_load = data.HttpDataBridgeRuntime.async_load
+
+    async def hold_load(runtime):
+        started.set()
+        await resume.wait()
+        await real_load(runtime)
+
+    with patch.object(data.HttpDataBridgeRuntime, "async_load", hold_load):
+        try:
+            hass.config_entries.async_update_subentry(entry, original.subentry, title="Renamed")
+            await asyncio.wait_for(started.wait(), 5)
+            response = await client.post(URL, json={"temperature": 42})
+            assert response.status == 503
+            assert (await response.json())["error"] == "source_changed"
+            response = await client.post("/api/webhook/second", json={"temperature": 24})
+            assert await response.json() == {"ok": True}
+            entity_id = registry.async_get_entity_id("sensor", DOMAIN, "b:/temperature")
+            assert hass.states.get(entity_id).state == "24"
+        finally:
+            resume.set()
+        await hass.async_block_till_done()
+    assert entry.runtime_data.sources[other.subentry_id] is second
+    assert second.last_request["applied"] == 1
+    assert entry.runtime_data.sources[SUB] is not original
+    assert (await client.post(URL, json={"temperature": 3})).status == 200
+    assert hass.states.get("sensor.custom_reading").state == "3"
+
+
+@pytest.mark.parametrize("delete", [True, False])
+async def test_late_post_cannot_write_after_retirement(
+    hass, entry_factory, hass_client, delete, monkeypatch
+):
+    """Complete an actual split HTTP body only after removal or replacement."""
+    monkeypatch.setattr(data, "STORAGE_SAVE_DELAY", 0.05)
+    entry, runtime = await _start(hass, entry_factory, stale_after=90)
+    path = Path(runtime._store.path)
+    client = await hass_client()
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_reader = webhooks.async_read_json_payload
+
+    async def delayed_body():
+        yield b'{"temperature":'
+        await resume.wait()
+        yield b'42}'
+
+    async def observe(*args, **kwargs):
+        started.set()
+        return await real_reader(*args, **kwargs)
+
+    with patch.object(webhooks, "async_read_json_payload", side_effect=observe):
+        post = asyncio.ensure_future(client.post(URL, data=delayed_body()))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            if delete:
+                assert hass.config_entries.async_remove_subentry(entry, SUB)
+                async with asyncio.timeout(5):
+                    while runtime.webhook_registered:
+                        await asyncio.sleep(0.01)
+            else:
+                assert await hass.config_entries.async_reload(entry.entry_id)
+                assert (await client.post(URL, json={"temperature": 12})).status == 200
+        finally:
+            resume.set()
+        response = await post
+    assert response.status == 503
+    assert await response.json() == {"ok": False, "error": "source_changed"}
+    assert runtime.last_received is None and runtime._cancel_stale_timer is None
+    await asyncio.sleep(0.12)
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(_snapshot, path) == (
+        None if delete else {"/temperature": 12}
+    )
+
+
+async def test_steady_updates_bound_disk_lag(hass, entry_factory, monkeypatch):
+    """Require two distinct on-disk checkpoints without a quiet interval."""
+    assert data.STORAGE_SAVE_DELAY == 10
+    monkeypatch.setattr(data, "STORAGE_SAVE_DELAY", 0.2)
+    entry, runtime = await _start(hass, entry_factory)
+    path = Path(runtime._store.path)
+    written = set()
+    value = 0
+    async with asyncio.timeout(5):
+        while len(written) < 2:
+            value += 1
+            await runtime.async_accept_payload({"temperature": value})
+            await asyncio.sleep(0.02)
+            if snapshot := await hass.async_add_executor_job(_snapshot, path):
+                written.add(snapshot["/temperature"])
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": value}
+
+
+async def test_integer_bounds_and_nested_snapshot_are_atomic(
+    hass, entry_factory, hass_client, hass_ws_client
+):
+    """Never acknowledge a value which breaks the store or the admin socket."""
+    entry, runtime = await _start(hass, entry_factory, fields=[
+        {"path": "/temp", "name": "Temp", "platform": "sensor"},
+        {"path": "/ids", "name": "IDs", "platform": "sensor", "store_in_attribute": True},
+    ])
+    client = await hass_client()
+    valid = {"ids": [-(2**63), 2**64 - 1], "temp": 14}
+    assert (await client.post(URL, data=json.dumps(valid))).status == 200
+    previous = runtime.last_received
+    for literal in (str(-(2**63) - 1), str(2**64), "9" * 5000):
+        response = await client.post(URL, data='{"temp":25,"ids":[{"id":' + literal + '}]}')
+        assert response.status == 400
+        assert (await response.json())["error"] == "integer_out_of_range"
+        assert runtime.last_received == previous
+        assert runtime.values == {"/temp": 14, "/ids": valid["ids"]}
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+    assert (await ws.receive_json())["success"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == runtime.values
+    assert (await client.post(URL, json={"ids": [str(2**64)], "temp": 25})).status == 200
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == {"/temp": 25, "/ids": [str(2**64)]}

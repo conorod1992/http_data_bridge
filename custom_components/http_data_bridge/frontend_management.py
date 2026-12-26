@@ -48,6 +48,7 @@ from .helpers import (
     mapping_value_problem,
     mapping_value_is_available,
     parse_json,
+    IntegerOutOfRange,
     pointer_to_label,
     sample_display,
     source_revision,
@@ -358,6 +359,9 @@ async def websocket_prepare_sample(
 
     try:
         sample = parse_json(raw, preserve_numbers=True)
+    except IntegerOutOfRange as err:
+        connection.send_error(msg["id"], "integer_out_of_range", str(err))
+        return
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         connection.send_error(msg["id"], "invalid_json", "Enter valid JSON")
         return

@@ -336,7 +336,7 @@ async def test_saved_settings_are_reported_before_the_endpoint_is_ready(
     runtime = entry.runtime_data.sources["test-source-subentry"]
     revision = (await _snapshot(ws))["revision"]
 
-    with patch.object(hass.config_entries, "async_schedule_reload"):
+    with patch.object(entry.runtime_data, "async_sync"):
         saved = await _ws_call(ws, {
             "type": f"{DOMAIN}/source/save", "source_id": "test-source-id", "revision": revision,
             "name": "Renamed source", "enabled": True, "local_only": True, "stale_after": 25,
