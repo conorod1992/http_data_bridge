@@ -32,8 +32,10 @@ jobs:
         run: |
           php --ri curl
           python tests_shared/check_senders.py
-      - name: Validate release version metadata
-        run: python scripts/set_release_version.py --check
+      - name: Validate version metadata and release recovery with local Git fixtures
+        run: |
+          python scripts/set_release_version.py --check
+          python -m unittest discover -s scripts -p 'test_*.py'
 
   ha-contracts:
     name: HA contracts (${{ matrix.homeassistant }})
