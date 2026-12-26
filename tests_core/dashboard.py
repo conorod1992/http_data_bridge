@@ -136,8 +136,27 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             confirm = pending.get_by_text("Confirm", exact=True).last
             await confirm.click()
             await confirm.wait_for(state="hidden")
-            await page.wait_for_timeout(500)
+            source = (await call("sources"))["sources"][0]
+            res = await session.post(
+                base + urlsplit(source["webhook_url"]).path,
+                json={"temperature": 18.2, "online": True},
+            )
+            assert (await res.json())["ok"]
+            await card.get_by_text("Matched 2 of 2 mappings", exact=False).wait_for()
             await screenshot("desktop")
+            before = (await call("sources"))["sources"][0]
+            await card.locator('[data-action="preview"]').click()
+            await panel.locator('[data-key="preview"]').fill('{"temperature": 20.5}')
+            await panel.locator('[data-action="preview-run"]').click()
+            feedback = panel.locator("[data-preview-result]")
+            await feedback.filter(has_text="Would become unavailable").wait_for()
+            assert "Would update" in await feedback.inner_text()
+            await screenshot("preview")
+            await panel.locator('[data-action="preview-close"]').click()
+            assert "18.2" in await card.inner_text()
+            after = (await call("sources"))["sources"][0]
+            assert after["last_received"] == before["last_received"]
+            assert after["last_request"] == before["last_request"]
             await page.set_viewport_size({"width": 360, "height": 780})
             await page.wait_for_timeout(750)
             record(
@@ -232,12 +251,12 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await page.wait_for_url(
                 base + "/config/integrations/integration/http_data_bridge"
             )
+            await panel.wait_for(state="hidden")
             await page.get_by_text("Room A", exact=True).first.wait_for()
             record(
                 "Settings linked away",
                 not await panel.is_visible(),
-                "Room A visible",
-                await page.get_by_text("Room A", exact=True).first.is_visible(),
+                "Room A found on the integration screen",
             )
             await page.go_back()
             await card.wait_for()
