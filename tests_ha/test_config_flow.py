@@ -716,3 +716,23 @@ async def test_removed_source_aborts_native_confirmation(hass, entry_factory):
     final = await hass.config_entries.subentries.async_configure(flow["flow_id"], user_input={})
     assert final["type"] == "abort" and final["reason"] == "source_removed"
     assert not entry.subentries
+
+
+async def test_native_measurement_preset_requires_matching_unit(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    result = await _enter_pasted_sample(hass, parent, local_only=True)
+    configure = hass.config_entries.subentries.async_configure
+    flow = result["flow_id"]
+    await configure(flow, user_input={CONF_FIELDS: ["/temperature"]})
+    result = await configure(flow, user_input={FIELD_NAME: "Outside", FIELD_PLATFORM: "sensor"})
+    assert result["step_id"] == "configure_sensor"
+    settings = {FIELD_STORE_IN_ATTRIBUTE: False, "preset": "temperature"}
+    invalid = await configure(flow, user_input={**settings, FIELD_UNIT: "W"})
+    assert invalid["errors"]["preset"] == "invalid_preset"
+    review = await configure(flow, user_input={**settings, FIELD_UNIT: "°F"})
+    assert review["step_id"] == "confirm"
+    summary = review["description_placeholders"]["mapping_review"]
+    assert "Temperature" in summary and "°F" in summary and "/temperature" in summary
+    result = await configure(flow, user_input={})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_FIELDS][0]["preset"] == "temperature"

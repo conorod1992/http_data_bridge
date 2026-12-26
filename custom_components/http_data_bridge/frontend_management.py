@@ -36,6 +36,7 @@ from .const import (
     FIELD_NAME,
     FIELD_PATH,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     MAX_PAYLOAD_BYTES,
@@ -58,6 +59,7 @@ from .helpers import (
     source_revision,
     suggested_name,
 )
+from .presets import apply_preset
 from .webhooks import (
     PayloadValidationError,
     async_read_json_payload,
@@ -310,11 +312,14 @@ def _update_mappings(
                     raise ValueError("Attribute-backed sensors cannot have a unit of measurement")
                 field[FIELD_UNIT] = unit
 
+        apply_preset(field, str(raw_field.get(FIELD_PRESET, "")))
         same_type = bool(old) and (
             (old[FIELD_PLATFORM], bool(old.get(FIELD_STORE_IN_ATTRIBUTE)))
             == (platform, bool(field.get(FIELD_STORE_IN_ATTRIBUTE)))
         )
-        unit_changed = field.get(FIELD_UNIT) != (old or {}).get(FIELD_UNIT)
+        unit_changed = any(
+            field.get(key) != (old or {}).get(key) for key in (FIELD_UNIT, FIELD_PRESET)
+        )
         problem = mapping_value_problem(field, value) if value is not _UNSET else None
         if not same_type and value is _UNSET:
             raise ValueError(f"Provide an example containing {pointer_to_label(path)} to add it or change its type")

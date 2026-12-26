@@ -144,6 +144,7 @@ class HttpDataBridgePanel extends HTMLElement {
       platform: field.platform,
       store_in_attribute: !!field.attribute_backed,
       unit: field.unit || "",
+      preset: field.preset || "",
       exampleKind: field.example_kind,
     }));
     return {
@@ -277,17 +278,25 @@ class HttpDataBridgePanel extends HTMLElement {
 
     const mapping = this._editor.mappings.get(path);
     if (!mapping) return;
+    if (field === "preset") {
+      mapping.preset = target.value;
+      const preset = this._data?.presets?.[mapping.preset];
+      if (preset && !preset.units.includes(mapping.unit)) mapping.unit = preset.units[0];
+      this._render();
+    }
+    if (field === "unit") mapping.unit = target.value;
     if (field === "platform") {
       mapping.platform = target.value;
       if (mapping.platform === "binary_sensor") {
         mapping.store_in_attribute = false;
         mapping.unit = "";
+        mapping.preset = "";
       }
       this._render();
     }
     if (field === "store" && target instanceof HTMLInputElement) {
       mapping.store_in_attribute = target.checked;
-      if (mapping.store_in_attribute) mapping.unit = "";
+      if (mapping.store_in_attribute) Object.assign(mapping, { unit: "", preset: "" });
       this._render();
     }
   }
@@ -302,6 +311,7 @@ class HttpDataBridgePanel extends HTMLElement {
       platform: structured ? "sensor" : node.is_boolean ? "binary_sensor" : "sensor",
       store_in_attribute: structured || !!node.requires_attribute,
       unit: "",
+      preset: "",
     };
   }
 
@@ -462,6 +472,7 @@ class HttpDataBridgePanel extends HTMLElement {
         mapping.platform = "sensor";
         mapping.store_in_attribute = true;
         mapping.unit = "";
+        mapping.preset = "";
         this._editor.mappings.set(path, mapping);
         this._expandAncestors(path);
       }
@@ -710,6 +721,9 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._editor.mode === "add" && !this._editor.mappings.size) return "Choose at least one value to add to Home Assistant.";
     for (const mapping of this._editor.mappings.values()) {
       if (!mapping.name.trim()) return "Every selected value needs an entity name.";
+      if (mapping.preset && !this._data?.presets?.[mapping.preset]?.units.includes(mapping.unit)) {
+        return `Choose an appropriate unit for ${mapping.name}.`;
+      }
       const node = this._editor.nodes.find((item) => item.path === mapping.path);
       const old = this._editor.existing.find((field) => field.path === mapping.path);
       if (!old || this._typeChanged(mapping, old)) {
@@ -751,6 +765,7 @@ class HttpDataBridgePanel extends HTMLElement {
               name: mapping.name.trim(),
               platform: mapping.platform,
               ...(mapping.store_in_attribute ? { store_in_attribute: true } : {}),
+              ...(mapping.preset ? { preset: mapping.preset } : {}),
               ...(!mapping.store_in_attribute && mapping.unit.trim()
                 ? { unit: mapping.unit.trim() }
                 : {}),
@@ -828,7 +843,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _sameMapping(a, b) {
     if (!a || !b) return a === b;
-    return a.name === b.name && a.unit === b.unit && !this._typeChanged(a, b);
+    return a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !this._typeChanged(a, b);
   }
 
   _restorePendingEdits(editor, source) {
@@ -1094,6 +1109,7 @@ class HttpDataBridgePanel extends HTMLElement {
       missing: "Field missing. Include this JSON path in the next request.",
       expected_boolean: "Send true or false without quotes.",
       expected_number: "Send a JSON number without quotes for this unit.",
+      negative_counter: "Use a non-negative energy reading for an increasing counter.",
       structured_value: "Send a single value or use attribute storage for this mapping.",
       value_too_long: "Shorten the value to 255 characters or use attribute storage.",
       unsupported_entity: "Check the entity type in Edit entities.",
@@ -1301,7 +1317,7 @@ class HttpDataBridgePanel extends HTMLElement {
         <small>${mapping.platform === "binary_sensor" ? "Binary sensors are designed for simple Yes/No or On/Off values." : "Sensors hold a value such as text, a number, or a timestamp."}</small>
       </label>
       ${sensor ? `<label class="check attribute-option"><input data-path="${this._esc(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute instead of the sensor state</b><small>Home Assistant sensor states are limited to 255 characters. Use this for long text or structured data.${requiredAttribute ? ` Required for this example (${this._esc(friendly)} cannot fit in a normal sensor state).` : ""}</small></span></label>` : ""}
-      ${canHaveUnit ? `<label>Unit of measurement <input data-path="${this._esc(node.path)}" data-field="unit" value="${this._esc(mapping.unit || "")}" placeholder="e.g. °C, %, W"><small>Optional. Use only if this number has a real unit.</small></label>` : ""}
+      ${canHaveUnit ? this._measurementControls(mapping) : ""}
       ${warning ? `<small class="problem">${this._esc(warning)}</small>` : ""}
       ${this._technical ? `<small>Technical path: <code>${this._esc(node.label)}</code> · ${this._esc(this._technicalType(node))}</small>` : ""}
     </div>`;
@@ -1401,6 +1417,25 @@ class HttpDataBridgePanel extends HTMLElement {
     </section>`;
   }
 
+  _measurementControls(field) {
+    const path = this._esc(field.path);
+    const presets = this._data?.presets || {};
+    const preset = presets[field.preset];
+    return `<label>Measurement preset
+      <select data-path="${path}" data-field="preset">
+        <option value="">Generic sensor</option>
+        ${Object.entries(presets).map(([key, item]) => `<option value="${this._esc(key)}" ${field.preset === key ? "selected" : ""}>${this._esc(item.label)}</option>`).join("")}
+      </select>
+      <small>${field.preset === "energy_increasing" ? "Use only for an increasing meter. Home Assistant treats a decrease as a reset." : "Choose a preset to enable long-term statistics for this measurement."}</small>
+    </label>
+    <label>Unit of measurement
+      ${preset
+        ? `<select data-path="${path}" data-field="unit">${preset.units.map((unit) => `<option ${unit === field.unit ? "selected" : ""}>${this._esc(unit)}</option>`).join("")}</select>`
+        : `<input data-path="${path}" data-field="unit" value="${this._esc(field.unit || "")}" placeholder="Optional, e.g. °C, %, W">`}
+      <small>Use the unit sent in your JSON.</small>
+    </label>`;
+  }
+
   _entitiesStep() {
     const editor = this._editor;
     return `<div class="mapping-step">
@@ -1415,7 +1450,7 @@ class HttpDataBridgePanel extends HTMLElement {
           <div class="entity-heading"><b>${this._esc(field.name)}</b><small>${this._esc(field.path || "$")} · ${this._entityType(field)}</small></div>
           <div class="mapping-editor">
             <label>Home Assistant entity name<input data-path="${path}" data-field="name" value="${this._esc(field.name)}"></label>
-            ${numeric ? `<label>Unit of measurement<input data-path="${path}" data-field="unit" value="${this._esc(field.unit)}"></label>` : ""}
+            ${numeric ? this._measurementControls(field) : ""}
             <div><button data-action="remove-mapping" data-path="${path}">Remove mapping</button></div>
           </div>
         </section>`;
@@ -1435,6 +1470,8 @@ class HttpDataBridgePanel extends HTMLElement {
       const field = after || before;
       const typeChanged = before && after && this._typeChanged(after, before);
       const details = [];
+      const presetLabel = (item) => this._data?.presets?.[item?.preset]?.label || "Generic sensor";
+      if (before && after && before.preset !== after.preset) details.push(`Preset from ${presetLabel(before)} to ${presetLabel(after)}`);
       if (before && after && before.name !== after.name) details.push(`Name from ${before.name} to ${after.name}`);
       if (before && after && before.unit !== after.unit) details.push(`Unit from ${before.unit || "none"} to ${after.unit || "none"}`);
       if (typeChanged) details.push(`Type from ${this._entityType(before)} to ${this._entityType(after)}`);
@@ -1442,7 +1479,7 @@ class HttpDataBridgePanel extends HTMLElement {
       if (typeChanged && before.platform !== after.platform) details.push("A different entity ID will be created.");
       const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
       const warning = editor.reviewBack === "mappings" && after && this._exampleProblem(after, this._nodeMap().get(path));
-      return `<li><b>${action}</b><div><strong>${this._esc(field.name)}</strong><small><code>${this._esc(path || "$")}</code> · ${this._entityType(field)}</small>
+      return `<li><b>${action}</b><div><strong>${this._esc(field.name)}</strong><small><code>${this._esc(path || "$")}</code> · ${this._entityType(field)}${field.preset ? ` · ${this._esc(presetLabel(field))}` : ""}${field.unit ? ` · ${this._esc(field.unit)}` : ""}</small>
         ${details.map((detail) => `<small>${this._esc(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${this._esc(warning)}</small>` : ""}</div></li>`;
     });

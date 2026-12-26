@@ -14,6 +14,7 @@ from homeassistant.const import MAX_LENGTH_STATE_STATE
 from .const import (
     CONF_CLOUDHOOK_URL,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     PLATFORM_BINARY_SENSOR,
@@ -275,6 +276,8 @@ def mapping_value_problem(field: dict[str, Any], value: JsonValue) -> str | None
         isinstance(value, (int, float)) and not isinstance(value, bool)
     ):
         return "expected_number"
+    if field.get(FIELD_PRESET) == "energy_increasing" and isinstance(value, (int, float)) and value < 0:
+        return "negative_counter"
 
     normalised = normalise_sensor_value(value)
     if normalised is not None and len(str(normalised)) > MAX_LENGTH_STATE_STATE:

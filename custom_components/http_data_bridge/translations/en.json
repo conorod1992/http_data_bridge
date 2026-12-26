@@ -90,10 +90,12 @@
           "description": "{storage_guidance}\n\nHome Assistant sensor states are limited to {state_limit} characters. With attribute storage enabled, the sensor state is the time the value was received and the complete JSON value is available in the `value` attribute.",
           "data": {
             "store_in_attribute": "Store value in an attribute",
+            "preset": "Measurement preset",
             "unit": "Unit of measurement"
           },
           "data_description": {
             "store_in_attribute": "Use this for long text, objects, arrays, or a complete JSON payload. The `value` attribute is excluded from Recorder history to avoid database growth.",
+            "preset": "Choose a preset only for numeric readings in the listed units. Enter the matching unit below. An increasing energy counter treats a decrease as a meter reset.",
             "unit": "Optional for a normal numeric sensor. Units are not available when the value is stored in an attribute because the sensor state becomes a timestamp."
           }
         },
@@ -115,6 +117,7 @@
         "binary_requires_boolean": "Only JSON true/false values can be configured as binary sensors.",
         "empty_name": "Enter a name.",
         "attribute_required": "This example cannot fit safely in a normal Home Assistant sensor state. Keep attribute storage enabled.",
+        "invalid_preset": "Choose a numeric sensor and enter one of the units shown for this preset. Energy counters must be non-negative.",
         "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state."
       },
       "abort": {

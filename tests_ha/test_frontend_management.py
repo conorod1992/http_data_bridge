@@ -867,3 +867,70 @@ async def test_capture_cleanup_failure_does_not_mask_save(
         cloud.async_delete_cloudhook.side_effect = None
         await pending_cleanup(hass).async_run()
         assert pending_cleanup(hass).counts["cloudhooks"] == 0
+
+
+@pytest.mark.parametrize(
+    ("preset", "unit", "device_class", "state_class"),
+    [
+        ("temperature", "°C", "temperature", "measurement"),
+        ("temperature", "°F", "temperature", "measurement"),
+        ("power", "W", "power", "measurement"),
+        ("power", "kW", "power", "measurement"),
+        ("energy_increasing", "kWh", "energy", "total_increasing"),
+        ("", "W", None, None),
+    ],
+)
+async def test_measurement_presets_publish_ha_metadata(
+    hass, entry_factory, hass_ws_client, hass_client, preset, unit, device_class, state_class
+):
+    """Only explicit presets add statistics metadata. Reload preserves it."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"reading":18.5}')
+    request = _save_message(
+        replace_mappings=True, draft_id=draft,
+        fields=[_mapping("/reading", "Reading", unit=unit, preset=preset)],
+    )
+    saved = await _ws_call(ws, request)
+    assert saved["success"], saved
+    await hass.async_block_till_done()
+    source = await _snapshot(ws, saved["result"]["source_id"])
+    field = source["fields"][0]
+    assert field["preset"] == preset and field["unit"] == unit
+    client = await hass_client()
+    path = urlsplit(source["webhook_url"]).path
+    assert (await client.post(path, json={"reading": 18.5})).status == 200
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    state = hass.states.get(field["entity_id"])
+    assert state.state not in ("unknown", "unavailable")
+    assert state.attributes.get("device_class") == device_class
+    assert state.attributes.get("state_class") == state_class
+    if preset == "energy_increasing":
+        await client.post(path, json={"reading": -1})
+        assert hass.states.get(field["entity_id"]).state == "unavailable"
+        await client.post(path, json={"reading": 0})
+        assert float(hass.states.get(field["entity_id"]).state) == 0
+
+
+async def test_measurement_presets_reject_unsupported_combinations(
+    hass, entry_factory, hass_ws_client
+):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"x":-1,"y":true}')
+    for field in [
+        _mapping("/x", "X", unit="W", preset="temperature"),
+        _mapping("/x", "X", unit="kWh", preset="energy_increasing"),
+        _mapping("/x", "X", unit="kW", preset="unsupported"),
+        _mapping("/x", "X", preset="power", store_in_attribute=True),
+        _mapping("/y", "Y", PLATFORM_BINARY_SENSOR, preset="power"),
+    ]:
+        result = await _ws_call(ws, _save_message(
+            replace_mappings=True, draft_id=draft, fields=[field],
+        ))
+        assert result["error"]["code"] == "invalid_mapping"
+    assert len(entry.subentries) == 1
+    await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft})

@@ -42,6 +42,7 @@ from .const import (
     FIELD_NAME,
     FIELD_PATH,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     MAX_PAYLOAD_BYTES,
@@ -65,6 +66,7 @@ from .helpers import (
     source_revision,
     suggested_name,
 )
+from .presets import PRESETS, apply_preset
 from .webhooks import (
     PayloadValidationError,
     async_read_json_payload,
@@ -578,9 +580,16 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     field[FIELD_STORE_IN_ATTRIBUTE] = True
                 elif unit:
                     field[FIELD_UNIT] = unit
-                self._field_configs.append(field)
-                self._pending_field = None
-                return await self._advance_field()
+                try:
+                    apply_preset(field, str(user_input.get(FIELD_PRESET, "")))
+                except ValueError:
+                    errors[FIELD_PRESET] = "invalid_preset"
+                if field.get(FIELD_PRESET) and mapping_value_problem(field, sample):
+                    errors[FIELD_PRESET] = "invalid_preset"
+                if not errors:
+                    self._field_configs.append(field)
+                    self._pending_field = None
+                    return await self._advance_field()
 
         schema: dict[vol.Marker, Any] = {
             vol.Required(
@@ -593,6 +602,16 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             ): selector.BooleanSelector(),
         }
         if is_number:
+            options = [selector.SelectOptionDict(value="", label="Generic sensor")]
+            options.extend(
+                selector.SelectOptionDict(
+                    value=key, label=f"{preset.label} ({', '.join(preset.units)})"
+                )
+                for key, preset in PRESETS.items()
+            )
+            schema[vol.Optional(
+                FIELD_PRESET, default=user_input.get(FIELD_PRESET, "") if user_input else ""
+            )] = selector.SelectSelector(selector.SelectSelectorConfig(options=options))
             schema[
                 vol.Optional(
                     FIELD_UNIT,
@@ -662,7 +681,15 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         return fields, shapes
 
     def _mapping_review(self) -> str:
-        lines = [f"- Add {field[FIELD_NAME]}" for field in self._field_configs]
+        def details(field: dict[str, Any]) -> str:
+            preset = PRESETS.get(field.get(FIELD_PRESET))
+            label = preset.label if preset else (
+                "Attribute" if field.get(FIELD_STORE_IN_ATTRIBUTE) else field[FIELD_PLATFORM]
+            )
+            unit = f" · {field[FIELD_UNIT]}" if field.get(FIELD_UNIT) else ""
+            return f" · `{field[FIELD_PATH] or '$'}` · {label}{unit}"
+
+        lines = [f"- Add {field[FIELD_NAME]}{details(field)}" for field in self._field_configs]
         for field in self._existing_fields():
             path = field[FIELD_PATH]
             note = ""
@@ -670,7 +697,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 note = " (missing from this example)"
             elif mapping_value_problem(field, self._sample_fields[path]):
                 note = " (example is incompatible with the current entity)"
-            lines.append(f"- Keep {field[FIELD_NAME]}{note}")
+            lines.append(f"- Keep {field[FIELD_NAME]}{note}{details(field)}")
         return "\n".join(lines)
 
     async def async_step_confirm_existing(

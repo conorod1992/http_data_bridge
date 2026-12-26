@@ -28,6 +28,7 @@ from .const import (
     FIELD_NAME,
     FIELD_PATH,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     MAX_PAYLOAD_BYTES,
@@ -50,6 +51,7 @@ from .helpers import (
     pointer_to_label,
     source_revision,
 )
+from .presets import PRESETS
 from .webhooks import async_resolve_webhook_url, cloud_connected
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
@@ -234,6 +236,7 @@ async def _source_snapshot(
                 "path_label": pointer_to_label(path),
                 "platform": str(field[FIELD_PLATFORM]),
                 "unit": str(field.get(FIELD_UNIT, "")),
+                "preset": str(field.get(FIELD_PRESET, "")),
                 "example_kind": shapes[path][-1] if shapes.get(path) else None,
                 "attribute_backed": attribute_backed,
                 "available": field_available,
@@ -297,6 +300,10 @@ async def websocket_sources(
         {
             "entry_id": entry.entry_id,
             "sources": sources,
+            "presets": {
+                key: {"label": preset.label, "units": list(preset.units)}
+                for key, preset in PRESETS.items()
+            },
         },
     )
 
