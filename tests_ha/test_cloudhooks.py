@@ -10,6 +10,7 @@ import pytest
 
 from homeassistant.components import webhook
 from homeassistant.config_entries import ConfigSubentry
+from homeassistant.const import EVENT_COMPONENT_LOADED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
@@ -575,3 +576,64 @@ async def test_storage_cleanup_failure_retries_without_stranding_handlers(
     await pending_cleanup(hass).async_run()
     assert pending_cleanup(hass).counts["stores"] == 0
     assert runtime._store.key not in hass_storage
+
+
+async def test_expired_cloud_subscription_does_not_advertise_saved_hook(hass):
+    """Stored URLs are only a candidate while Cloud can serve them."""
+    hass.config.components.add("cloud")
+    cloud = _fake_cloud()
+    cloud.async_active_subscription.return_value = False
+    data = {CONF_WEBHOOK_ID: "one", CONF_CLOUDHOOK_URL: "https://hooks.example/one"}
+    with patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud):
+        url, hook, created = await async_resolve_webhook_url(hass, data)
+    assert url.endswith("/api/webhook/one")
+    assert hook is None and not created
+    cloud.async_get_or_create_cloudhook.assert_not_awaited()
+
+
+async def test_late_cloud_start_and_bounded_timeout_while_local_source_runs(
+    hass, entry_factory, hass_client, monkeypatch,
+):
+    """A later Cloud setup retries the remote path without interrupting local POSTs."""
+    entry = entry_factory(local_only=True)
+    original = entry.subentries["test-source-subentry"]
+    remote = ConfigSubentry(
+        data=MappingProxyType({
+            **original.data, CONF_SOURCE_ID: "second", CONF_WEBHOOK_ID: "second",
+            CONF_LOCAL_ONLY: False,
+        }), subentry_type=SUBENTRY_TYPE_SOURCE, title="Remote", unique_id=None,
+    )
+    assert hass.config_entries.async_add_subentry(entry, remote)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    client = await hass_client()
+    runtime = entry.runtime_data.sources[original.subentry_id]
+    cloud = _fake_cloud()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def stalled(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    cloud.async_get_or_create_cloudhook.side_effect = stalled
+    monkeypatch.setattr("custom_components.http_data_bridge.webhooks._CLOUD_TIMEOUT", 0.3)
+    with patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud):
+        hass.config.components.add("cloud")
+        hass.bus.async_fire(EVENT_COMPONENT_LOADED, {"component": "cloud"})
+        await asyncio.wait_for(started.wait(), 5)
+        for temp in range(10):
+            response = await client.post("/api/webhook/test-http-data-bridge-webhook", json={"temperature": temp})
+            assert response.status == 200 and await response.json() == {"ok": True}
+            assert runtime.values == {"/temperature": temp}
+        await asyncio.wait_for(cancelled.wait(), 5)
+        assert CONF_CLOUDHOOK_URL not in remote.data
+        assert entry.runtime_data.sources[remote.subentry_id].webhook_registered
+        cloud.async_get_or_create_cloudhook.side_effect = None
+        cloud.async_get_or_create_cloudhook.return_value = "https://hooks.example/restored"
+        await cloud.async_listen_connection_change.call_args.args[1](None)
+        await hass.async_block_till_done()
+        assert remote.data[CONF_CLOUDHOOK_URL] == "https://hooks.example/restored"
+        assert entry.runtime_data.sources[original.subentry_id] is runtime
