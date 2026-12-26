@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
+from custom_components.http_data_bridge.cleanup import cleanup_counts
 from custom_components.http_data_bridge.const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -142,6 +143,7 @@ async def test_manager_retries_and_clears_deferred_cloudhook_cleanup(
     ) as delete_cloudhook:
         first = HttpDataBridgeManager(hass, entry)
         await first.async_setup()
+        assert cleanup_counts(hass)["cloudhooks"] == 1
         assert (
             entry.subentries["test-source-subentry"].data[CONF_CLOUDHOOK_URL]
             == "https://hooks.nabu.casa/old"
@@ -150,6 +152,7 @@ async def test_manager_retries_and_clears_deferred_cloudhook_cleanup(
 
         second = HttpDataBridgeManager(hass, entry)
         await second.async_setup()
+        assert cleanup_counts(hass)["cloudhooks"] == 0
         assert CONF_CLOUDHOOK_URL not in entry.subentries["test-source-subentry"].data
         await second.async_shutdown()
 
@@ -503,7 +506,7 @@ async def test_cloud_timeout_and_reconnect_keep_local_handler(
 
 @pytest.mark.parametrize("unloaded", [True, False])
 async def test_source_cleanup_retries_after_reload(
-    hass: HomeAssistant, entry_factory, hass_storage, unloaded: bool,
+    hass: HomeAssistant, entry_factory, hass_storage, hass_ws_client, unloaded: bool,
 ) -> None:
     """Exercise native removal while active or unloaded and retry from storage."""
     from custom_components.http_data_bridge.cleanup import pending_cleanup
@@ -527,6 +530,11 @@ async def test_source_cleanup_retries_after_reload(
         assert hass_storage[f"{DOMAIN}.pending_cleanup"]["data"] == {
             "cloudhooks": [runtime.webhook_id], "stores": [],
         }
+        ws = await hass_ws_client(hass)
+        await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+        status = (await ws.receive_json())["result"]
+        assert status["pending_cleanup"] == {"cloudhooks": 1, "stores": 0}
+        assert runtime.webhook_id not in str(status)
 
         # Simulate the in-memory queue being lost between sessions.
         del hass.data[DOMAIN]["cleanup"]
@@ -535,6 +543,8 @@ async def test_source_cleanup_retries_after_reload(
         await hass.async_block_till_done()
         assert cloud.async_delete_cloudhook.await_count == 2
         assert pending_cleanup(hass).counts == {"cloudhooks": 0, "stores": 0}
+        await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+        assert not any((await ws.receive_json())["result"]["pending_cleanup"].values())
 
 
 async def test_storage_cleanup_failure_retries_without_stranding_handlers(

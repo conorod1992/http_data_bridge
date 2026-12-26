@@ -1180,6 +1180,15 @@ class HttpDataBridgePanel extends HTMLElement {
     })[status] || status;
   }
 
+  _cleanupNotice() {
+    const { cloudhooks, stores } = this._data?.pending_cleanup || {};
+    if (!cloudhooks && !stores) return "";
+    const items = [];
+    if (stores) items.push(`${stores} stored snapshot${stores === 1 ? "" : "s"}`);
+    if (cloudhooks) items.push(`${cloudhooks} Cloud webhook${cloudhooks === 1 ? "" : "s"}`);
+    return `<p class="notice" role="status">Cleanup pending for ${escapeHtml(items.join(" and "))}. HTTP Data Bridge will retry automatically.${cloudhooks ? " Check the Home Assistant Cloud connection if this persists." : ""}</p>`;
+  }
+
   _card(source) {
     const fields = source.fields
       .map((field, index) => {
@@ -1744,6 +1753,7 @@ class HttpDataBridgePanel extends HTMLElement {
         </div>
         ${this.constructor.needsReload ? '<p class="notice" role="status">HTTP Data Bridge was updated. Finish any edits, then <button data-action="reload-panel">Reload page</button>.</p>' : ""}
         ${this._notice ? `<p class="notice" role="status">${escapeHtml(this._notice)}</p>` : ""}
+        ${this._cleanupNotice()}
         ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${escapeHtml(this._refreshError)}</div>` : ""}
         ${cards}`);
     this._setMenuContext();

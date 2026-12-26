@@ -16,6 +16,7 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
+from .cleanup import cleanup_counts
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -300,6 +301,7 @@ async def websocket_sources(
         {
             "entry_id": entry.entry_id,
             "sources": sources,
+            "pending_cleanup": cleanup_counts(hass),
             "presets": {
                 key: {"label": preset.label, "units": list(preset.units)}
                 for key, preset in PRESETS.items()

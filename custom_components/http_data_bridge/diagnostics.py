@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from .cleanup import pending_cleanup
+from .cleanup import cleanup_counts
 from .const import (
     CONF_ENABLED,
     CONF_FIELDS,
@@ -66,5 +66,5 @@ async def async_get_config_entry_diagnostics(
         "home_assistant_version": HA_VERSION,
         "integration_version": str(integration.version),
         "sources": sources,
-        "pending_cleanup": pending_cleanup(hass).counts,
+        "pending_cleanup": cleanup_counts(hass),
     }

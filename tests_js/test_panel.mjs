@@ -33,6 +33,12 @@ await import(panelPath);
 const Panel = customElements.get("http-data-bridge-panel");
 assert.ok(Panel, "panel custom element should register");
 const panel = new Panel();
+assert.equal(panel._cleanupNotice(), "");
+panel._data = { pending_cleanup: { cloudhooks: 1, stores: 2 } };
+assert.match(panel._cleanupNotice(), /2 stored snapshots and 1 Cloud webhook/);
+panel._data = { pending_cleanup: { cloudhooks: 0, stores: 0 } };
+assert.equal(panel._cleanupNotice(), "");
+panel._data = null;
 
 panel._editor = {
   existing: [],

@@ -149,6 +149,7 @@ class HttpDataBridgeManager:
                     if runtime := self.sources.get(subentry_id):
                         await self._async_shutdown_source(runtime)
                     else:
+                        self.starting.discard(subentry_id)
                         await self._async_cleanup_removed_source(subentry)
                 except Exception:
                     _LOGGER.exception(
@@ -281,7 +282,7 @@ class HttpDataBridgeManager:
         for runtime in self.sources.values():
             runtime.retire()
             self._unregister(runtime)
-        for runtime in self.sources.values():
+        for runtime in tuple(self.sources.values()):
             try:
                 await self._async_shutdown_source(runtime)
             except Exception:
@@ -297,6 +298,9 @@ class HttpDataBridgeManager:
         try:
             await runtime.async_shutdown()
         finally:
+            # The observer takes over any later removal, including while a
+            # different source is still being flushed during entry unload.
+            self.sources.pop(runtime.subentry.subentry_id, None)
             await self._async_cleanup_removed_source(runtime.subentry)
 
     async def _async_cleanup_removed_source(

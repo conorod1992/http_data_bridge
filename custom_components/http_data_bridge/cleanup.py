@@ -114,6 +114,18 @@ def pending_cleanup(hass: HomeAssistant) -> PendingCleanup:
     return domain["cleanup"]
 
 
+def cleanup_counts(hass: HomeAssistant) -> dict[str, int]:
+    """Include remote URLs awaiting deletion on sources switched to local-only."""
+    counts = pending_cleanup(hass).counts
+    counts["cloudhooks"] += sum(
+        1
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        for source in entry.subentries.values()
+        if source.data.get(CONF_LOCAL_ONLY) and source.data.get(CONF_CLOUDHOOK_URL)
+    )
+    return counts
+
+
 async def async_cleanup_cloudhook(hass: HomeAssistant, webhook_id: str) -> None:
     """Remove an unowned Cloud endpoint or leave a durable retry record."""
     await pending_cleanup(hass).async_run(hook=webhook_id)

@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import threading
 from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
 
-from homeassistant.config_entries import ConfigSubentry
+from homeassistant.config_entries import ConfigEntryState, ConfigSubentry
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.http_data_bridge import data, webhooks
@@ -182,3 +184,108 @@ async def test_integer_bounds_and_nested_snapshot_are_atomic(
     assert (await client.post(URL, json={"ids": [str(2**64)], "temp": 25})).status == 200
     assert await hass.config_entries.async_reload(entry.entry_id)
     assert entry.runtime_data.sources[SUB].values == {"/temp": 25, "/ids": [str(2**64)]}
+
+
+@pytest.mark.parametrize("delete", [False, True])
+async def test_handover_drains_an_in_progress_disk_write(
+    hass, entry_factory, monkeypatch, delete
+):
+    """Stop a real executor write while a newer snapshot and a handover arrive."""
+    monkeypatch.setattr(data, "STORAGE_SAVE_DELAY", 0.05)
+    entry, runtime = await _start(hass, entry_factory)
+    path = Path(runtime._store.path)
+    writing, release = asyncio.Event(), threading.Event()
+    real_write = type(runtime._store)._write_prepared_data
+
+    def hold_first_write(store, *args, **kwargs):
+        if store is runtime._store and not release.is_set():
+            hass.loop.call_soon_threadsafe(writing.set)
+            assert release.wait(10)
+        real_write(store, *args, **kwargs)
+
+    monkeypatch.setattr(type(runtime._store), "_write_prepared_data", hold_first_write)
+    try:
+        assert await runtime.async_accept_payload({"temperature": 10})
+        await asyncio.wait_for(writing.wait(), 5)
+        assert await runtime.async_accept_payload({"temperature": 20})
+        if delete:
+            assert hass.config_entries.async_remove_subentry(entry, SUB)
+        else:
+            hass.config_entries.async_update_subentry(entry, runtime.subentry, title="Renamed")
+        async with asyncio.timeout(5):
+            while not runtime._retired:
+                await asyncio.sleep(0.01)
+        assert entry.runtime_data.sources.get(SUB) is runtime
+    finally:
+        release.set()
+    await hass.async_block_till_done()
+    if not delete:
+        new = entry.runtime_data.sources[SUB]
+        assert new is not runtime and new.values == {"/temperature": 20}
+        assert await new.async_accept_payload({"temperature": 30})
+        assert await hass.config_entries.async_reload(entry.entry_id)
+    assert await hass.async_add_executor_job(_snapshot, path) == (
+        None if delete else {"/temperature": 30}
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_panel_deletion_without_live_source(
+    hass, entry_factory, hass_ws_client, failed
+):
+    """The admin socket can remove storage after unload or a failed setup."""
+    entry, runtime = await _start(hass, entry_factory)
+    path = Path(runtime._store.path)
+    assert await runtime.async_accept_payload({"temperature": 19})
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    if failed:
+        with patch.object(data.HttpDataBridgeRuntime, "async_load", side_effect=ConfigEntryError("fixture")):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert await hass.async_add_executor_job(_snapshot, path) == {"/temperature": 19}
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+    source = (await ws.receive_json())["result"]["sources"][0]
+    await ws.send_json_auto_id({
+        "type": f"{DOMAIN}/source/delete", "source_id": runtime.source_id,
+        "revision": source["revision"],
+    })
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(_snapshot, path) is None
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert not entry.runtime_data.sources
+
+
+async def test_delete_while_unloading_a_later_source(hass, entry_factory):
+    """Deletion after a writer drained must still remove its snapshot."""
+    entry, first = await _start(hass, entry_factory)
+    path = Path(first._store.path)
+    assert await first.async_accept_payload({"temperature": 30})
+    other = ConfigSubentry(
+        data=MappingProxyType({
+            **first.config, "source_id": "other", "webhook_id": "other-hook",
+        }), subentry_type="source", title="Other", unique_id=None,
+    )
+    assert hass.config_entries.async_add_subentry(entry, other)
+    await hass.async_block_till_done()
+    second = entry.runtime_data.sources[other.subentry_id]
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_shutdown = second.async_shutdown
+
+    async def hold_second():
+        started.set()
+        await resume.wait()
+        await real_shutdown()
+
+    with patch.object(second, "async_shutdown", hold_second):
+        task = hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert await hass.async_add_executor_job(_snapshot, path) == {"/temperature": 30}
+            assert hass.config_entries.async_remove_subentry(entry, SUB)
+        finally:
+            resume.set()
+        assert await task
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(_snapshot, path) is None
