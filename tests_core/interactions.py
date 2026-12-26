@@ -96,16 +96,37 @@ async def check_editor(page, item, session, base, call):
     await item.get_by_text("sensor.office_online", exact=True).wait_for()
     assert not await item.get_by_text("binary_sensor.office_online", exact=True).count()
 
+    async def analyze_large(name, sample):
+        raw = json.dumps(sample, separators=(",", ":"))
+        await page.locator('[data-key="sample"]').fill(raw)
+        start = await page.evaluate("performance.now()")
+        await click("analyze")
+        await page.locator('[data-key="search"]').wait_for()
+        elapsed, size = await page.evaluate(
+            """start => [
+            Math.round(performance.now()-start),
+            new TextEncoder().encode(JSON.stringify(panel._editor.nodes)).length
+        ]""",
+            start,
+        )
+        print(
+            name,
+            "input bytes",
+            len(raw.encode()),
+            "node bytes",
+            size,
+            "click to selection including WebSocket (ms)",
+            elapsed,
+            flush=True,
+        )
+
     # Real narrow viewport. Search to the last of 4,000 flat fields, expand a
     # long token and verify that the text fits the selection column.
     await page.set_viewport_size({"width": 360, "height": 780})
     await discover("paste")
     payload = {f"x{i}": i for i in range(4000)}
     payload["x3999"] = "LongToken" * 24
-    await page.locator('[data-key="sample"]').fill(
-        json.dumps(payload, separators=(",", ":"))
-    )
-    await click("analyze")
+    await analyze_large("Flat", payload)
     await page.locator('[data-action="show-more"]').first.wait_for()
     assert await page.locator(".leaf-node").count() <= 100
     timing = await page.evaluate("""() => {
@@ -128,6 +149,19 @@ async def check_editor(page, item, session, base, call):
     )
     await click("technical")
     await page.locator(".technical").filter(has_text="/x3999").wait_for()
+    await click("editor-cancel")
+
+    await discover("paste")
+    rooms = [{"temp": 21, "online": True, "id": i} for i in range(1000)]
+    await analyze_large("Nested", {"rooms": rooms})
+    await page.locator('[data-key="search"]').fill("/rooms/999/temp")
+    await page.locator('[data-field="selected"][data-path="/rooms/999/temp"]').check()
+    field = page.locator('[data-field="name"][data-path="/rooms/999/temp"]')
+    assert await field.input_value() == "Item 1000 Temp"
+    await page.locator('[data-key="search"]').fill("/rooms/999")
+    assert await field.count() == 1
+    await click("review")
+    await page.locator(".review-list").filter(has_text="/rooms/999/temp").wait_for()
     await click("editor-cancel")
 
 

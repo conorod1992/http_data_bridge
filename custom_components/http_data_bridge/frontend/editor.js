@@ -87,8 +87,19 @@ export function acceptSample(editor, result) {
   editor.step = "mappings";
 }
 
+const savedIndexes = new WeakMap();
+
+// Each edit starts from an immutable snapshot, replaced on conflict review.
+export function savedMappings(editor) {
+  const { existing } = editor;
+  if (!savedIndexes.has(existing)) {
+    savedIndexes.set(existing, new Map(existing.map((field) => [field.path, field])));
+  }
+  return savedIndexes.get(existing);
+}
+
 export function visibleMappings(editor) {
-  const saved = new Set(editor.existing.map((mapping) => mapping.path));
+  const saved = savedMappings(editor);
   return [
     ...editor.existing,
     ...[...editor.mappings.values()].filter((item) => !saved.has(item.path)),

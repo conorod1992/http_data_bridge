@@ -1,5 +1,5 @@
 // Stateless HTML for mapping, discovery and review. User data is escaped here.
-import { exampleProblem, technicalType, typeChanged, visibleMappings } from "./editor.js";
+import { exampleProblem, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
 import { parentPath, searchNodes, treeIndex, visibleGroup } from "./mapping-tree.js";
 
 export function escapeHtml(value) {
@@ -175,7 +175,7 @@ export class MappingView {
     const root = this._index.byPath.get("");
     const topLevel = root && !this._structured(root) ? [root] : this._children("");
     const query = this._editor.search?.trim();
-    const matches = query ? searchNodes(this._editor.nodes, query) : topLevel;
+    const matches = query ? searchNodes(this._editor.nodes, query, this._expanded) : topLevel;
     const leafCount = this._leafCount();
     const containerCount = this._containerCount();
     const selectedCount = this._editor.mappings.size;
@@ -198,8 +198,8 @@ export class MappingView {
   }
 
   _missingMappings() {
-    const { existing, mappings } = this._editor;
-    const savedPaths = new Set(existing.map((field) => field.path));
+    const { mappings } = this._editor;
+    const savedPaths = savedMappings(this._editor);
     const nodes = this._index.byPath;
     const missing = visibleMappings(this._editor).filter((field) => !nodes.has(field.path));
     if (!missing.length) return "";
@@ -243,7 +243,7 @@ export class MappingView {
         const path = escapeHtml(old.path);
         const field = editor.mappings.get(old.path);
         if (!field) return `<div class="info-box"><b>${escapeHtml(old.name)} will be removed</b><div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
-        const pending = !editor.existing.some((item) => item.path === old.path);
+        const pending = !savedMappings(editor).has(old.path);
         const numeric = field.platform === "sensor" && !field.store_in_attribute && (this._index.byPath.get(old.path)?.is_number || old.exampleKind === "number" || field.unit);
         return `<section class="tree-node">
           <div class="entity-heading"><b>${escapeHtml(field.name)}${pending ? " · Pending addition" : ""}</b><small>${escapeHtml(field.path || "$")} · ${this._entityType(field)}</small></div>
@@ -263,7 +263,7 @@ export class MappingView {
 
   review() {
     const editor = this._editor;
-    const saved = new Map(editor.existing.map((field) => [field.path, field]));
+    const saved = savedMappings(editor);
     const rows = [...new Set([...saved.keys(), ...editor.mappings.keys()])].map((path) => {
       const before = saved.get(path);
       const after = editor.mappings.get(path);

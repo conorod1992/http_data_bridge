@@ -1,4 +1,4 @@
-import { acceptSample, backStep, changeBuilderMode, draftTimeLeft, exampleProblem, newBuilder, newEditor, typeChanged } from "./editor.js";
+import { acceptSample, backStep, changeBuilderMode, draftTimeLeft, exampleProblem, newBuilder, newEditor, savedMappings, typeChanged } from "./editor.js";
 import { builderPayload, senderCode } from "./senders.js";
 import { escapeHtml, MappingView } from "./mapping-view.js";
 import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
@@ -285,7 +285,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _defaultMap(node) {
-    const old = this._editor.existing.find((field) => field.path === node.path);
+    const old = savedMappings(this._editor).get(node.path);
     if (old) return { ...old };
     const structured = node.kind === "object" || node.kind === "array";
     return {
@@ -458,7 +458,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (action === "remove-mapping" || action === "restore-mapping") {
       const path = button.dataset.path;
       if (action === "remove-mapping") this._editor.mappings.delete(path);
-      else this._editor.mappings.set(path, { ...this._editor.existing.find((field) => field.path === path) });
+      else this._editor.mappings.set(path, { ...savedMappings(this._editor).get(path) });
       this._render();
       return;
     }
@@ -760,7 +760,7 @@ class HttpDataBridgePanel extends HTMLElement {
         return `Choose an appropriate unit for ${mapping.name}.`;
       }
       const node = this._nodeMap().get(mapping.path);
-      const old = this._editor.existing.find((field) => field.path === mapping.path);
+      const old = savedMappings(this._editor).get(mapping.path);
       if (!old || typeChanged(mapping, old)) {
         const problem = exampleProblem({ ...mapping, exampleKind: null }, node);
         if (problem) return `${mapping.name} · ${problem}`;
@@ -894,7 +894,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _restorePendingEdits(editor, source) {
     const current = this._newEditor(source, editor.step);
-    const previous = new Map(editor.existing.map((field) => [field.path, field]));
+    const previous = savedMappings(editor);
     let overlappingEdits = false;
     for (const path of new Set([...previous.keys(), ...editor.mappings.keys()])) {
       const before = previous.get(path);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   acceptSample, backStep, changeBuilderMode, draftTimeLeft,
-  newBuilder, newEditor, visibleMappings,
+  newBuilder, newEditor, savedMappings, visibleMappings,
 } from "../custom_components/http_data_bridge/frontend/editor.js";
 import {
   searchNodes, showMore, treeIndex, visibleGroup,
@@ -24,6 +24,11 @@ const nodes = [{ path: "", kind: "object" }];
 for (let index = 0; index < 4000; index++) nodes.push({ path: `/key_${index}`, kind: "number" });
 const editor = newEditor({ source_id: "one", fields: [{ path: "/old", name: "Old" }] }, "entities", builder);
 editor.mappings.get("/old").name = "Pending name";
+assert.equal(savedMappings(editor), savedMappings(editor));
+assert.equal(savedMappings(editor).get("/old").name, "Old");
+const rooms = [{ path: "/rooms" }, { path: "/rooms/0" }, { path: "/rooms/0/temp" }];
+assert.deepEqual(searchNodes(rooms, "rooms", new Set(["/rooms", "/rooms/0"])), [rooms[0]]);
+assert.deepEqual(searchNodes(rooms, "temp", new Set(["/rooms", "/rooms/0"])), [rooms[2]]);
 const expires = "2026-03-04T10:15:00Z";
 acceptSample(editor, { draft_id: "draft", expires_at: expires, nodes });
 editor.mappings.set("/key_3999", { path: "/key_3999", name: "Extra" });
