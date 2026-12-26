@@ -109,3 +109,13 @@ async def test_preview_predicts_real_mapping_results_without_writes(
         str(index): result["reason"]
         for index, result in enumerate(incompatible["result"]["outcomes"])
     }
+
+
+async def test_preview_identifies_a_disabled_source(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True, enabled=False)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    source = await _source(ws)
+    preview = await _call(ws, "source/preview", source_id=source["source_id"],
+                          revision=source["revision"], sample_payload='{"temperature": 42}')
+    assert {row["action"] for row in preview["result"]["outcomes"]} == {"source_disabled"}

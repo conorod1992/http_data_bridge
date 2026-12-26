@@ -502,10 +502,11 @@ async def check_browser(hass, session, base, rpc, call):
                 assert "true or false" in feedback
                 assert hass.states.get(id_entity).state == "9007199254740993"
                 await click("preview-close")
-                from interactions import check_editor, check_sender
+                from interactions import check_editor, check_sender, check_stale_delete
 
                 await check_editor(page, item, session, base, call)
                 await check_sender(page, item, call)
+                await check_stale_delete(page, item, call)
                 record(
                     "Draft recovery, 4,000-field search and multi-admin checks passed"
                 )

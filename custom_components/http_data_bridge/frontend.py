@@ -438,7 +438,9 @@ async def websocket_preview(
     for index, field in enumerate(runtime.config[CONF_FIELDS]):
         problem = unmatched.get(str(index))
         entity_id, disabled, _ = _entity_status(hass, runtime.source_id, field)
-        if disabled or not runtime.enabled:
+        if not runtime.enabled:
+            action = "source_disabled"
+        elif disabled:
             action = "disabled"
         elif not entity_id:
             action = "unregistered"

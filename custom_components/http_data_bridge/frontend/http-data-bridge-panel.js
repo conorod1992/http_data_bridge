@@ -378,6 +378,8 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "delete") {
+      this._error = "";
+      this._notice = "";
       this._delete = this._source(id);
       this._render();
       return;
@@ -850,13 +852,13 @@ class HttpDataBridgePanel extends HTMLElement {
 
   async _deleteSource() {
     if (!this._delete || this._busy) return;
+    const id = this._delete.source_id;
     this._busy = true;
     this._requestNumber += 1;
     this._error = "";
     this._notice = "";
     this._render();
     try {
-      const id = this._delete.source_id;
       await this._ws("source/delete", { source_id: id, revision: this._delete.revision });
       this._data = { ...this._data, sources: (this._data?.sources || []).filter((source) => source.source_id !== id) };
       this._delete = null;
@@ -867,8 +869,18 @@ class HttpDataBridgePanel extends HTMLElement {
       if (error?.code === "source_changed" || error?.code === "not_found") {
         this._delete = null;
         await this._refreshAfterWrite();
+        const latest = this._source(id);
+        if (this._refreshError) {
+          this._notice = "Deletion stopped. Refresh the list and review the current source.";
+        } else if (latest) {
+          const count = latest.fields.length;
+          this._notice = `Deletion stopped. ${latest.name} changed and now has ${count} mapping${count === 1 ? "" : "s"}. Review it before choosing Delete again.`;
+        } else {
+          this._notice = "The source was already removed in another session.";
+        }
+      } else {
+        this._error = this._err(error);
       }
-      this._error = this._err(error);
     } finally {
       this._busy = false;
       this._render();
@@ -1611,7 +1623,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const labels = {
       update: "Would update", unknown: "Would become unknown",
       unavailable: "Would become unavailable", disabled: "Disabled in Home Assistant",
-      unregistered: "Entity is not registered",
+      unregistered: "Entity is not registered", source_disabled: "Source is disabled",
     };
     const rows = preview.outcomes?.map((result, index) => {
       const field = preview.source.fields[index];
@@ -1636,7 +1648,7 @@ class HttpDataBridgePanel extends HTMLElement {
     return `<div class="overlay"><section class="modal small" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><h2 id="dialog-title" tabindex="-1">Delete source?</h2></div>
       ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
-      <div class="modal-body"><p>This will remove <b>${escapeHtml(this._delete.name)}</b>, its webhook, and its HTTP Data Bridge entities. This cannot be undone.</p></div>
+      <div class="modal-body"><p>This will remove <b>${escapeHtml(this._delete.name)}</b>, its webhook, ${this._delete.fields.length} mapping${this._delete.fields.length === 1 ? "" : "s"} and its HTTP Data Bridge entities. This cannot be undone.</p></div>
       <div class="modal-footer"><button data-action="delete-cancel" data-initial>Cancel</button><button class="danger" data-action="delete-go" ${this._busy ? "disabled" : ""}>${this._busy ? "Deleting…" : "Delete source"}</button></div>
     </section></div>`;
   }

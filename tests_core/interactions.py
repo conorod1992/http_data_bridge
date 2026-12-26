@@ -175,3 +175,34 @@ async def check_sender(page, item, call):
     await page.locator('[data-action="sender-restore"]').click()
     assert await page.locator("[data-builder-json]").input_value() == raw
     await page.locator('[data-action="sender-close"]').click()
+
+
+async def check_stale_delete(page, item, call):
+    """Another administrator changes the source while the confirmation is open."""
+    await item.locator('[data-action="delete"]').click()
+    await page.locator('[data-action="delete-go"]').wait_for()
+    source = next(
+        s for s in (await call("sources"))["sources"] if s["name"] == "Office renamed"
+    )
+    await call(
+        "source/save",
+        name="Office sensors",
+        source_id=source["source_id"],
+        enabled=True,
+        local_only=True,
+        stale_after=0,
+        replace_mappings=False,
+        revision=source["revision"],
+        remove_paths=["/speed"],
+    )
+    await page.locator('[data-action="delete-go"]').click()
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+    await (
+        page.locator(".notice")
+        .filter(
+            has_text=f"Office sensors changed and now has {len(source['fields']) - 1} mappings"
+        )
+        .wait_for()
+    )
+    assert await item.is_visible()
+    assert len((await call("sources"))["sources"]) == 2
