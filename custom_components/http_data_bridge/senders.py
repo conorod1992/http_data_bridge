@@ -40,6 +40,6 @@ def sender_examples(url: str, payload: str, *, capture: bool = False) -> dict[st
             "operation": "capture" if capture else "acceptance",
         }
         examples[f"{language}_example"] = re.sub(
-            r"\{\{(\w+)\}\}", lambda match: values[match[1]], "\n".join(lines)
+            r"\{\{(\w+)\}\}", lambda match, values=values: values[match[1]], "\n".join(lines)
         )
     return examples

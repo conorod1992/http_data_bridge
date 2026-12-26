@@ -65,7 +65,7 @@
         },
         "capture": {
           "title": "Send one test request",
-          "description": "Send a JSON POST to the temporary capture URL below, then choose **Continue**.\n\n`{capture_url}`\n\nThis temporary endpoint is only for setup and is removed when you continue or leave the flow. The source's permanent webhook URL is shown before saving."
+          "description": "Send one JSON POST to this temporary URL, then choose **Continue**.\n\n`{capture_url}`\n\nIf only a path is shown, prefix it with the Home Assistant address your sender can reach. The first valid POST supplies the sample. Another valid POST returns HTTP 409 while the URL remains registered. To replace the sample, close this flow and start again. After saving, switch to the permanent URL."
         },
         "select_fields": {
           "title": "Choose values",
@@ -101,11 +101,11 @@
         },
         "confirm": {
           "title": "Review mappings and save",
-          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check which entities received values. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
+          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check the mapping count and entity statuses. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
         },
         "confirm_existing": {
           "title": "Ready to save changes",
-          "description": "The webhook ID is unchanged. Keep the URL secret: anyone who knows it can submit values to this source.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nSave to apply these settings."
+          "description": "The webhook ID is unchanged. Anyone who knows the URL and can reach it can submit data.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nIf only a path is shown, prefix it with a reachable Home Assistant address. After saving, check the current address in **Connect your sender**."
         }
       },
       "error": {
@@ -118,7 +118,8 @@
         "empty_name": "Enter a name.",
         "attribute_required": "This example cannot fit safely in a normal Home Assistant sensor state. Keep attribute storage enabled.",
         "invalid_preset": "Choose a numeric sensor and enter one of the units shown for this preset. Energy counters must be non-negative.",
-        "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state."
+        "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state.",
+        "invalid_timeout": "Enter a whole number of seconds from 0 to 9007199254740991."
       },
       "abort": {
         "source_changed": "This source changed in another session. Open its current configuration to review your edits.",

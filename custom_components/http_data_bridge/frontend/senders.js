@@ -11,12 +11,20 @@ function validInteger(literal) {
 function validateJson(json) {
   if (new TextEncoder().encode(json).length > 256 * 1024) return "The example exceeds 256 KiB.";
   try {
-    let finite = true;
-    JSON.parse(json, (_key, item) => {
-      if (typeof item === "number" && !Number.isFinite(item)) finite = false;
-      return item;
-    });
-    if (!finite) return "A JSON number exceeds the supported range.";
+    const stack = [[JSON.parse(json), 0]];
+    const invalidUnicode = /[\uD800-\uDFFF]/u;
+    while (stack.length) {
+      const [item, depth] = stack.pop();
+      if (depth > 128) return "The example exceeds 128 levels of nesting.";
+      if (typeof item === "number" && !Number.isFinite(item)) return "A JSON number exceeds the supported range.";
+      if (typeof item === "string" && invalidUnicode.test(item)) return "Check the Unicode characters in your text.";
+      if (item && typeof item === "object") {
+        for (const [key, value] of Object.entries(item)) {
+          if (invalidUnicode.test(key)) return "Check the Unicode characters in your keys.";
+          stack.push([value, depth + 1]);
+        }
+      }
+    }
   } catch {
     return "Enter valid JSON to generate code.";
   }

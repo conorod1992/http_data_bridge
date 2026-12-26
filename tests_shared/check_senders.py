@@ -92,7 +92,7 @@ def main():
                         script.write_bytes(snippets[f"{language}_example"].encode("utf-8"))
                         server.requests.clear()
                         proc = subprocess.run(
-                            [*command, str(script)], capture_output=True, timeout=40,
+                            [*command, str(script)], check=False, capture_output=True, timeout=40,
                             env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                         )
                         assert server.requests == [(path, PAYLOAD.encode(), "application/json")], (

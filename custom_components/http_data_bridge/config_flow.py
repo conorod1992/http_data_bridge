@@ -64,6 +64,7 @@ from .helpers import (
     pointer_to_label,
     sample_display,
     source_revision,
+    validate_stale_after,
     suggested_names,
 )
 from .presets import PRESETS, apply_preset
@@ -251,9 +252,14 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             if not source_name:
                 errors[CONF_SOURCE_NAME] = "empty_name"
 
+            try:
+                stale_after = validate_stale_after(user_input[CONF_STALE_AFTER])
+            except ValueError:
+                errors[CONF_STALE_AFTER] = "invalid_timeout"
+
             if not errors:
                 self._source_name = source_name
-                self._stale_after = int(user_input[CONF_STALE_AFTER])
+                self._stale_after = stale_after
                 self._local_only = bool(user_input[CONF_LOCAL_ONLY])
                 self._enabled = bool(user_input[CONF_ENABLED])
                 self._ensure_source_identity()
@@ -294,9 +300,14 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             if not source_name:
                 errors[CONF_SOURCE_NAME] = "empty_name"
 
+            try:
+                stale_after = validate_stale_after(user_input[CONF_STALE_AFTER])
+            except ValueError:
+                errors[CONF_STALE_AFTER] = "invalid_timeout"
+
             if not errors:
                 self._source_name = source_name
-                self._stale_after = int(user_input[CONF_STALE_AFTER])
+                self._stale_after = stale_after
                 self._local_only = bool(user_input[CONF_LOCAL_ONLY])
                 self._enabled = bool(user_input[CONF_ENABLED])
 
@@ -654,14 +665,20 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         sample = example["body"]
         url = await self._webhook_url()
         payload = json.dumps(sample, ensure_ascii=False, separators=(",", ":"))
+        # A native flow has no browser origin. Never generate a runnable
+        # snippet with a bare path when HA has no suitable base URL.
+        example_url = "WEBHOOK_URL" if url.startswith("/") else url
 
         return self.async_show_form(
             step_id="confirm",
             description_placeholders={
                 "webhook_url": url,
-                **await self.hass.async_add_executor_job(sender_examples, url, payload),
+                **await self.hass.async_add_executor_job(sender_examples, example_url, payload),
                 "mapping_review": self._mapping_review(),
                 "example_note": (
+                    "Replace WEBHOOK_URL with the reachable Home Assistant address followed by the path above. "
+                    if url.startswith("/") else ""
+                ) + (
                     "No single example can match all configured shapes. Check the conflicting paths in the panel."
                     if example.get("conflicts")
                     else "Check the inferred keys and types, group contents, and array positions against your sender."

@@ -28,6 +28,19 @@ _CANONICAL_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _MAX_JSON_DEPTH = 128
 
 
+def validate_stale_after(value: Any) -> int:
+    """Keep the timeout exact across native selectors, storage and JavaScript."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("Stale timeout must be a whole number of seconds")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError("Stale timeout must be a whole number of seconds") from err
+    if not 0 <= seconds < 2**53:
+        raise ValueError("Enter a non-negative timeout within the supported range")
+    return seconds
+
+
 def source_revision(title: str, data: Mapping[str, Any]) -> str:
     """Fingerprint source configuration independently of runtime and Cloud status."""
     settings = {key: value for key, value in data.items() if key != CONF_CLOUDHOOK_URL}

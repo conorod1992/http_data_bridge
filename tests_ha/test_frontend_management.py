@@ -1001,3 +1001,14 @@ async def test_failed_endpoint_before_commit_allows_retry(hass, entry_factory, h
     assert len(entry.subentries) == 1
     assert (await _ws_call(ws, request))["success"]
     assert len(entry.subentries) == 2
+
+
+async def test_out_of_range_timeout_cannot_break_saved_entry(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    source = await _snapshot(ws)
+    for value in ("123456789012345678901", "-1", str(2**53), "0.5"):
+        response = await _ws_call(ws, _save_message(source, stale_after=value))
+        assert response["error"]["code"] == "invalid_input"
+        assert (await _snapshot(ws))["revision"] == source["revision"]

@@ -368,6 +368,11 @@ assert.match(timeout._settingsStep(), /Enter a positive whole number of seconds/
 timeout._editor.staleMode = "never";
 assert.equal(timeout._validateSettings(), "");
 
+for (const depth of [128, 129]) {
+  const json = "[".repeat(depth) + "0" + "]".repeat(depth);
+  const result = panel._builderPayload({ mode: "json", json });
+  assert.equal(!result.error, depth === 128);
+}
 for (const { raw, accepted } of contracts.samples) {
   const result = panel._builderPayload({ mode: "json", json: raw });
   assert.equal(!result.error, accepted, raw);

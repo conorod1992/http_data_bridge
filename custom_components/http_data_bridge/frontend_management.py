@@ -58,6 +58,7 @@ from .helpers import (
     sample_display,
     source_revision,
     suggested_names,
+    validate_stale_after,
 )
 from .presets import apply_preset
 from .webhooks import (
@@ -71,6 +72,7 @@ _DRAFTS_KEY = "frontend_management_drafts"
 _DRAFT_TTL_SECONDS = 15 * 60
 _UNSET = object()
 _SOURCE_CHANGED = "This source changed in another session. Review your edits against the current configuration."
+_SAVE_FAILED = "Could not save this source. Check the settings and retry."
 
 
 @dataclass
@@ -248,17 +250,6 @@ def _validate_name(value: Any) -> str:
     return name
 
 
-def _validate_stale_after(value: Any) -> int:
-    """Validate a non-negative stale timeout."""
-    try:
-        stale_after = int(value)
-    except (TypeError, ValueError) as err:
-        raise ValueError("Stale timeout must be a whole number of seconds") from err
-    if stale_after < 0:
-        raise ValueError("Stale timeout cannot be negative")
-    return stale_after
-
-
 def _update_mappings(
     old_fields: list[dict[str, Any]],
     old_shapes: dict[str, list[str]],
@@ -277,7 +268,7 @@ def _update_mappings(
     seen_paths: set[str] = set()
     for raw_field in raw_fields:
         if not isinstance(raw_field, dict):
-            raise ValueError("Invalid field mapping")
+            raise TypeError("Invalid field mapping")
 
         path = str(raw_field.get(FIELD_PATH, ""))
         if path in seen_paths or path in removed:
@@ -680,7 +671,7 @@ async def _async_save(
 
     try:
         name = _validate_name(msg["name"])
-        stale_after = _validate_stale_after(msg["stale_after"])
+        stale_after = validate_stale_after(msg["stale_after"])
     except ValueError as err:
         connection.send_error(msg["id"], "invalid_input", str(err))
         return
@@ -715,7 +706,7 @@ async def _async_save(
         )
         if old_subentry is None and not fields:
             raise ValueError("Select at least one value")
-    except ValueError as err:
+    except (TypeError, ValueError) as err:
         connection.send_error(msg["id"], "invalid_mapping", str(err))
         return
 
@@ -761,10 +752,10 @@ async def _async_save(
             )
             if not hass.config_entries.async_add_subentry(entry, subentry):
                 raise ValueError("Home Assistant rejected the new source")
-        except Exception as err:
+        except Exception:  # noqa: BLE001 - undo any creation without exposing provider URLs
             if created_cloudhook:
                 await async_cleanup_cloudhook(hass, webhook_id)
-            connection.send_error(msg["id"], "save_failed", str(err))
+            connection.send_error(msg["id"], "save_failed", _SAVE_FAILED)
             return
     else:
         source_id = str(old_subentry.data[CONF_SOURCE_ID])
@@ -812,10 +803,8 @@ async def _async_save(
                 title=name,
                 data=data,
             )
-        except Exception as err:
-            if created_cloudhook:
-                await async_cleanup_cloudhook(hass, webhook_id)
-            connection.send_error(msg["id"], "save_failed", str(err))
+        except Exception:  # noqa: BLE001 - omit provider and registry details from replies
+            connection.send_error(msg["id"], "save_failed", _SAVE_FAILED)
             return
 
         _cleanup_removed_entities(hass, source_id, old_fields, fields)

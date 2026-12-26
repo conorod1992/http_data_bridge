@@ -736,3 +736,31 @@ async def test_native_measurement_preset_requires_matching_unit(hass, entry_fact
     result = await configure(flow, user_input={})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_FIELDS][0]["preset"] == "temperature"
+
+
+async def test_native_examples_need_a_host_and_integral_timeout(hass, entry_factory):
+    """Native setup must not emit a relative URL in a ready-to-run sender."""
+    parent = entry_factory(local_only=True)
+    flow = (await _start_source_flow(hass, parent))["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    settings = {
+        CONF_SOURCE_NAME: "Room", CONF_SAMPLE_METHOD: SAMPLE_METHOD_PASTE,
+        CONF_LOCAL_ONLY: True, CONF_ENABLED: True,
+    }
+    invalid = await configure(flow, user_input={**settings, CONF_STALE_AFTER: 1.5})
+    assert invalid["errors"][CONF_STALE_AFTER] == "invalid_timeout"
+    await configure(flow, user_input={**settings, CONF_STALE_AFTER: 15})
+    await configure(flow, user_input={CONF_SAMPLE_PAYLOAD: '{"temperature": 21}'})
+    selected = await configure(flow, user_input={CONF_FIELDS: ["/temperature"]})
+    with patch(
+        "custom_components.http_data_bridge.config_flow.async_resolve_webhook_url",
+        return_value=("/api/webhook/relative", None, False),
+    ):
+        result = await _configure_normal_sensor(hass, selected, name="Temperature")
+    placeholders = result["description_placeholders"]
+    assert placeholders["webhook_url"] == "/api/webhook/relative"
+    assert "WEBHOOK_URL" in placeholders["example_note"]
+    for key in ("powershell", "curl", "php", "javascript"):
+        code = placeholders[f"{key}_example"]
+        assert "WEBHOOK_URL" in code and "/api/webhook/relative" not in code
+    hass.config_entries.subentries.async_abort(flow)

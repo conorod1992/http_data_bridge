@@ -36,6 +36,18 @@
     {
       "raw": "{unquoted:1}",
       "accepted": false
+    },
+    {
+      "raw": "{\"data\":\"\\ud800\"}",
+      "accepted": false
+    },
+    {
+      "raw": "{\"\\udc00\":true}",
+      "accepted": false
+    },
+    {
+      "raw": "{\"\\ud83d\\ude00\":true}",
+      "accepted": true
     }
   ],
   "replies": [
@@ -92,6 +104,27 @@
       "name": "offline",
       "status": 0,
       "body": "",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "nullflag",
+      "body": "{\"ok\":true,\"captured\":null}",
+      "status": 200,
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "wrongkey",
+      "body": "{\"OK\":true}",
+      "status": 200,
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "wrongflag",
+      "body": "{\"ok\":true,\"captured\":\"true\"}",
+      "status": 200,
       "permanent": false,
       "capture": false
     }
