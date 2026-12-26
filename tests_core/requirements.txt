@@ -1,0 +1,15 @@
+# Standalone HA. The contract test plugin pins older Core versions separately.
+homeassistant==2026.12.3
+home-assistant-frontend==20261125.7
+playwright==1.62.0
+aiohasupervisor==0.11.0
+av==19.0.2
+gazetteer-matcher==1.1.0
+ha-ffmpeg==3.2.2
+hassil==3.13.1
+infrared-protocols==10.9.0
+mutagen==1.48.1
+pymicro_vad==1.0.1
+pyspeex_noise==1.0.2
+PyTurboJPEG==1.8.3
+rf-protocols==4.3.0
