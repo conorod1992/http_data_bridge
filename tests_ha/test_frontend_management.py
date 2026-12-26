@@ -961,3 +961,43 @@ async def test_contextual_names_and_on_demand_draft_text(hass, entry_factory, ha
     assert (await _ws_call(ws, request))["result"]["value"] == message
     await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft["draft_id"]})
     assert (await _ws_call(ws, request))["error"]["code"] == "not_found"
+
+
+async def test_failed_reply_cannot_reopen_committed_draft(hass, entry_factory, hass_ws_client):
+    """Simulate a connection failure inside send_result, then use a new socket."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"x": 1}')
+    message = _save_message(
+        draft_id=draft, replace_mappings=True, fields=[_mapping("/x", "X")],
+        remove_paths=[], use_sample_values=False,
+    )
+    disconnected = Mock()
+    disconnected.send_result.side_effect = ConnectionResetError
+    with pytest.raises(ConnectionResetError):
+        await management._async_save(hass, disconnected, {**message, "id": 99})
+    assert draft not in management._drafts(hass)
+    saved_id = management._receipts(hass)[draft].source_id
+    new_client = await hass_ws_client(hass)
+    retried = await _ws_call(new_client, message)
+    assert retried["success"] and retried["result"]["source_id"] == saved_id
+    assert len(entry.subentries) == 2
+
+
+async def test_failed_endpoint_before_commit_allows_retry(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"value": 7}')
+    request = _save_message(
+        draft_id=draft, replace_mappings=True, fields=[_mapping("/value", "Value")],
+    )
+    with patch.object(management, "_prepare_endpoint", side_effect=TimeoutError()):
+        error = await _ws_call(ws, request)
+    assert error["error"]["code"] == "save_failed"
+    assert draft in management._drafts(hass)
+    assert draft not in management._receipts(hass)
+    assert len(entry.subentries) == 1
+    assert (await _ws_call(ws, request))["success"]
+    assert len(entry.subentries) == 2

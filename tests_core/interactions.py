@@ -73,17 +73,28 @@ async def check_editor(page, item, session, base, call):
       await panel._pollCapture();
     }""")
     await page.locator(".modal .error").filter(has_text="Retrying").wait_for()
-    assert (await session.post(capture, json={"live": True})).status == 200
+    assert (
+        await session.post(capture, json={"live": True, "online": True})
+    ).status == 200
     assert (await session.post(capture, json={"other": 1})).status == 409
     await page.locator('input[data-field="selected"][data-path="/live"]').check(
         timeout=12000
+    )
+    await page.locator('[data-field="platform"][data-path="/online"]').select_option(
+        "sensor"
     )
     await click("back")
     await click("back")
     await page.locator(".entity-heading").filter(has_text="Pending addition").wait_for()
     await click("review")
+    assert (
+        "A different entity ID will be created"
+        in await page.locator(".review-list").inner_text()
+    )
     await click("save")
     await item.get_by_text("Live", exact=True).wait_for()
+    await item.get_by_text("sensor.office_online", exact=True).wait_for()
+    assert not await item.get_by_text("binary_sensor.office_online", exact=True).count()
 
     # Real narrow viewport. Search to the last of 4,000 flat fields, expand a
     # long token and verify that the text fits the selection column.

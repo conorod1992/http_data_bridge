@@ -828,20 +828,22 @@ async def _async_save(
         receipts[draft.draft_id] = SaveReceipt(
             _save_fingerprint(msg), source_id, revision, hass.loop.time() + _DRAFT_TTL_SECONDS
         )
-    connection.send_result(
-        msg["id"],
-        {
-            "source_id": source_id,
-            "webhook_url": webhook_url,
-            "created": old_subentry is None,
-            "revision": revision,
-            "example": sender_example(fields, shapes),
-            **sample_fields,
-        },
-    )
-    if draft is not None:
-        # A committed save is successful even if cleanup has to be retried.
-        await async_delete_management_draft(hass, draft.draft_id)
+    try:
+        connection.send_result(
+            msg["id"],
+            {
+                "source_id": source_id,
+                "webhook_url": webhook_url,
+                "created": old_subentry is None,
+                "revision": revision,
+                "example": sender_example(fields, shapes),
+                **sample_fields,
+            },
+        )
+    finally:
+        # A disconnected client must not leave the committed draft reusable.
+        if draft is not None:
+            await async_delete_management_draft(hass, draft.draft_id)
 
 
 @websocket_api.websocket_command(
