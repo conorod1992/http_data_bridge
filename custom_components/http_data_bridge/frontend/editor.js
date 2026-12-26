@@ -1,0 +1,69 @@
+// Draft transitions are independent of the DOM and the HA connection.
+import { builderPayload } from "./senders.js";
+
+export function newBuilder(counter, url = "") {
+  return {
+    id: `builder-${counter}`,
+    url,
+    open: false,
+    mode: "fields",
+    tab: "powershell",
+    rows: [
+      {
+        id: crypto.randomUUID?.() ?? `${Date.now()}-${counter}`,
+        name: "",
+        type: "text",
+        value: "",
+      },
+    ],
+    json: '{\n  "example": "value"\n}',
+    manualJson: false,
+    generatedJson: null,
+    generationError: "",
+  };
+}
+
+export function newEditor(source, step, builder) {
+  const existing = (source?.fields || []).map((field) => ({
+    path: field.path,
+    name: field.name,
+    platform: field.platform,
+    store_in_attribute: !!field.attribute_backed,
+    unit: field.unit || "",
+    preset: field.preset || "",
+    exampleKind: field.example_kind,
+  }));
+  return {
+    mode: source ? "edit" : "add",
+    sourceId: source?.source_id || null,
+    revision: source?.revision,
+    baseline: source,
+    step,
+    name: source?.name || "Push source",
+    enabled: source?.enabled ?? true,
+    localOnly: source?.local_only ?? false,
+    staleMode: source?.stale_after ? "duration" : "never",
+    staleDuration: String(source?.stale_after || 300),
+    durationError: "",
+    method: source ? "paste" : "build",
+    sample: '{\n  "temperature": 21.4,\n  "online": true\n}',
+    draftId: null,
+    captureUrl: null,
+    captureKind: "",
+    captureRejection: "",
+    captureExpired: false,
+    useSampleValues: false,
+    nodes: [],
+    existing,
+    mappings: new Map(existing.map((field) => [field.path, { ...field }])),
+    builder,
+  };
+}
+
+export function changeBuilderMode(builder, mode) {
+  if (mode === "json" && builder.mode !== "json" && !builder.manualJson) {
+    const parsed = builderPayload(builder);
+    if (!parsed.error) builder.json = parsed.json;
+  }
+  builder.mode = mode === "json" ? "json" : "fields";
+}

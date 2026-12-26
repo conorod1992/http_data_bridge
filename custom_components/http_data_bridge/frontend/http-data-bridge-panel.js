@@ -1,4 +1,11 @@
+import { changeBuilderMode, newBuilder, newEditor } from "./editor.js";
+import { builderPayload, senderCode } from "./senders.js";
+import { panelStyles } from "./styles.js";
+import { bridgeRequest, endpointUrl } from "./transport.js";
+
 class HttpDataBridgePanel extends HTMLElement {
+  static moduleUrl = import.meta.url;
+
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -24,6 +31,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._timer = null;
     this._captureTimer = null;
     this._builderCounter = 0;
+    this._showUpdate = () => this._render();
 
     this.shadowRoot.addEventListener("click", (event) => void this._click(event));
     this.shadowRoot.addEventListener("input", (event) => this._input(event));
@@ -41,6 +49,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   connectedCallback() {
+    globalThis.addEventListener("http-data-bridge-updated", this._showUpdate);
     this._render();
     this._timer ??= setInterval(() => {
       if (document.visibilityState === "visible") void this._load(true);
@@ -48,6 +57,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    globalThis.removeEventListener("http-data-bridge-updated", this._showUpdate);
     clearInterval(this._timer);
     this._timer = null;
     this._stopCapture();
@@ -57,10 +67,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   async _ws(type, data = {}) {
-    return this._hass.connection.sendMessagePromise({
-      type: `http_data_bridge/${type}`,
-      ...data,
-    });
+    return bridgeRequest(this._hass, type, data);
   }
 
   _err(error) {
@@ -94,25 +101,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _newBuilder(url = "") {
-    this._builderCounter += 1;
-    return {
-      id: `builder-${this._builderCounter}`,
-      url,
-      open: false,
-      mode: "fields",
-      tab: "powershell",
-      rows: [
-        {
-          id: crypto.randomUUID?.() ?? `${Date.now()}-${this._builderCounter}`,
-          name: "",
-          type: "text",
-          value: "",
-        },
-      ],
-      json: '{\n  "example": "value"\n}',
-      generatedJson: null,
-      generationError: "",
-    };
+    return newBuilder(++this._builderCounter, url);
   }
 
   _invalidateBuilder(builder) {
@@ -138,40 +127,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _newEditor(source = null, step = "settings") {
-    const existing = (source?.fields || []).map((field) => ({
-      path: field.path,
-      name: field.name,
-      platform: field.platform,
-      store_in_attribute: !!field.attribute_backed,
-      unit: field.unit || "",
-      preset: field.preset || "",
-      exampleKind: field.example_kind,
-    }));
-    return {
-      mode: source ? "edit" : "add",
-      sourceId: source?.source_id || null,
-      revision: source?.revision,
-      baseline: source,
-      step,
-      name: source?.name || "Push source",
-      enabled: source?.enabled ?? true,
-      localOnly: source?.local_only ?? false,
-      staleMode: source?.stale_after ? "duration" : "never",
-      staleDuration: String(source?.stale_after || 300),
-      durationError: "",
-      method: source ? "paste" : "build",
-      sample: '{\n  "temperature": 21.4,\n  "online": true\n}',
-      draftId: null,
-      captureUrl: null,
-      captureKind: "",
-      captureRejection: "",
-      captureExpired: false,
-      useSampleValues: false,
-      nodes: [],
-      existing,
-      mappings: new Map(existing.map((field) => [field.path, { ...field }])),
-      builder: this._newBuilder(),
-    };
+    return newEditor(source, step, this._newBuilder());
   }
 
   _activeBuilder(element = null) {
@@ -203,6 +159,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (builder && target.dataset.builderJson !== undefined) {
       builder.json = target.value;
+      builder.manualJson = true;
       this._builderEdited(builder);
       return;
     }
@@ -246,6 +203,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (builder && target.dataset.builderJson !== undefined) {
       builder.json = target.value;
+      builder.manualJson = true;
       return;
     }
 
@@ -356,6 +314,7 @@ class HttpDataBridgePanel extends HTMLElement {
       this._error = "";
     }
 
+    if (action === "reload-panel") return void location.reload();
     if (action === "refresh") return void await this._load();
     if (action === "settings") {
       history.pushState(null, "", "/config/integrations/integration/http_data_bridge");
@@ -513,12 +472,7 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "builder-mode" && builder) {
-      const mode = button.dataset.mode;
-      if (mode === "json" && builder.mode !== "json") {
-        const parsed = this._builderPayload(builder);
-        if (!parsed.error) builder.json = parsed.json;
-      }
-      builder.mode = mode === "json" ? "json" : "fields";
+      changeBuilderMode(builder, button.dataset.mode);
       this._invalidateBuilder(builder);
       this._render();
       return;
@@ -638,11 +592,12 @@ class HttpDataBridgePanel extends HTMLElement {
         local_only: !!this._editor.localOnly,
       });
       this._editor.draftId = result.draft_id;
-      this._editor.captureUrl = result.capture_url;
+      this._editor.captureUrl = endpointUrl(result.capture_url);
       this._editor.captureKind = result.endpoint_kind;
       this._editor.captureRejection = "";
       this._editor.captureExpired = false;
-      this._editor.builder.url = result.capture_url;
+      this._editor.builder.url = this._editor.captureUrl;
+      this._editor.builder.capture = true;
       this._editor.step = "capture";
       this._error = "";
       this._startCapturePoll();
@@ -1488,44 +1443,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _builderPayload(builder) {
-    if (builder.mode === "json") {
-      try {
-        let finite = true;
-        JSON.parse(builder.json, (_key, item) => {
-          if (typeof item === "number" && !Number.isFinite(item)) finite = false;
-          return item;
-        });
-        if (!finite) return { error: "A JSON number exceeds the supported range." };
-        // Parsing is validation only. Sending the text preserves number literals
-        // that JavaScript cannot represent exactly, including large integer IDs.
-        return { json: builder.json.trim(), error: "" };
-      } catch (_error) {
-        return { error: "Enter valid JSON to generate code." };
-      }
-    }
-
-    const payload = new Map();
-    if (!builder.rows.length) return { error: "Add at least one example value." };
-    for (const row of builder.rows) {
-      const name = row.name.trim();
-      if (!name) return { error: "Give every example value a name." };
-      if (payload.has(name)) {
-        return { error: `The name ${name} is used more than once.` };
-      }
-      if (row.type === "number") {
-        const literal = row.value.trim();
-        if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(literal) || !Number.isFinite(Number(literal))) {
-          return { error: `${name} needs a valid JSON number.` };
-        }
-        payload.set(name, literal);
-      } else if (row.type === "boolean") {
-        payload.set(name, row.value === "true" ? "true" : "false");
-      } else {
-        payload.set(name, JSON.stringify(row.value));
-      }
-    }
-    const members = [...payload].map(([key, json]) => `  ${JSON.stringify(key)}: ${json}`);
-    return { json: `{\n${members.join(",\n")}\n}`, error: "" };
+    return builderPayload(builder);
   }
 
   _generateBuilder(builder) {
@@ -1548,39 +1466,8 @@ class HttpDataBridgePanel extends HTMLElement {
     return true;
   }
 
-  _shellQuote(value) {
-    return `'${String(value).replaceAll("'", `'"'"'`)}'`;
-  }
-
-  _builderCode(builder, url = builder.url, json = builder.generatedJson) {
-    if (!json) return { code: "", error: "Generate the request first." };
-    if (!url) return { code: "", error: "No webhook URL is available yet." };
-    const urlJson = JSON.stringify(url);
-
-    if (builder.tab === "curl") {
-      return {
-        error: "",
-        code: `curl -X POST ${this._shellQuote(url)} --fail-with-body --show-error --include \\
-  -H 'Content-Type: application/json' \\
-  --data-raw ${this._shellQuote(json)}`,
-      };
-    }
-    if (builder.tab === "javascript") {
-      return {
-        error: "",
-        code: `fetch(${urlJson}, {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: ${JSON.stringify(json)}\n}).then(async (response) => {\n  console.log(response.status, await response.text());\n  if (!response.ok) process.exitCode = 1;\n}).catch((error) => {\n  console.error(error);\n  process.exitCode = 1;\n});`,
-      };
-    }
-    if (builder.tab === "php") {
-      return {
-        error: "",
-        code: `<?php\n$payload = <<<'JSON'\n${json}\nJSON;\n\n$ch = curl_init('${url.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}');\ncurl_setopt_array($ch, [\n    CURLOPT_POST => true,\n    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],\n    CURLOPT_POSTFIELDS => $payload,\n    CURLOPT_RETURNTRANSFER => true,\n]);\n$response = curl_exec($ch);\nif ($response === false) {\n    fwrite(STDERR, curl_error($ch) . PHP_EOL);\n    exit(1);\n}\n$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);\necho "HTTP $status", PHP_EOL, $response, PHP_EOL;\nexit($status >= 400 ? 1 : 0);`,
-      };
-    }
-    return {
-      error: "",
-      code: `$body = @'\n${json}\n'@\nInvoke-RestMethod -Method Post -Uri '${url.replaceAll("'", "''")}' -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop`,
-    };
+  _builderCode(builder, url, json) {
+    return senderCode(builder, url, json);
   }
 
   _builderValueControlHtml(builder, row, index) {
@@ -1624,7 +1511,7 @@ class HttpDataBridgePanel extends HTMLElement {
       : `<label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${this._esc(builder.json)}</textarea></label>
         <div class="builder-actions">${generateButton}</div>`;
     const content = `<div class="builder-content" data-builder-shell="${builder.id}">
-      <p>Use the incoming keys and sample values your app sends.</p>
+      <p>Use the incoming keys and sample values your app sends. Direct JSON edits and simple values are kept separately. Quote large identifiers as strings.</p>
       <div class="segmented">
         <button data-action="builder-mode" data-builder="${builder.id}" data-mode="fields" class="${builder.mode === "fields" ? "active" : ""}">Simple values</button>
         <button data-action="builder-mode" data-builder="${builder.id}" data-mode="json" class="${builder.mode === "json" ? "active" : ""}">Edit JSON directly</button>
@@ -1683,7 +1570,7 @@ class HttpDataBridgePanel extends HTMLElement {
     return `<div class="code-tabs" aria-label="Sender language" role="group">
       ${[["powershell", "PowerShell"], ["curl", "curl"], ["javascript", "Node.js"], ["php", "PHP"]].map(([tab, label]) => `<button data-action="builder-tab" data-builder="${builder.id}" data-tab="${tab}" aria-pressed="${builder.tab === tab}" class="${builder.tab === tab ? "active" : ""}">${label}</button>`).join("")}
     </div>
-    <small>${({ powershell: "Run in PowerShell.", curl: "Run in a Bash-compatible terminal with curl.", javascript: "Run as a script in Node.js 18 or later.", php: "Save as a PHP script and run with PHP CLI and its cURL extension." })[builder.tab]}</small>`;
+    <small>${({ powershell: "Run in PowerShell.", curl: "Run in Bash with curl and Python 3. Use a UTF-8 payload file for large messages.", javascript: "Run as a script in Node.js 18 or later.", php: "Save as a PHP script and run with PHP CLI and its cURL extension." })[builder.tab]}</small>`;
   }
 
   _copyButtons(builder, shareable = false) {
@@ -1696,8 +1583,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _senderUrl(source) {
-    if (!source.webhook_url?.startsWith("/")) return source.webhook_url || "";
-    return new URL(source.webhook_url, document.baseURI).href;
+    return endpointUrl(source.webhook_url);
   }
 
   _openSender(source, saved = {}) {
@@ -1907,49 +1793,11 @@ class HttpDataBridgePanel extends HTMLElement {
     this._updateSenderCode();
   }
 
-  _styles() {
-    return `<style>
-      :host{display:block;color:var(--primary-text-color);font-family:var(--paper-font-body1_-_font-family,system-ui,-apple-system,sans-serif);--border:var(--divider-color,#ddd);--surface:var(--card-background-color,#fff);--muted:var(--secondary-text-color,#666);--accent:var(--primary-color,#03a9f4);--danger:#c62828}
-      *{box-sizing:border-box}button,input,select,textarea{font:inherit;color:inherit}button{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:9px 13px;cursor:pointer}button:hover{background:var(--secondary-background-color,#f5f5f5)}button.primary{background:var(--accent);color:var(--text-primary-color,#fff);border-color:var(--accent);font-weight:600}button.secondary{padding:7px 10px}button.danger{background:var(--danger);border-color:var(--danger);color:#fff}button.dangerText{color:var(--danger)}button.selected{border-color:var(--accent);color:var(--accent)}button:disabled{opacity:.55;cursor:not-allowed}
-      .page{max-width:1200px;margin:0 auto;padding:24px}.page-head,.row,.secondary-row,.mapping-intro{display:flex;align-items:center;justify-content:space-between;gap:16px}.page-head{margin-bottom:20px}.page-head h1,.modal h2,.card h2{margin:0}.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.card{background:var(--surface);border-radius:12px;padding:20px;margin:16px 0;box-shadow:var(--ha-card-box-shadow,0 2px 4px rgba(0,0,0,.12))}.card-title{align-items:flex-start}.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}.stats>div{display:flex;flex-direction:column;gap:4px;padding:12px;background:var(--secondary-background-color,#f5f5f5);border-radius:8px}.status{padding:5px 8px;border-radius:999px;font-size:12px;background:var(--secondary-background-color,#eee)}.status.available{background:rgba(76,175,80,.14)}.status.stale{background:rgba(255,152,0,.16)}.status.disabled{opacity:.7}.url{display:flex;gap:8px;margin:6px 0}.url input{flex:1;min-width:0;font-family:monospace}.secondary-row{margin-top:6px}.table{overflow:auto;margin-top:18px}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px;border-bottom:1px solid var(--border);vertical-align:top}td small{display:block;color:var(--muted);margin-top:3px}.muted,small{color:var(--muted)}.empty{padding:32px;text-align:center;color:var(--muted)}
-      input,select,textarea{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:10px;width:100%}textarea{resize:vertical}.form{display:grid;gap:16px}.form>label:not(.check):not(.choice),.mapping-editor>label:not(.check){display:grid;gap:6px;font-weight:600}.lead{margin-top:0;color:var(--muted);line-height:1.5}.check,.choice{display:flex;gap:10px;align-items:flex-start}.check input,.choice input{width:auto;margin-top:3px}.choice{padding:12px;border:1px solid var(--border);border-radius:10px}.choice span,.attribute-option span{display:grid;gap:3px}.sample,.builder-json{min-height:220px;font-family:monospace;line-height:1.45}
-      .overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10;display:flex;align-items:center;justify-content:center;padding:20px}.modal{background:var(--surface);border-radius:14px;width:min(920px,100%);max-height:calc(100vh - 40px);display:flex;flex-direction:column;box-shadow:0 16px 50px rgba(0,0,0,.3)}.modal.large{width:min(1000px,100%)}.modal.small{width:min(480px,100%)}.modal-head,.modal-footer{padding:18px 20px;display:flex;align-items:center;justify-content:space-between;gap:16px}.modal-head{border-bottom:1px solid var(--border)}.modal-footer{border-top:1px solid var(--border)}.modal-body{padding:20px;overflow:auto}.error,.inline-error{padding:11px 14px;border-radius:8px;background:rgba(198,40,40,.1);color:var(--error-color,#c62828);margin:12px 20px}.inline-error{margin:12px 0}.value-view,pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-      .capture-status{display:flex;gap:12px;align-items:flex-start;padding:14px;border-radius:10px;background:rgba(3,169,244,.08)}.capture-status>div{display:grid;gap:3px}.pulse{width:11px;height:11px;border-radius:50%;background:var(--accent);margin-top:5px;box-shadow:0 0 0 0 rgba(3,169,244,.5);animation:pulse 1.8s infinite}@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(3,169,244,0)}100%{box-shadow:0 0 0 0 rgba(3,169,244,0)}}.capture-actions{display:flex;align-items:center;gap:10px}
-      .mapping-step{display:grid;gap:14px}.mapping-intro{align-items:flex-start}.mapping-intro h3{margin:0 0 6px}.selection-summary{padding:10px 12px;background:var(--secondary-background-color,#f5f5f5);border-radius:8px}.tree{display:grid;gap:10px}.tree-node{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}.leaf-select{display:flex;gap:10px;padding:13px 14px;align-items:flex-start}.leaf-select input{width:auto;margin-top:3px}.leaf-select span,.container-title span{display:grid;gap:3px}.selected-node{border-color:color-mix(in srgb,var(--accent) 55%,var(--border))}.container-head{display:flex;align-items:center;gap:6px;padding:8px}.expand{border:0;padding:7px;background:transparent;font-size:18px}.container-title{border:0;background:transparent;padding:5px;text-align:left;flex:1;display:flex}.children{display:grid;gap:8px;padding:0 10px 10px 32px}.children .tree-node{background:var(--secondary-background-color,#fafafa)}.empty-child{padding:12px;color:var(--muted)}.technical{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.mapping-editor{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;padding:14px;border-top:1px solid var(--border);background:color-mix(in srgb,var(--accent) 4%,var(--surface))}.mapping-editor .check,.mapping-editor .info-box,.mapping-editor>small{grid-column:1/-1}.structured-editor{grid-template-columns:1fr}.info-box{display:grid;gap:4px;padding:11px 13px;background:var(--secondary-background-color,#f5f5f5);border-radius:8px}.advanced{border:1px dashed var(--border);border-radius:10px;padding:12px}.advanced summary{cursor:pointer;font-weight:600}.advanced-body{padding-top:12px;display:grid;gap:12px}.advanced-body p{margin:0;color:var(--muted)}
-      .builder{margin-top:10px;border:1px solid var(--border);border-radius:10px;overflow:hidden}.builder-toggle{width:100%;border:0;border-radius:0;padding:14px;text-align:left;display:flex;align-items:center;justify-content:space-between}.builder-toggle span:first-child{display:grid;gap:3px}.builder-content{padding:16px;display:grid;gap:14px}.builder-content p{margin:0;color:var(--muted)}.segmented,.code-tabs{display:flex;gap:4px;flex-wrap:wrap}.segmented button,.code-tabs button{border-radius:999px;padding:7px 11px}.segmented button.active,.code-tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}.builder-labels,.builder-row{display:grid;grid-template-columns:1.1fr .7fr 1.1fr 38px;gap:8px;align-items:center}.builder-labels{font-size:12px;color:var(--muted);padding:0 2px}.icon-button{padding:8px;font-size:18px}.builder-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.request-preview{background:var(--secondary-background-color,#f5f5f5);border-radius:8px;padding:10px}.request-preview pre{margin:6px 0 0;max-height:220px;overflow:auto}.builder-content h4{margin:4px 0 0}.code-box{position:relative;background:#111;color:#f5f5f5;border-radius:9px;padding:14px}.code-box pre{margin:0;padding-right:100px;max-height:320px;overflow:auto}.code-box button{position:absolute;top:10px;right:10px;background:#222;color:#fff;border-color:#444}.code-placeholder{padding:16px;border:1px dashed var(--border);border-radius:8px;color:var(--muted)}
-      @media(max-width:700px){.page{padding:14px}.page-head,.row,.mapping-intro,.secondary-row{align-items:stretch;flex-direction:column}.actions{width:100%}.stats{grid-template-columns:1fr}.url{display:grid;grid-template-columns:1fr auto}.url input{grid-column:1/-1}.modal{max-height:calc(100vh - 16px)}.overlay{padding:8px}.modal-body{padding:14px}.mapping-editor{grid-template-columns:1fr}.mapping-editor>*{grid-column:1}.container-head{align-items:flex-start;flex-wrap:wrap}.container-title{min-width:70%}.container-head>.secondary{margin-left:35px}.children{padding-left:14px}.builder-labels{display:none}.builder-row{grid-template-columns:1fr 1fr 38px}.builder-row>input:first-child{grid-column:1/-1}.builder-row>select{grid-column:1}.builder-row>input:not(:first-child),.builder-row>select+select{grid-column:2}.builder-row>.icon-button{grid-column:3;grid-row:2}.code-box pre{padding-right:0;padding-top:42px}}
-      :host{--focus:var(--primary-color,#007aa8);--problem:var(--warning-color,#965a0a)}
-      :focus-visible{outline:2px solid var(--focus);outline-offset:3px}
-      fieldset{margin:0;padding:0;border:0;min-width:0}legend{font-weight:600;margin-bottom:8px}
-      .form>label,.sender-example label{display:grid;gap:6px}
-      .form>.choice,.form>.check{display:flex}
-      .modal{max-height:calc(100dvh - 40px)}.modal-body{min-height:0;overscroll-behavior:contain}.overlay{z-index:100}
-      .modal-head h2:focus{outline:none}.modal-head small{overflow-wrap:anywhere}
-      .observation,.notice{display:grid;gap:5px;border:1px solid var(--border);border-radius:8px;padding:12px 14px;background:var(--secondary-background-color,#f5f5f5)}
-      .observation small{font-size:.875rem}.observation ul{margin:4px 0 0;padding-inline-start:20px;overflow-wrap:anywhere}
-      .observation.problem,.observation.received,.notice{border-inline-start-width:4px}
-      .observation.problem{border-inline-start-color:var(--problem)}
-      .observation.received,.notice{border-inline-start-color:var(--success-color,#348349)}
-      .problem{font-weight:600}
-      .sender-example{display:grid;gap:12px}.sender-example h3,.sender-example p{margin:0}
-      .sender-example .advanced label{margin-top:12px}
-      .code-box pre{padding:0;max-height:250px;overflow:auto}
-      .review-list{display:grid;gap:8px;margin:0;padding:0;list-style:none}
-      .review-list li{display:grid;grid-template-columns:5em minmax(0,1fr);gap:10px;padding:12px;border:1px solid var(--border);border-radius:8px;overflow-wrap:anywhere}
-      .review-list small,.entity-heading small{display:block;margin-top:3px}
-      .mapping-list .row{padding-block:8px;border-block-end:1px solid var(--border);overflow-wrap:anywhere}
-      .entity-heading{padding:12px 14px;overflow-wrap:anywhere}
-      .container-title{gap:10px;overflow-wrap:anywhere}.container-title:focus-visible{outline-offset:0}
-      .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-      @media(max-width:700px){.modal{max-height:calc(100dvh - 16px)}.modal-head,.modal-footer{padding:12px 14px}.modal-head h2{font-size:1.35rem}.review-list li{grid-template-columns:4em minmax(0,1fr)}.mapping-list .row{align-items:flex-start}}
-    </style>`;
-  }
-
   _render({ background = false } = {}) {
     if (!this.shadowRoot?.querySelector) return;
     const root = this.shadowRoot;
     if (!root.querySelector("[data-page]")) {
-      root.innerHTML = `${this._styles()}<main class="page" data-page></main><div data-dialog-slot></div><div class="sr-only" data-copy-status role="status"></div>`;
+      root.innerHTML = `${panelStyles()}<main class="page" data-page></main><div data-dialog-slot></div><div class="sr-only" data-copy-status role="status"></div>`;
     }
     const page = root.querySelector("[data-page]");
     const modal = root.querySelector("[data-dialog-slot]");
@@ -1972,6 +1820,7 @@ class HttpDataBridgePanel extends HTMLElement {
           <div><h1>HTTP Data Bridge</h1><small>Turn incoming JSON into native Home Assistant entities.</small></div>
           <div class="actions"><button data-action="refresh">${this._loading ? "Refreshing…" : "Refresh"}</button><button data-action="settings">HA settings</button><button class="primary" data-action="add">Add source</button></div>
         </div>
+        ${this.constructor.needsReload ? '<p class="notice" role="status">HTTP Data Bridge was updated. Finish any edits, then <button data-action="reload-panel">Reload page</button>.</p>' : ""}
         ${this._notice ? `<p class="notice" role="status">${this._esc(this._notice)}</p>` : ""}
         ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${this._esc(this._refreshError)}</div>` : ""}
         ${cards}`);
@@ -2006,4 +1855,11 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 }
 
-customElements.define("http-data-bridge-panel", HttpDataBridgePanel);
+const tag = "http-data-bridge-panel";
+const registered = customElements.get(tag);
+if (!registered) {
+  customElements.define(tag, HttpDataBridgePanel);
+} else if (registered.moduleUrl !== import.meta.url) {
+  registered.needsReload = true;
+  globalThis.dispatchEvent?.(new Event("http-data-bridge-updated"));
+}

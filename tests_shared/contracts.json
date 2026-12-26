@@ -1,0 +1,99 @@
+{
+  "payload": "{\"name\":\"Sam's café\",\"progress\":21.4,\"online\":true,\"id\":9007199254740993,\"raw\":\"{{url}} $&\"}",
+  "samples": [
+    {
+      "raw": "{\"id\":9007199254740993,\"temperature\":21.9}",
+      "accepted": true
+    },
+    {
+      "raw": "{\"id\":18446744073709551615,\"minimum\":-9223372036854775808}",
+      "accepted": true
+    },
+    {
+      "raw": "{\"id\":\"18446744073709551616\"}",
+      "accepted": true
+    },
+    {
+      "raw": "{\"ids\":[{\"id\":18446744073709551616}]}",
+      "accepted": false
+    },
+    {
+      "raw": "{\"value\":-9223372036854775809}",
+      "accepted": false
+    },
+    {
+      "raw": "{\"temperature\":1e309}",
+      "accepted": false
+    },
+    {
+      "raw": "null",
+      "accepted": true
+    },
+    {
+      "raw": "[true,false,null,\"ok\"]",
+      "accepted": true
+    },
+    {
+      "raw": "{unquoted:1}",
+      "accepted": false
+    }
+  ],
+  "replies": [
+    {
+      "name": "accepted",
+      "status": 200,
+      "body": "{\"ok\":true}",
+      "permanent": true,
+      "capture": false
+    },
+    {
+      "name": "captured",
+      "status": 200,
+      "body": "{\"ok\":true,\"captured\":true,\"fields\":2}",
+      "permanent": false,
+      "capture": true
+    },
+    {
+      "name": "unknown",
+      "status": 200,
+      "body": "",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "html",
+      "status": 200,
+      "body": "<html>Login</html>",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "rejected",
+      "status": 400,
+      "body": "{\"ok\":false,\"error\":\"invalid_json\"}",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "wrongtype",
+      "status": 200,
+      "body": "{\"ok\":\"true\"}",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "duplicate",
+      "status": 409,
+      "body": "{\"ok\":false,\"error\":\"already_captured\"}",
+      "permanent": false,
+      "capture": false
+    },
+    {
+      "name": "offline",
+      "status": 0,
+      "body": "",
+      "permanent": false,
+      "capture": false
+    }
+  ]
+}

@@ -101,7 +101,7 @@
         },
         "confirm": {
           "title": "Review mappings and save",
-          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check which entities received values. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### curl (Bash)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
+          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check which entities received values. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
         },
         "confirm_existing": {
           "title": "Ready to save changes",

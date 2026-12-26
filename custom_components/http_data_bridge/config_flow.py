@@ -67,6 +67,7 @@ from .helpers import (
     suggested_name,
 )
 from .presets import PRESETS, apply_preset
+from .senders import sender_examples
 from .webhooks import (
     PayloadValidationError,
     async_read_json_payload,
@@ -655,9 +656,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             step_id="confirm",
             description_placeholders={
                 "webhook_url": url,
-                "curl_example": self._curl_example(url, payload),
-                "javascript_example": self._javascript_example(url, sample),
-                "php_example": self._php_example(url, payload),
+                **await self.hass.async_add_executor_job(sender_examples, url, payload),
                 "mapping_review": self._mapping_review(),
                 "example_note": (
                     "No single example can match all configured shapes. Check the conflicting paths in the panel."
@@ -894,55 +893,3 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 async_cleanup_cloudhook(self.hass, self._webhook_id),
                 "clean abandoned HTTP Data Bridge cloudhook",
             )
-
-    @staticmethod
-    def _curl_example(url: str, payload: str) -> str:
-        """Build a cURL example."""
-        escaped = payload.replace("'", "'\\''")
-        escaped_url = url.replace("'", "'\\''")
-        return (
-            "curl -X POST --fail-with-body --show-error --include "
-            "-H 'Content-Type: application/json' "
-            f"--data-raw '{escaped}' '{escaped_url}'"
-        )
-
-    @staticmethod
-    def _javascript_example(url: str, sample: JsonValue) -> str:
-        """Build a JavaScript fetch example."""
-        payload = json.dumps(json.dumps(sample, ensure_ascii=False))
-        return (
-            f"fetch({json.dumps(url)}, {{\n"
-            '  method: "POST",\n'
-            '  headers: {"Content-Type": "application/json"},\n'
-            f"  body: {payload}\n"
-            "}).then(async (response) => {\n"
-            "  console.log(response.status, await response.text());\n"
-            "  if (!response.ok) process.exitCode = 1;\n"
-            "}).catch((error) => {\n"
-            "  console.error(error);\n"
-            "  process.exitCode = 1;\n"
-            '});'
-        )
-
-    @staticmethod
-    def _php_example(url: str, payload: str) -> str:
-        """Build a PHP cURL example."""
-        escaped_url = url.replace("\\", "\\\\").replace("'", "\\'")
-        escaped_payload = payload.replace("\\", "\\\\").replace("'", "\\'")
-        return (
-            "$ch = curl_init('" + escaped_url + "');\n"
-            "curl_setopt_array($ch, [\n"
-            "    CURLOPT_POST => true,\n"
-            "    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],\n"
-            "    CURLOPT_POSTFIELDS => '" + escaped_payload + "',\n"
-            "    CURLOPT_RETURNTRANSFER => true,\n"
-            "]);\n"
-            "$response = curl_exec($ch);\n"
-            "if ($response === false) {\n"
-            "    fwrite(STDERR, curl_error($ch) . PHP_EOL);\n"
-            "    exit(1);\n"
-            "}\n"
-            "$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);\n"
-            "echo \"HTTP $status\", PHP_EOL, $response, PHP_EOL;\n"
-            "exit($status >= 400 ? 1 : 0);"
-        )

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import contracts from "../tests_shared/contracts.json" with { type: "json" };
 import vm from "node:vm";
 
 const registry = new Map();
@@ -14,6 +14,7 @@ globalThis.HTMLElement = class {
 };
 globalThis.customElements = {
   define(name, constructor) {
+    assert.equal(registry.has(name), false, "custom elements may only be registered once");
     registry.set(name, constructor);
   },
   get(name) {
@@ -26,8 +27,8 @@ globalThis.HTMLSelectElement = class {};
 globalThis.Element = class {};
 globalThis.document = { visibilityState: "visible" };
 
-const panelPath = "custom_components/http_data_bridge/frontend/http-data-bridge-panel.js";
-vm.runInThisContext(fs.readFileSync(panelPath, "utf8"), { filename: panelPath });
+const panelPath = "../custom_components/http_data_bridge/frontend/http-data-bridge-panel.js";
+await import(panelPath);
 
 const Panel = customElements.get("http-data-bridge-panel");
 assert.ok(Panel, "panel custom element should register");
@@ -274,14 +275,14 @@ async function requestBody(tab, code) {
     await vm.runInNewContext(code, {
       fetch(_url, options) {
         body = options.body;
-        return Promise.resolve({ ok: true, status: 200, text: async () => "OK" });
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ok:true}) });
       },
-      console: { log() {}, error() {} },
+      AbortSignal: { timeout() {} }, console: { log() {}, error() {} },
     });
     return body;
   }
   if (tab === "curl") {
-    const argument = code.split("--data-raw ")[1];
+    const argument = code.split("printf '%s' ")[1].split(" | curl -X POST")[0];
     assert.ok(argument.startsWith("'") && argument.endsWith("'"));
     return argument.slice(1, -1).replaceAll(`'"'"'`, "'");
   }
@@ -361,4 +362,12 @@ assert.match(timeout._settingsStep(), /Enter a positive whole number of seconds/
 timeout._editor.staleMode = "never";
 assert.equal(timeout._validateSettings(), "");
 
+for (const { raw, accepted } of contracts.samples) {
+  const result = panel._builderPayload({ mode: "json", json: raw });
+  assert.equal(!result.error, accepted, raw);
+  if (accepted) assert.equal(result.json, raw);
+}
+await import(panelPath + "?new-backend");
+assert.equal(customElements.get("http-data-bridge-panel"), Panel);
+assert.equal(Panel.needsReload, true);
 console.log("HTTP Data Bridge panel helper tests passed");
