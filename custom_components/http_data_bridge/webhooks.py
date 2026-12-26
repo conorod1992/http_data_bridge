@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 import json
 from typing import Any
 
+from aiohttp import ClientError
 from aiohttp.web import Request, Response, json_response
 
 from homeassistant.components import webhook
@@ -14,6 +16,8 @@ from homeassistant.helpers.network import NoURLAvailableError
 
 from .const import CONF_CLOUDHOOK_URL, CONF_LOCAL_ONLY, CONF_WEBHOOK_ID, MAX_PAYLOAD_BYTES
 from .helpers import IntegerOutOfRange, JsonValue, parse_json
+
+_CLOUD_TIMEOUT = 10
 
 
 class PayloadValidationError(Exception):
@@ -37,6 +41,21 @@ def _get_cloud_component() -> Any:
     return cloud
 
 
+def _cloud_errors(cloud: Any) -> tuple[type[Exception], ...]:
+    """Include the optional provider's transport errors only when Cloud is loaded."""
+    from hass_nabucasa.cloudhooks import CloudhookApiError
+
+    return (cloud.CloudNotAvailable, CloudhookApiError, ClientError, OSError, TimeoutError)
+
+
+def cloud_connected(hass: HomeAssistant) -> bool:
+    """Check connectivity without importing optional dependencies on local installs."""
+    if "cloud" not in hass.config.components:
+        return False
+    cloud = _get_cloud_component()
+    return cloud.async_active_subscription(hass) and cloud.async_is_connected(hass)
+
+
 async def async_resolve_webhook_url(
     hass: HomeAssistant,
     source_data: dict[str, Any],
@@ -56,20 +75,20 @@ async def async_resolve_webhook_url(
     if local_only:
         return _generate_ha_url(hass, webhook_id, local_only=True), None, False
 
-    if "cloud" not in hass.config.components:
+    if not cloud_connected(hass):
         return _generate_ha_url(hass, webhook_id, local_only=False), None, False
 
     cloud = _get_cloud_component()
-    cloud_available = cloud.async_active_subscription(hass)
     stored_cloudhook = source_data.get(CONF_CLOUDHOOK_URL)
 
-    if cloud_available and isinstance(stored_cloudhook, str) and stored_cloudhook:
+    if isinstance(stored_cloudhook, str) and stored_cloudhook:
         return stored_cloudhook, stored_cloudhook, False
 
-    if cloud_available and create_cloudhook and cloud.async_is_connected(hass):
+    if create_cloudhook:
         try:
-            cloudhook_url = await cloud.async_get_or_create_cloudhook(hass, webhook_id)
-        except cloud.CloudNotAvailable:
+            async with asyncio.timeout(_CLOUD_TIMEOUT):
+                cloudhook_url = await cloud.async_get_or_create_cloudhook(hass, webhook_id)
+        except (*_cloud_errors(cloud), ValueError):
             pass
         else:
             return cloudhook_url, cloudhook_url, True
@@ -105,8 +124,9 @@ async def async_delete_cloudhook(hass: HomeAssistant, webhook_id: str) -> bool:
 
     cloud = _get_cloud_component()
     try:
-        await cloud.async_delete_cloudhook(hass, webhook_id)
-    except cloud.CloudNotAvailable:
+        async with asyncio.timeout(_CLOUD_TIMEOUT):
+            await cloud.async_delete_cloudhook(hass, webhook_id)
+    except _cloud_errors(cloud):
         return False
     except ValueError:
         return True

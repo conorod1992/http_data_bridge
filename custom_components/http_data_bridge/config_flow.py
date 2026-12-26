@@ -24,6 +24,7 @@ from homeassistant.const import MAX_LENGTH_STATE_STATE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
+from .cleanup import async_cleanup_cloudhook
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -66,7 +67,6 @@ from .helpers import (
 )
 from .webhooks import (
     PayloadValidationError,
-    async_delete_cloudhook,
     async_read_json_payload,
     async_resolve_webhook_url,
     payload_error_response,
@@ -222,6 +222,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self._pending_field: dict[str, Any] | None = None
         self._reconfiguring = False
         self._source_revision: str | None = None
+        self._original_data: dict[str, Any] = {}
         self._created_cloudhook = False
         self._committed = False
 
@@ -268,12 +269,16 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Reconfigure an existing source."""
-        subentry = self._get_reconfigure_subentry()
+        try:
+            subentry = self._get_reconfigure_subentry()
+        except (config_entries.UnknownEntry, config_entries.UnknownSubEntry):
+            return self.async_abort(reason="source_removed")
         self._reconfiguring = True
         errors: dict[str, str] = {}
 
         if not self._source_id:
             self._source_id = str(subentry.data[CONF_SOURCE_ID])
+            self._original_data = dict(subentry.data)
             self._source_revision = source_revision(subentry.title, subentry.data)
             self._webhook_id = str(subentry.data[CONF_WEBHOOK_ID])
             cloudhook = subentry.data.get(CONF_CLOUDHOOK_URL)
@@ -457,7 +462,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
     def _existing_fields(self) -> list[dict[str, Any]]:
         if self._reconfiguring:
-            return list(self._get_reconfigure_subentry().data.get(CONF_FIELDS, []))
+            return list(self._original_data.get(CONF_FIELDS, []))
         return []
 
     async def async_step_configure_field(
@@ -647,7 +652,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         existing = self._existing_fields()
         paths = {field[FIELD_PATH] for field in existing}
         fields = existing + [field for field in self._field_configs if field[FIELD_PATH] not in paths]
-        shapes = dict(self._get_reconfigure_subentry().data.get(CONF_FIELD_SHAPES, {})) if self._reconfiguring else {}
+        shapes = dict(self._original_data.get(CONF_FIELD_SHAPES, {})) if self._reconfiguring else {}
         if self._sample_available:
             for field in fields:
                 path = field[FIELD_PATH]
@@ -752,7 +757,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             self._capture_registered = False
 
         if self._capture_cloudhook_url and capture_webhook_id:
-            await async_delete_cloudhook(self.hass, capture_webhook_id)
+            await async_cleanup_cloudhook(self.hass, capture_webhook_id)
 
         self._capture_webhook_id = ""
         self._capture_cloudhook_url = None
@@ -764,7 +769,10 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         subentry = None
         if self._reconfiguring:
-            subentry = self._get_reconfigure_subentry()
+            try:
+                subentry = self._get_reconfigure_subentry()
+            except (config_entries.UnknownEntry, config_entries.UnknownSubEntry):
+                return self.async_abort(reason="source_removed")
             if self._source_revision != source_revision(subentry.title, subentry.data):
                 return self.async_abort(reason="source_changed")
 
@@ -833,7 +841,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         if self._capture_cloudhook_url and capture_webhook_id:
             self.hass.async_create_task(
-                async_delete_cloudhook(self.hass, capture_webhook_id),
+                async_cleanup_cloudhook(self.hass, capture_webhook_id),
                 "clean abandoned HTTP Data Bridge capture cloudhook",
             )
 
@@ -843,7 +851,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             and self._webhook_id
         ):
             self.hass.async_create_task(
-                async_delete_cloudhook(self.hass, self._webhook_id),
+                async_cleanup_cloudhook(self.hass, self._webhook_id),
                 "clean abandoned HTTP Data Bridge cloudhook",
             )
 

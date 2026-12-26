@@ -789,13 +789,17 @@ class HttpDataBridgePanel extends HTMLElement {
     this._render();
     try {
       const id = this._delete.source_id;
-      await this._ws("source/delete", { source_id: id });
+      await this._ws("source/delete", { source_id: id, revision: this._delete.revision });
       this._data = { ...this._data, sources: (this._data?.sources || []).filter((source) => source.source_id !== id) };
       this._delete = null;
       this._notice = "Source deleted.";
       this._render();
       await this._refreshAfterWrite();
     } catch (error) {
+      if (error?.code === "source_changed" || error?.code === "not_found") {
+        this._delete = null;
+        await this._refreshAfterWrite();
+      }
       this._error = this._err(error);
     } finally {
       this._busy = false;
@@ -1151,6 +1155,7 @@ class HttpDataBridgePanel extends HTMLElement {
         <div><small>Home Assistant entities</small><b>${source.fields.length}</b></div>
       </div>
       ${this._observation(source)}
+      ${source.cloud_fallback ? '<p class="warning">Cloud is unavailable. The displayed Home Assistant URL must be reachable from the sender. Cloud will retry automatically.</p>' : ""}
       <div class="row secondary-row">
         <button data-action="sender" data-id="${this._esc(source.source_id)}">Connect your sender</button>
       </div>

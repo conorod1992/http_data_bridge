@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 
+from .cleanup import async_cleanup_cloudhook
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -56,7 +57,6 @@ from .helpers import (
 )
 from .webhooks import (
     PayloadValidationError,
-    async_delete_cloudhook,
     async_read_json_payload,
     async_resolve_webhook_url,
     payload_error_response,
@@ -173,7 +173,7 @@ async def async_delete_management_draft(hass: HomeAssistant, draft_id: str) -> N
         draft.capture_registered = False
 
     if draft.capture_cloudhook_url and draft.capture_webhook_id:
-        await async_delete_cloudhook(hass, draft.capture_webhook_id)
+        await async_cleanup_cloudhook(hass, draft.capture_webhook_id)
 
 
 async def async_cleanup_management_drafts(hass: HomeAssistant) -> None:
@@ -591,7 +591,7 @@ async def websocket_source_save(
                 raise ValueError("Home Assistant rejected the new source")
         except Exception as err:
             if created_cloudhook:
-                await async_delete_cloudhook(hass, webhook_id)
+                await async_cleanup_cloudhook(hass, webhook_id)
             connection.send_error(msg["id"], "save_failed", str(err))
             return
     else:
@@ -631,7 +631,7 @@ async def websocket_source_save(
             )
         except Exception as err:
             if created_cloudhook:
-                await async_delete_cloudhook(hass, webhook_id)
+                await async_cleanup_cloudhook(hass, webhook_id)
             connection.send_error(msg["id"], "save_failed", str(err))
             return
 
@@ -657,6 +657,7 @@ async def websocket_source_save(
     {
         vol.Required("type"): f"{DOMAIN}/source/delete",
         vol.Required("source_id"): str,
+        vol.Required("revision"): str,
     }
 )
 @websocket_api.require_admin
@@ -679,6 +680,12 @@ async def websocket_source_delete(
         connection.send_error(msg["id"], "not_found", "Push source not found")
         return
 
+    if msg["revision"] != source_revision(subentry.title, subentry.data):
+        connection.send_error(
+            msg["id"], "source_changed",
+            "The source changed. Review the current source before confirming deletion again.",
+        )
+        return
     if not hass.config_entries.async_remove_subentry(entry, subentry.subentry_id):
         connection.send_error(
             msg["id"], "delete_failed", "Home Assistant rejected source deletion"

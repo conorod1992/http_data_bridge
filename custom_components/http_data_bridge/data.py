@@ -19,9 +19,9 @@ from homeassistant.helpers.entity_platform import (
     async_get_current_platform,
 )
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .cleanup import async_cleanup_source, source_store
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -34,7 +34,6 @@ from .const import (
     FIELD_PATH,
     FIELD_STORE_IN_ATTRIBUTE,
     STORAGE_SAVE_DELAY,
-    STORAGE_VERSION,
     SUBENTRY_TYPE_SOURCE,
 )
 from .helpers import JsonValue, get_by_pointer, mapping_value_problem
@@ -49,16 +48,6 @@ _LOGGER = logging.getLogger(__name__)
 UpdateListener = Callable[[], None]
 
 
-def _storage(hass: HomeAssistant, source_id: str) -> Store[dict[str, Any]]:
-    """Create the storage helper for one stable source id."""
-    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{source_id}", atomic_writes=True)
-
-
-async def async_remove_storage(hass: HomeAssistant, source_id: str) -> None:
-    """Remove persisted data for a deleted source."""
-    await _storage(hass, source_id).async_remove()
-
-
 class HttpDataBridgeManager:
     """Own all push sources belonging to one parent config entry."""
 
@@ -69,6 +58,7 @@ class HttpDataBridgeManager:
         self._platforms: list[Callable[[HttpDataBridgeRuntime], Awaitable[None]]] = []
         self.lock = asyncio.Lock()
         self.closing = False
+        self.starting: set[str] = set()
 
     @callback
     def register_platform(
@@ -140,6 +130,7 @@ class HttpDataBridgeManager:
             for subentry in self.entry.subentries.values()
             if subentry.subentry_type == SUBENTRY_TYPE_SOURCE
         }
+        self.starting.update(pending)
         try:
             for subentry_id, subentry in tuple(pending.items()):
                 await self._async_setup_source(subentry)
@@ -167,6 +158,15 @@ class HttpDataBridgeManager:
 
     async def _async_setup_source(
         self, subentry: ConfigSubentry, *, replacing: HttpDataBridgeRuntime | None = None
+    ) -> None:
+        self.starting.add(subentry.subentry_id)
+        try:
+            await self._async_start_source(subentry, replacing)
+        finally:
+            self.starting.discard(subentry.subentry_id)
+
+    async def _async_start_source(
+        self, subentry: ConfigSubentry, replacing: HttpDataBridgeRuntime | None
     ) -> None:
         cloudhook_deleted = await self._async_reconcile_cloudhook(subentry)
         subentry_id = subentry.subentry_id
@@ -312,13 +312,7 @@ class HttpDataBridgeManager:
         ):
             return
 
-        try:
-            if not cloudhook_deleted and (
-                data.get(CONF_CLOUDHOOK_URL) or not data.get(CONF_LOCAL_ONLY, False)
-            ):
-                await async_delete_cloudhook(self.hass, str(data[CONF_WEBHOOK_ID]))
-        finally:
-            await async_remove_storage(self.hass, source_id)
+        await async_cleanup_source(self.hass, data, cloudhook_deleted=cloudhook_deleted)
 
 
 class HttpDataBridgeRuntime:
@@ -349,7 +343,7 @@ class HttpDataBridgeRuntime:
 
         self._listeners: set[UpdateListener] = set()
         self._cancel_stale_timer: Callable[[], None] | None = None
-        self._store = _storage(hass, self.source_id)
+        self._store = source_store(hass, self.source_id)
 
     def matches_subentry(self, subentry: ConfigSubentry | None) -> bool:
         """Check whether the runtime reflects the current non-Cloud settings."""

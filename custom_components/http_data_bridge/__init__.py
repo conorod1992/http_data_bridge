@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import MappingProxyType
 from typing import Any
 
@@ -18,20 +19,18 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.typing import ConfigType
 
+from .cleanup import async_cleanup_source, pending_cleanup
 from .const import (
-    CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
-    CONF_LOCAL_ONLY,
     CONF_SOURCE_ID,
-    CONF_WEBHOOK_ID,
     DOMAIN,
     PARENT_TITLE,
     SUBENTRY_TYPE_SOURCE,
 )
-from .data import HttpDataBridgeManager, async_remove_storage
+from .data import HttpDataBridgeManager
 from .frontend import async_register_frontend, async_remove_frontend_panel
 from .frontend_management import async_cleanup_management_drafts
-from .webhooks import async_delete_cloudhook
+from .maintenance import async_watch_sources
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = (Platform.SENSOR, Platform.BINARY_SENSOR)
@@ -101,6 +100,7 @@ async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     """Set up HTTP Data Bridge, frontend, and legacy-entry consolidation."""
     await async_register_frontend(hass)
     await async_migrate_integration(hass)
+    async_watch_sources(hass)
     # Migration can create the first v2 parent after frontend registration.
     await async_register_frontend(hass)
     return True
@@ -186,9 +186,10 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up the parent entry and all configured push-source subentries."""
+    await pending_cleanup(hass).async_run()
     manager = HttpDataBridgeManager(hass, entry)
-    await manager.async_setup()
     entry.runtime_data = manager
+    await manager.async_setup()
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -219,6 +220,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reconcile only changed sources, including edits from the native flow."""
     if manager := getattr(entry, "runtime_data", None):
+        # HA may eagerly start the listener before dispatching the change and
+        # clearing registry rows. Let observers see the outgoing owner first.
+        await asyncio.sleep(0)
         await manager.async_sync()
 
 
@@ -235,24 +239,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await async_cleanup_management_drafts(hass)
 
     if entry.version == 1:
-        await async_remove_storage(hass, entry.entry_id)
-        webhook_id = entry.data.get(CONF_WEBHOOK_ID)
-        if webhook_id and entry.data.get(CONF_CLOUDHOOK_URL):
-            await async_delete_cloudhook(hass, str(webhook_id))
-        async_remove_frontend_panel(hass)
-        return
-
-    for subentry in entry.subentries.values():
-        if subentry.subentry_type != SUBENTRY_TYPE_SOURCE:
-            continue
-        source_id = str(subentry.data.get(CONF_SOURCE_ID, ""))
-        if source_id:
-            await async_remove_storage(hass, source_id)
-        webhook_id = subentry.data.get(CONF_WEBHOOK_ID)
-        if webhook_id and (
-            subentry.data.get(CONF_CLOUDHOOK_URL)
-            or not bool(subentry.data.get(CONF_LOCAL_ONLY, False))
-        ):
-            await async_delete_cloudhook(hass, str(webhook_id))
+        await async_cleanup_source(hass, _legacy_source_data(entry))
+    else:
+        for subentry in entry.subentries.values():
+            if subentry.subentry_type == SUBENTRY_TYPE_SOURCE:
+                await async_cleanup_source(hass, subentry.data)
 
     async_remove_frontend_panel(hass)

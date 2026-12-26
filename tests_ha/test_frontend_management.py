@@ -107,6 +107,12 @@ async def test_two_admin_sessions_cannot_save_an_outdated_review(
         assert not response["success"]
         assert response["error"]["code"] == "source_changed"
         assert (await _ws_call(session_a, _save_message(initial)))["error"]["code"] == "source_changed"
+        # A stale confirmation (or an outdated client with no revision) must
+        # not delete the source the other administrator just changed.
+        deletion = {"type": f"{DOMAIN}/source/delete", "source_id": initial["source_id"]}
+        assert not (await _ws_call(session_a, deletion))["success"]
+        response = await _ws_call(session_a, {**deletion, "revision": initial["revision"]})
+        assert response["error"]["code"] == "source_changed"
         await hass.async_block_till_done()
         current = await _snapshot(session_a)
         assert current["name"] == "Current source" and current["stale_after"] == 90
@@ -721,6 +727,7 @@ async def test_panel_delete_removes_source_and_unregisters_webhook(
         {
             "type": f"{DOMAIN}/source/delete",
             "source_id": "test-source-id",
+            "revision": (await _snapshot(ws_client))["revision"],
         },
     )
     assert deleted["success"] is True

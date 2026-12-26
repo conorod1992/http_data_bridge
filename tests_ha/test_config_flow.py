@@ -547,7 +547,7 @@ async def test_native_confirmation_rejects_stale_source_settings(
         parent, source, title="Current source", data={**source.data, CONF_STALE_AFTER: 90},
     )
     with patch(
-        "custom_components.http_data_bridge.config_flow.async_delete_cloudhook",
+        "custom_components.http_data_bridge.config_flow.async_cleanup_cloudhook",
         new_callable=AsyncMock,
     ) as delete_cloudhook:
         result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
@@ -667,7 +667,7 @@ async def test_reconfigure_remote_source_to_local_defers_cloud_cleanup(
             return_value=("http://ha.local/api/webhook/test", None, False),
         ),
         patch(
-            "custom_components.http_data_bridge.config_flow.async_delete_cloudhook",
+            "custom_components.http_data_bridge.config_flow.async_cleanup_cloudhook",
             new_callable=AsyncMock,
             return_value=True,
         ) as delete_cloudhook,
@@ -692,3 +692,22 @@ async def test_reconfigure_remote_source_to_local_defers_cloud_cleanup(
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_CLOUDHOOK_URL] == "https://hooks.nabu.casa/old"
     assert updated.data[CONF_LOCAL_ONLY] is True
+
+
+async def test_removed_source_aborts_native_confirmation(hass, entry_factory):
+    """Deleting a source during reconfiguration must not raise UnknownSubEntry."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    flow = await entry.start_subentry_reconfigure_flow(hass, "test-source-subentry")
+    result = await hass.config_entries.subentries.async_configure(
+        flow["flow_id"], user_input={
+            "source_name": "Updated", "enabled": True, "sample_method": "keep",
+            "local_only": True, "stale_after": 60,
+        },
+    )
+    assert result["step_id"] == "confirm_existing"
+    assert hass.config_entries.async_remove_subentry(entry, "test-source-subentry")
+    await hass.async_block_till_done()
+    final = await hass.config_entries.subentries.async_configure(flow["flow_id"], user_input={})
+    assert final["type"] == "abort" and final["reason"] == "source_removed"
+    assert not entry.subentries

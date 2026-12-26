@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSu
 from homeassistant.core import HomeAssistant, callback
 
 from .const import (
+    CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
     CONF_FIELDS,
@@ -38,7 +39,7 @@ from .frontend_management import (
     async_register_management_commands,
 )
 from .helpers import mapping_value_is_available, pointer_to_label, source_revision
-from .webhooks import async_resolve_webhook_url
+from .webhooks import async_resolve_webhook_url, cloud_connected
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
 _PANEL_REGISTERED = "frontend_panel_registered"
@@ -219,6 +220,10 @@ async def _source_snapshot(
         ),
         "webhook_url": webhook_url,
         "uses_cloudhook": bool(cloudhook_url),
+        "cloud_fallback": bool(
+            enabled and not local_only and not cloudhook_url
+            and (subentry.data.get(CONF_CLOUDHOOK_URL) or cloud_connected(hass))
+        ),
         "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered),
         "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
         "example": sender_example(configured_fields, shapes),

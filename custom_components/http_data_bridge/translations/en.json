@@ -119,6 +119,7 @@
       },
       "abort": {
         "source_changed": "This source changed in another session. Open its current configuration to review your edits.",
+        "source_removed": "This source was removed in another session. No changes were saved.",
         "reconfigure_successful": "HTTP Data Bridge source was reconfigured successfully."
       }
     }
