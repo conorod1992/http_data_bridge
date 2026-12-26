@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 import json
 from types import MappingProxyType
 from typing import Any
@@ -17,6 +19,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from .cleanup import async_cleanup_cloudhook
 from .const import (
@@ -81,6 +84,42 @@ class FrontendDraft:
     capture_registered: bool = False
     capture_error: str | None = None
     cancel_expiry: Callable[[], None] | None = None
+    expires_at: str = ""
+    nodes: list[dict[str, Any]] | None = None
+    save_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def metadata(self) -> dict[str, Any]:
+        """Build the mapping tree only once, regardless of polling or retries."""
+        if self.nodes is None:
+            self.nodes = _sample_nodes(self.sample)
+        return {
+            "draft_id": self.draft_id, "expires_at": self.expires_at, "nodes": self.nodes,
+        }
+
+
+@dataclass(frozen=True)
+class SaveReceipt:
+    """Short-lived proof of a commit, with no sample, fields or URL."""
+
+    fingerprint: str
+    source_id: str
+    revision: str
+    expires: float
+
+
+def _receipts(hass: HomeAssistant) -> dict[str, SaveReceipt]:
+    receipts: dict[str, SaveReceipt] = hass.data.setdefault(DOMAIN, {}).setdefault(
+        "save_receipts", {}
+    )
+    now = hass.loop.time()
+    for key in list(receipts):
+        if receipts[key].expires <= now:
+            del receipts[key]
+    return receipts
+
+
+def _save_fingerprint(msg: dict[str, Any]) -> str:
+    return source_revision("save", {k: v for k, v in msg.items() if k != "id"})
 
 
 def _parent_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -146,16 +185,29 @@ def _new_draft(
         sample_available=sample is not _UNSET,
     )
     _drafts(hass)[draft_id] = draft
+    _renew_draft(hass, draft)
+    return draft
+
+
+def _renew_draft(hass: HomeAssistant, draft: FrontendDraft) -> None:
+    """Only explicit admin activity extends a mapping session."""
+    if draft.cancel_expiry:
+        draft.cancel_expiry()
+    draft.expires_at = (
+        dt_util.utcnow() + timedelta(seconds=_DRAFT_TTL_SECONDS)
+    ).isoformat()
 
     @callback
     def _expire(_now: Any) -> None:
+        if _drafts(hass).get(draft.draft_id) is not draft:
+            return
+        draft.cancel_expiry = None
         hass.async_create_task(
-            async_delete_management_draft(hass, draft_id),
+            async_delete_management_draft(hass, draft.draft_id),
             "expire HTTP Data Bridge frontend draft",
         )
 
     draft.cancel_expiry = async_call_later(hass, _DRAFT_TTL_SECONDS, _expire)
-    return draft
 
 
 async def async_delete_management_draft(hass: HomeAssistant, draft_id: str) -> None:
@@ -178,6 +230,7 @@ async def async_delete_management_draft(hass: HomeAssistant, draft_id: str) -> N
 
 async def async_cleanup_management_drafts(hass: HomeAssistant) -> None:
     """Clean all temporary panel drafts, for example when the integration is removed."""
+    _receipts(hass).clear()
     for draft_id in tuple(_drafts(hass)):
         await async_delete_management_draft(hass, draft_id)
 
@@ -328,11 +381,15 @@ async def _capture_handler(
             draft.capture_error = err.error
         return payload_error_response(err)
 
-    if not draft.sample_available:
-        draft.sample = sample
-        draft.sample_available = True
+    if _drafts(hass).get(draft_id) is not draft:
+        return json_response({"ok": False, "error": "capture_expired"}, status=410)
+    if draft.sample_available:
+        return json_response({"ok": False, "error": "already_captured"}, status=409)
+    draft.sample = sample
+    draft.sample_available = True
+    _renew_draft(hass, draft)
     return json_response(
-        {"ok": True, "captured": True, "fields": len(_sample_nodes(draft.sample))}
+        {"ok": True, "captured": True, "fields": len(draft.metadata()["nodes"])}
     )
 
 
@@ -369,7 +426,7 @@ async def websocket_prepare_sample(
     draft = _new_draft(hass, sample)
     connection.send_result(
         msg["id"],
-        {"draft_id": draft.draft_id, "nodes": _sample_nodes(sample)},
+        draft.metadata(),
     )
 
 
@@ -422,12 +479,18 @@ async def websocket_capture_start(
         await async_delete_management_draft(hass, draft.draft_id)
         raise
 
+    if _drafts(hass).get(draft.draft_id) is not draft:
+        if cloudhook_url:
+            await async_cleanup_cloudhook(hass, capture_webhook_id)
+        connection.send_error(msg["id"], "not_found", "Capture session expired")
+        return
     draft.capture_url = url
     draft.capture_cloudhook_url = cloudhook_url
     connection.send_result(
         msg["id"],
         {
             "draft_id": draft.draft_id,
+            "expires_at": draft.expires_at,
             "capture_url": url,
             "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
         },
@@ -455,14 +518,37 @@ async def websocket_capture_status(
 
     if not draft.sample_available:
         connection.send_result(
-            msg["id"], {"captured": False, "rejection": draft.capture_error}
+            msg["id"], {
+                "captured": False, "rejection": draft.capture_error,
+                "expires_at": draft.expires_at,
+            }
         )
         return
 
     connection.send_result(
         msg["id"],
-        {"captured": True, "nodes": _sample_nodes(draft.sample)},
+        {"captured": True, **draft.metadata()},
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/source/draft/renew",
+        vol.Required("draft_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_draft_renew(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Give an active editor more time without keeping idle captures alive."""
+    draft = _drafts(hass).get(msg["draft_id"])
+    if draft is None or not draft.sample_available:
+        connection.send_error(msg["id"], "not_found", "Example expired")
+        return
+    _renew_draft(hass, draft)
+    connection.send_result(msg["id"], {"expires_at": draft.expires_at})
 
 
 @websocket_api.websocket_command(
@@ -507,6 +593,49 @@ async def websocket_source_save(
     msg: dict[str, Any],
 ) -> None:
     """Create or edit a push source directly from the management panel."""
+    draft_id = msg.get("draft_id")
+    if not draft_id:
+        await _async_save(hass, connection, msg)
+        return
+
+    # Reserve the draft before any endpoint I/O. A retry that waited for the
+    # first commit can acknowledge it without creating another webhook.
+    if draft := _drafts(hass).get(draft_id):
+        async with draft.save_lock:
+            if _drafts(hass).get(draft_id) is draft:
+                await _async_save(hass, connection, msg)
+                return
+
+    receipt = _receipts(hass).get(draft_id)
+    if not receipt:
+        connection.send_error(
+            msg["id"], "sample_required", "Example expired. Provide another to continue."
+        )
+        return
+    entry = _parent_entry(hass)
+    source = _source_by_id(entry, receipt.source_id) if entry else None
+    if (
+        source is None or receipt.fingerprint != _save_fingerprint(msg)
+        or receipt.revision != source_revision(source.title, source.data)
+    ):
+        connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+        return
+    data = dict(source.data)
+    url, _, _ = await async_resolve_webhook_url(hass, data, create_cloudhook=False)
+    result = {
+        "source_id": receipt.source_id, "webhook_url": url,
+        "created": not msg.get("source_id"), "revision": receipt.revision,
+        "example": sender_example(data[CONF_FIELDS], data.get(CONF_FIELD_SHAPES, {})),
+    }
+    if msg["use_sample_values"]:
+        result["sample_warning"] = "Already saved. Private setup values have been discarded."
+    connection.send_result(msg["id"], result)
+
+
+async def _async_save(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Validate and commit once. Check all ownership again after awaited work."""
     entry = _parent_entry(hass)
     if entry is None:
         connection.send_error(
@@ -581,6 +710,14 @@ async def websocket_source_save(
         }
         try:
             webhook_url, created_cloudhook = await _prepare_endpoint(hass, data)
+            if (
+                _parent_entry(hass) is not entry or draft is None
+                or _drafts(hass).get(draft.draft_id) is not draft
+            ):
+                if created_cloudhook:
+                    await async_cleanup_cloudhook(hass, webhook_id)
+                connection.send_error(msg["id"], "sample_required", "Example expired")
+                return
             subentry = ConfigSubentry(
                 data=MappingProxyType(data),
                 subentry_type=SUBENTRY_TYPE_SOURCE,
@@ -611,18 +748,29 @@ async def websocket_source_save(
             }
         )
         try:
-            # Reload owns endpoint transitions for an existing source. Do not
+            # The manager owns endpoint transitions for an existing source. Do not
             # delete or create a Cloud endpoint while its old handler is serving.
             webhook_url, _cloudhook_url, _created = await async_resolve_webhook_url(
                 hass, data, create_cloudhook=False
             )
             # Compare immediately before the write, with no await in between.
-            if entry.subentries.get(old_subentry.subentry_id) is not old_subentry:
+            if (
+                _parent_entry(hass) is not entry
+                or entry.subentries.get(old_subentry.subentry_id) is not old_subentry
+            ):
                 connection.send_error(msg["id"], "not_found", "Push source not found")
+                return
+            if draft is not None and _drafts(hass).get(draft.draft_id) is not draft:
+                connection.send_error(msg["id"], "sample_required", "Example expired")
                 return
             if expected_revision != source_revision(old_subentry.title, old_subentry.data):
                 connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
                 return
+            # Cloud metadata does not change the edit revision.
+            if current_url := old_subentry.data.get(CONF_CLOUDHOOK_URL):
+                data[CONF_CLOUDHOOK_URL] = current_url
+            else:
+                data.pop(CONF_CLOUDHOOK_URL, None)
             hass.config_entries.async_update_subentry(
                 entry,
                 old_subentry,
@@ -637,20 +785,28 @@ async def websocket_source_save(
 
         _cleanup_removed_entities(hass, source_id, old_fields, fields)
 
+    revision = source_revision(name, data)
     if draft is not None:
-        await async_delete_management_draft(hass, draft.draft_id)
-
+        receipts = _receipts(hass)
+        if len(receipts) >= 100:
+            del receipts[next(iter(receipts))]
+        receipts[draft.draft_id] = SaveReceipt(
+            _save_fingerprint(msg), source_id, revision, hass.loop.time() + _DRAFT_TTL_SECONDS
+        )
     connection.send_result(
         msg["id"],
         {
             "source_id": source_id,
             "webhook_url": webhook_url,
             "created": old_subentry is None,
-            "revision": source_revision(name, data),
+            "revision": revision,
             "example": sender_example(fields, shapes),
             **sample_fields,
         },
     )
+    if draft is not None:
+        # A committed save is successful even if cleanup has to be retried.
+        await async_delete_management_draft(hass, draft.draft_id)
 
 
 @websocket_api.websocket_command(
@@ -700,6 +856,7 @@ def async_register_management_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_prepare_sample)
     websocket_api.async_register_command(hass, websocket_capture_start)
     websocket_api.async_register_command(hass, websocket_capture_status)
+    websocket_api.async_register_command(hass, websocket_draft_renew)
     websocket_api.async_register_command(hass, websocket_draft_cancel)
     websocket_api.async_register_command(hass, websocket_source_save)
     websocket_api.async_register_command(hass, websocket_source_delete)

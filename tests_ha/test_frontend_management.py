@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from http import HTTPStatus
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestClient
@@ -14,6 +14,8 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
+from custom_components.http_data_bridge import frontend_management as management, webhooks
+from custom_components.http_data_bridge.cleanup import pending_cleanup
 from custom_components.http_data_bridge.const import (
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
@@ -658,6 +660,7 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     assert started["success"] is True
     draft_id = started["result"]["draft_id"]
     assert "panel-capture-webhook" in started["result"]["capture_url"]
+    assert started["result"]["expires_at"]
     assert "panel-capture-webhook" in await _webhook_ids(ws_client)
 
     client: TestClient = await hass_client()
@@ -667,6 +670,9 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     )
     assert response.status == HTTPStatus.OK
 
+    duplicate = await client.post("/api/webhook/panel-capture-webhook", json={"other": 1})
+    assert duplicate.status == 409
+    assert await duplicate.json() == {"ok": False, "error": "already_captured"}
     status = await _ws_call(
         ws_client,
         {
@@ -676,6 +682,11 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     )
     assert status["success"] is True
     assert status["result"]["captured"] is True
+    assert "/other" not in {node["path"] for node in status["result"]["nodes"]}
+    renewed = await _ws_call(ws_client, {
+        "type": f"{DOMAIN}/source/draft/renew", "draft_id": draft_id,
+    })
+    assert renewed["result"]["expires_at"] >= status["result"]["expires_at"]
     assert {node["path"] for node in status["result"]["nodes"]} >= {
         "",
         "/message",
@@ -742,3 +753,117 @@ async def test_panel_delete_removes_source_and_unregisters_webhook(
         json={"temperature": 21, "online": True},
     )
     assert after.status == HTTPStatus.OK
+
+
+async def test_concurrent_create_and_lost_response_are_idempotent(
+    hass, entry_factory, hass_ws_client,
+):
+    """Retry during and after a blocked save, including a private example."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    left, right = await hass_ws_client(hass), await hass_ws_client(hass)
+    draft = await _paste(left, '{"id":"private sample"}')
+    request = _save_message(
+        draft_id=draft, replace_mappings=True, use_sample_values=True,
+        fields=[_mapping("/id", "ID")],
+    )
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_prepare = management._prepare_endpoint
+
+    async def stalled(*args):
+        started.set()
+        await resume.wait()
+        return await real_prepare(*args)
+
+    with patch.object(management, "_prepare_endpoint", side_effect=stalled) as prepare:
+        first = asyncio.create_task(_ws_call(left, request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            second = asyncio.create_task(_ws_call(right, request))
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        saved, retried = await asyncio.gather(first, second)
+        later = await _ws_call(left, request)
+    assert saved["success"] and retried["success"] and later["success"]
+    assert prepare.await_count == 1
+    assert len(entry.subentries) == 2
+    assert saved["result"]["source_id"] == retried["result"]["source_id"] == later["result"]["source_id"]
+    assert "private sample" in saved["result"]["sample_json"]
+    assert "private sample" not in str(management._receipts(hass))
+    assert "sample_json" not in retried["result"] and retried["result"]["sample_warning"]
+    assert draft not in management._drafts(hass)
+    changed = await _ws_call(right, {**request, "name": "Another"})
+    assert changed["error"]["code"] == "source_changed" and len(entry.subentries) == 2
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_endpoint_created_after_draft_cancellation_is_cleaned(
+    hass, entry_factory, hass_ws_client, capture,
+):
+    """Cancellation during provider I/O revokes the reservation and late URL."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    started, resume = asyncio.Event(), asyncio.Event()
+    cloud = Mock()
+    cloud.async_delete_cloudhook = AsyncMock()
+
+    async def delayed_create(*args):
+        started.set()
+        await resume.wait()
+        return "https://hooks.example/temporary"
+
+    cloud.async_get_or_create_cloudhook = AsyncMock(side_effect=delayed_create)
+    hass.config.components.add("cloud")
+    with patch.object(webhooks, "_get_cloud_component", return_value=cloud):
+        request = (
+            {"type": f"{DOMAIN}/source/capture/start", "local_only": False} if capture
+            else _save_message(
+                draft_id=await _paste(ws, '{"x":1}'), local_only=False,
+                replace_mappings=True, fields=[_mapping("/x", "X")],
+            )
+        )
+        saving = asyncio.create_task(_ws_call(ws, request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await management.async_cleanup_management_drafts(hass)
+        finally:
+            resume.set()
+        result = await saving
+        assert not result["success"]
+        cloud.async_delete_cloudhook.assert_awaited_once()
+        assert len(entry.subentries) == 1
+        assert not management._drafts(hass)
+
+
+async def test_capture_cleanup_failure_does_not_mask_save(
+    hass, entry_factory, hass_ws_client, hass_client,
+):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    cloud = Mock()
+    cloud.CloudNotAvailable = ConnectionError
+    cloud.async_get_or_create_cloudhook = AsyncMock(return_value="https://hooks.example/temp")
+    cloud.async_delete_cloudhook = AsyncMock(side_effect=TimeoutError())
+    hass.config.components.add("cloud")
+    with patch.object(webhooks, "_get_cloud_component", return_value=cloud):
+        started = await _ws_call(ws, {
+            "type": f"{DOMAIN}/source/capture/start", "local_only": False,
+        })
+        draft = management._drafts(hass)[started["result"]["draft_id"]]
+        client = await hass_client()
+        path = "/api/webhook/" + draft.capture_webhook_id
+        assert (await client.post(path, json={"temp": 12})).status == 200
+        saved = await _ws_call(ws, _save_message(
+            draft_id=draft.draft_id, replace_mappings=True, fields=[_mapping("/temp", "Temp")],
+        ))
+        await hass.async_block_till_done()
+        assert saved["success"] and len(entry.subentries) == 2
+        assert draft.draft_id not in management._drafts(hass)
+        assert not draft.capture_registered
+        assert pending_cleanup(hass).counts["cloudhooks"] == 1
+        cloud.async_delete_cloudhook.side_effect = None
+        await pending_cleanup(hass).async_run()
+        assert pending_cleanup(hass).counts["cloudhooks"] == 0

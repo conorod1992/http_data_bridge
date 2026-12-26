@@ -333,6 +333,11 @@ async def test_live_capture_uses_temporary_webhook_then_same_mapping_flow(
         )
         assert response.status == HTTPStatus.OK
         assert await response.json() == {"ok": True, "captured": True, "fields": 3}
+        duplicate = await client.post(
+            "/api/webhook/temporary-capture-id", json={"unexpected": 999}
+        )
+        assert duplicate.status == 409
+        assert await duplicate.json() == {"ok": False, "error": "already_captured"}
 
         result = await hass.config_entries.subentries.async_configure(
             result["flow_id"], user_input={}

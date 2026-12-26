@@ -225,6 +225,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self._original_data: dict[str, Any] = {}
         self._created_cloudhook = False
         self._committed = False
+        self._removed = False
 
         # Live discovery deliberately uses a separate temporary webhook. This is
         # required for reconfiguration because the source's real webhook may
@@ -730,6 +731,10 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             self._capture_webhook_id = ""
             raise
 
+        if self._removed or not self._capture_registered:
+            if cloudhook_url:
+                await async_cleanup_cloudhook(self.hass, self._capture_webhook_id)
+            return ""
         self._capture_url = url
         self._capture_cloudhook_url = cloudhook_url
         return url
@@ -737,12 +742,16 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     async def _async_handle_capture(
         self, _hass: HomeAssistant, _webhook_id: str, request: Request
     ) -> Response:
-        """Capture the latest valid JSON request without persisting it."""
+        """Capture the first valid JSON request without persisting it."""
         try:
             sample = await async_read_json_payload(request)
         except PayloadValidationError as err:
             return payload_error_response(err)
 
+        if not self._capture_registered or self._capture_webhook_id != _webhook_id:
+            return json_response({"ok": False, "error": "capture_expired"}, status=410)
+        if self._sample_available:
+            return json_response({"ok": False, "error": "already_captured"}, status=409)
         sample_fields = _selectable_fields(sample)
         self._set_sample(sample, sample_fields)
         return json_response(
@@ -819,6 +828,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         url, cloudhook_url, created = await async_resolve_webhook_url(
             self.hass, pending, create_cloudhook=not self._reconfiguring
         )
+        if self._removed and created:
+            await async_cleanup_cloudhook(self.hass, self._webhook_id)
+            return ""
         if self._local_only:
             self._cloudhook_url = None
         elif cloudhook_url:
@@ -834,6 +846,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     @override
     def async_remove(self) -> None:
         """Clean up temporary endpoints created by an abandoned flow."""
+        self._removed = True
         capture_webhook_id = self._capture_webhook_id
         if self._capture_registered and capture_webhook_id:
             webhook.async_unregister(self.hass, capture_webhook_id)
