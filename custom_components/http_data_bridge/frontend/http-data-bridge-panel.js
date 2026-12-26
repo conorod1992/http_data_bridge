@@ -15,6 +15,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._editor = null;
     this._delete = null;
     this._view = null;
+    this._preview = null;
     this._sender = null;
     this._expanded = new Set();
     this._technical = false;
@@ -182,6 +183,13 @@ class HttpDataBridgePanel extends HTMLElement {
   _input(event) {
     const target = event.target;
     if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
+    if (this._preview && target.dataset.key === "preview") {
+      this._preview.raw = target.value;
+      this._preview.outcomes = null;
+      this._preview.error = "";
+      this.shadowRoot.querySelector("[data-preview-result]").replaceChildren();
+      return;
+    }
 
     const builder = this._activeBuilder(target);
     const rowIndex = target.dataset.builderIndex;
@@ -333,7 +341,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const action = button.dataset.action;
     const id = button.dataset.id;
     if (this._busy && !["copy", "builder-copy", "builder-copy-url"].includes(action)) return;
-    if (!this._dialogKey() && ["add", "edit", "entities", "delete", "sender", "view"].includes(action)) {
+    if (!this._dialogKey() && ["add", "edit", "entities", "delete", "sender", "view", "preview"].includes(action)) {
       this._returnFocus = this._controlKey(button);
       this._error = "";
     }
@@ -355,6 +363,17 @@ class HttpDataBridgePanel extends HTMLElement {
       this._editor = this._newEditor(this._source(id), action === "entities" ? "entities" : "settings");
       this._expanded.clear();
       this._error = "";
+      this._render();
+      return;
+    }
+    if (action === "preview") {
+      this._preview = { source: this._source(id), raw: "", outcomes: null, error: "", loading: false };
+      this._render();
+      return;
+    }
+    if (action === "preview-run") return void await this._previewSnapshot();
+    if (action === "preview-close") {
+      this._preview = null;
       this._render();
       return;
     }
@@ -929,6 +948,7 @@ class HttpDataBridgePanel extends HTMLElement {
       Object.assign(view, {
         loading: false,
         value: result.value,
+        valueJson: result.value_json,
         available: !!result.available,
       });
     } catch (error) {
@@ -1065,6 +1085,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _rejection(reason) {
+    if (reason === "integer_out_of_range") return "Quote large identifiers as JSON strings.";
     return reason === "payload_too_large" ? "Send a JSON body smaller than 256 KiB." : "Check that the request body contains valid UTF-8 JSON.";
   }
 
@@ -1101,7 +1122,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }) : [];
     return `<div class="observation ${request.result === "partial" ? "problem" : "received"}">
       <b>${request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
-      <small>Received at ${time} · Applied values to ${request.applied} of ${request.total} entities</small>
+      <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings</small>
       ${problems.length ? `<ul>${problems.join("")}</ul>` : ""}
     </div>`;
   }
@@ -1120,7 +1141,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const fields = source.fields
       .map((field, index) => {
         const current = !field.available
-          ? '<span class="muted">Unavailable</span>'
+          ? `<span class="muted">${field.disabled ? "Disabled in Home Assistant" : "Unavailable"}</span>`
           : field.attribute_backed
             ? `<button data-action="view" data-id="${this._esc(source.source_id)}" data-path="${this._esc(field.path)}">View value</button>`
             : this._esc(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
@@ -1130,7 +1151,7 @@ class HttpDataBridgePanel extends HTMLElement {
             ? "Binary sensor"
             : `Sensor${field.unit ? ` · ${this._esc(field.unit)}` : ""}`;
         return `<tr>
-          <td><b>${this._esc(field.name)}</b><small>${this._esc(field.path_label)}</small></td>
+          <td><b>${this._esc(field.name)}</b><small>${this._esc(field.path || "Entire request")}</small>${field.entity_id ? `<small>${this._esc(field.entity_id)}</small>` : ""}</td>
           <td>${type}</td>
           <td>${current}${source.last_request?.unmatched?.[index] ? `<small>${this._unmatched(source.last_request.unmatched[index])}</small>` : ""}</td>
         </tr>`;
@@ -1158,6 +1179,7 @@ class HttpDataBridgePanel extends HTMLElement {
       ${source.cloud_fallback ? '<p class="warning">Cloud is unavailable. The displayed Home Assistant URL must be reachable from the sender. Cloud will retry automatically.</p>' : ""}
       <div class="row secondary-row">
         <button data-action="sender" data-id="${this._esc(source.source_id)}">Connect your sender</button>
+        <button data-action="preview" data-id="${this._esc(source.source_id)}">Preview an update</button>
       </div>
       <div class="table"><table>
         <thead><tr><th>Entity</th><th>Type</th><th>Current</th></tr></thead>
@@ -1714,6 +1736,51 @@ class HttpDataBridgePanel extends HTMLElement {
     </section></div>`;
   }
 
+  async _previewSnapshot() {
+    const preview = this._preview;
+    if (!preview || preview.loading) return;
+    const { source, raw } = preview;
+    Object.assign(preview, { loading: true, error: "", outcomes: null });
+    this._render();
+    try {
+      const result = await this._ws("source/preview", {
+        source_id: source.source_id, revision: source.revision, sample_payload: raw,
+      });
+      if (preview.raw === raw) preview.outcomes = result.outcomes;
+    } catch (error) {
+      if (preview.raw === raw) preview.error = this._err(error);
+    } finally {
+      preview.loading = false;
+      if (preview === this._preview) this._render();
+    }
+  }
+
+  _previewModal() {
+    const preview = this._preview;
+    if (!preview) return "";
+    const labels = {
+      update: "Would update", unknown: "Would become unknown",
+      unavailable: "Would become unavailable", disabled: "Disabled in Home Assistant",
+      unregistered: "Entity is not registered",
+    };
+    const rows = preview.outcomes?.map((result, index) => {
+      const field = preview.source.fields[index];
+      return `<li><b>${this._esc(field.name)}</b> · ${labels[result.action]}
+        <small>${this._esc(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason)}` : ""}</small></li>`;
+    }).join("");
+    return `<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${this._esc(preview.source.name)}</small></div>
+        <button data-action="preview-close">Close</button></div>
+      <div class="modal-body">
+        <p>Paste a complete JSON snapshot. Missing fields would become unavailable. This check leaves live readings and timestamps unchanged.</p>
+        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">${this._esc(preview.raw)}</textarea></label>
+        <button data-action="preview-run" class="primary" ${preview.loading ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
+        <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${this._esc(preview.error)}</p>` : ""}
+          ${rows ? `<h3>Expected changes</h3><ul>${rows}</ul>` : ""}</div>
+      </div>
+    </section></div>`;
+  }
+
   _deleteModal() {
     if (!this._delete) return "";
     return `<div class="overlay"><section class="modal small" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
@@ -1730,7 +1797,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._view.loading) body = `<p>Loading…</p>`;
     else if (this._view.error) body = `<div class="error">${this._esc(this._view.error)}</div>`;
     else if (!this._view.available) body = `<p>This value is currently unavailable.</p>`;
-    else body = `<pre class="value-view">${this._esc(JSON.stringify(this._view.value, null, 2))}</pre>`;
+    else body = `<pre class="value-view">${this._esc(this._view.valueJson ?? JSON.stringify(this._view.value, null, 2))}</pre>`;
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${this._esc(this._view.title)}</h2><small>${this._esc(this._view.source)} · ${this._esc(this._view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
       <div class="modal-body">${body}</div>
@@ -1742,6 +1809,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._sender) return "sender";
     if (this._delete) return "delete";
     if (this._view) return "view";
+    if (this._preview) return "preview";
     return "";
   }
 
@@ -1766,7 +1834,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      dialog.querySelector('[data-action="editor-cancel"],[data-action="sender-close"],[data-action="delete-cancel"],[data-action="view-close"]')?.click();
+      dialog.querySelector('[data-action="editor-cancel"],[data-action="sender-close"],[data-action="delete-cancel"],[data-action="view-close"],[data-action="preview-close"]')?.click();
     }
     if (event.key !== "Tab") return;
     const controls = Array.from(dialog.querySelectorAll("button,input,textarea,select,summary"))
@@ -1875,7 +1943,7 @@ class HttpDataBridgePanel extends HTMLElement {
       this._renderSenderLive();
       return;
     }
-    const modalHtml = this._editorModal() || this._senderModal() || this._deleteModal() || this._viewModal();
+    const modalHtml = this._editorModal() || this._senderModal() || this._deleteModal() || this._viewModal() || this._previewModal();
     // Sender drafts update their own DOM when edited. Polling should only
     // update readiness and request feedback, never replace the text editor.
     const senderTab = this._sender?.builder.tab;

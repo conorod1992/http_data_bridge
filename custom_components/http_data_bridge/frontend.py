@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -11,7 +12,9 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSubentry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     CONF_CLOUDHOOK_URL,
@@ -27,6 +30,7 @@ from .const import (
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
+    MAX_PAYLOAD_BYTES,
     PANEL_STATIC_URL,
     PANEL_URL_PATH,
     PANEL_WEBCOMPONENT,
@@ -38,7 +42,14 @@ from .frontend_management import (
     async_cleanup_management_drafts,
     async_register_management_commands,
 )
-from .helpers import mapping_value_is_available, pointer_to_label, source_revision
+from .helpers import (
+    IntegerOutOfRange,
+    JsonValue,
+    mapping_value_is_available,
+    parse_json,
+    pointer_to_label,
+    source_revision,
+)
 from .webhooks import async_resolve_webhook_url, cloud_connected
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
@@ -57,6 +68,7 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
     if not domain_data.get(_BACKEND_REGISTERED):
         websocket_api.async_register_command(hass, websocket_sources)
         websocket_api.async_register_command(hass, websocket_attribute_value)
+        websocket_api.async_register_command(hass, websocket_preview)
         async_register_management_commands(hass)
 
         frontend_dir = Path(__file__).parent / "frontend"
@@ -133,6 +145,33 @@ def _parent_entry(hass: HomeAssistant) -> ConfigEntry | None:
     return next((item for item in entries if item.version >= 2), entries[0])
 
 
+def _entity_status(
+    hass: HomeAssistant, source_id: str, field: dict[str, Any]
+) -> tuple[str | None, bool, bool]:
+    """Consult HA, independently of whether a payload matched a mapping."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        field[FIELD_PLATFORM], DOMAIN, f"{source_id}:{field[FIELD_PATH]}"
+    )
+    if entity_id is None:
+        return None, False, False
+    item = registry.async_get(entity_id)
+    disabled = bool(item and item.disabled)
+    state = hass.states.get(entity_id)
+    return entity_id, disabled, bool(
+        not disabled and state is not None and state.state != STATE_UNAVAILABLE
+    )
+
+
+def _unsafe_integer(value: JsonValue) -> bool:
+    """Would JSON.parse round an integer in this mapped value?"""
+    if isinstance(value, list):
+        return any(_unsafe_integer(item) for item in value)
+    if isinstance(value, dict):
+        return any(_unsafe_integer(item) for item in value.values())
+    return isinstance(value, int) and abs(value) > 2**53 - 1
+
+
 async def _source_snapshot(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -175,17 +214,22 @@ async def _source_snapshot(
     fields: list[dict[str, Any]] = []
     for field in configured_fields:
         path = str(field[FIELD_PATH])
+        entity_id, disabled, active = _entity_status(hass, subentry.data[CONF_SOURCE_ID], field)
         value_present = runtime is not None and path in runtime.values
         attribute_backed = bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False))
         field_available = bool(
             runtime
             and runtime.available
+            and active
             and value_present
             and mapping_value_is_available(field, runtime.values[path])
         )
+        value = runtime.values[path] if runtime and field_available and not attribute_backed else None
         fields.append(
             {
                 "name": str(field[FIELD_NAME]),
+                "entity_id": entity_id,
+                "disabled": disabled,
                 "path": path,
                 "path_label": pointer_to_label(path),
                 "platform": str(field[FIELD_PLATFORM]),
@@ -196,11 +240,7 @@ async def _source_snapshot(
                 # Attribute-backed values can approach the full 256 KiB webhook
                 # limit. Keep routine panel refreshes lightweight and fetch them
                 # only when an admin explicitly asks to view one.
-                "value": (
-                    runtime.values[path]
-                    if field_available and runtime and not attribute_backed
-                    else None
-                ),
+                "value": str(value) if _unsafe_integer(value) else value,
             }
         )
 
@@ -321,6 +361,9 @@ async def websocket_attribute_value(
     )
     if (
         runtime is None
+        or entry.state is not ConfigEntryState.LOADED
+        or not runtime.matches_subentry(subentry)
+        or not _entity_status(hass, source_id, mapping)[2]
         or not runtime.available
         or path not in runtime.values
         or not mapping_value_is_available(mapping, runtime.values[path])
@@ -328,7 +371,73 @@ async def websocket_attribute_value(
         connection.send_result(msg["id"], {"available": False, "value": None})
         return
 
-    connection.send_result(
-        msg["id"],
-        {"available": True, "value": runtime.values[path]},
+    value = runtime.values[path]
+    if _unsafe_integer(value):
+        # A JSON text representation preserves nested numeric types and digits
+        # without sending a second copy of a potentially large attribute.
+        connection.send_result(msg["id"], {
+            "available": True, "value_json": json.dumps(value, ensure_ascii=False),
+        })
+    else:
+        connection.send_result(msg["id"], {"available": True, "value": value})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/source/preview",
+        vol.Required("source_id"): str,
+        vol.Required("revision"): str,
+        vol.Required("sample_payload"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_preview(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Evaluate a proposed snapshot without writing, retaining or echoing it."""
+    entry = _parent_entry(hass)
+    manager = getattr(entry, "runtime_data", None)
+    if entry is None or entry.state is not ConfigEntryState.LOADED or manager is None:
+        connection.send_error(msg["id"], "unloaded", "Load HTTP Data Bridge to preview a snapshot")
+        return
+    runtime = next(
+        (item for item in manager.sources.values() if item.source_id == msg["source_id"]), None
     )
+    if (
+        runtime is None
+        or not runtime.matches_subentry(entry.subentries.get(runtime.subentry.subentry_id))
+        or msg["revision"] != source_revision(runtime.title, runtime.config)
+    ):
+        connection.send_error(msg["id"], "source_changed", "Source changed. Reopen the preview.")
+        return
+    raw = msg["sample_payload"]
+    try:
+        if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+            connection.send_error(msg["id"], "payload_too_large", "Payload exceeds 256 KiB")
+            return
+        payload = parse_json(raw)
+    except IntegerOutOfRange as err:
+        connection.send_error(msg["id"], "integer_out_of_range", str(err))
+        return
+    except (ValueError, RecursionError):
+        connection.send_error(msg["id"], "invalid_json", "Enter valid UTF-8 JSON")
+        return
+
+    selected, unmatched = runtime.evaluate_payload(payload)
+    outcomes = []
+    for index, field in enumerate(runtime.config[CONF_FIELDS]):
+        problem = unmatched.get(str(index))
+        entity_id, disabled, _ = _entity_status(hass, runtime.source_id, field)
+        if disabled or not runtime.enabled:
+            action = "disabled"
+        elif not entity_id:
+            action = "unregistered"
+        elif problem:
+            action = "unavailable"
+        elif selected[field[FIELD_PATH]] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):
+            action = "unknown"
+        else:
+            action = "update"
+        outcomes.append({"action": action, "reason": problem})
+    connection.send_result(msg["id"], {"outcomes": outcomes})
