@@ -87,16 +87,12 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
 
             def browser_error(e):
                 summary = (str(e) + " " + str(e.stack or ""))[:460]
-                summary = re.sub(
-                    r"[\w.-]{30,}", "[omitted]", summary.replace(base, "[loopback]")
-                )
+                summary = re.sub(r"[\w.-]{30,}", "[omitted]", summary.replace(base, "[loopback]"))
                 errors.append(summary)
 
             page.on("pageerror", browser_error)
             page.set_default_timeout(20000)
-            response = await page.goto(
-                base + "/http-data-bridge", wait_until="domcontentloaded"
-            )
+            response = await page.goto(base + "/http-data-bridge", wait_until="domcontentloaded")
             record("Dashboard", response.status, "Chromium", browser.version)
             panel = page.locator("http-data-bridge-panel")
             card = panel.locator("section.card").filter(has_text="Room A")
@@ -123,9 +119,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 # Prevent inclusion of any endpoint URL, including a test hook.
                 visible = await panel.inner_text()
                 assert "/api/webhook/" not in visible
-                assert not await panel.locator(
-                    '[id="sender-url"],[id="capture-url"]'
-                ).count()
+                assert not await panel.locator('[id="sender-url"],[id="capture-url"]').count()
                 if out:
                     await page.screenshot(path=str(out / f"shell-{name}.png"))
 
@@ -167,9 +161,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 await page.evaluate("document.documentElement.scrollWidth-innerWidth"),
             )
             assert await panel.locator("ha-menu-button:visible").count() == 1
-            assert await page.evaluate(
-                "document.documentElement.scrollWidth <= innerWidth"
-            )
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             await screenshot("mobile")
 
             async def click(action):
@@ -185,21 +177,13 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             res = await session.post(capture, data=b"bad")
             assert res.status == 400
             await click("capture-check")
-            await panel.get_by_text(
-                "Request received but rejected", exact=True
-            ).wait_for()
+            await panel.get_by_text("Request received but rejected", exact=True).wait_for()
             record("Live sample invalid JSON", res.status, "rejection visible")
             res = await session.post(capture, json={"temperature": 17, "online": True})
             assert (await res.json())["captured"]
-            await panel.locator(
-                'input[data-field="selected"][data-path="/temperature"]'
-            ).check()
-            await panel.locator(
-                'input[data-field="selected"][data-path="/online"]'
-            ).check()
-            await panel.locator(
-                'input[data-field="unit"][data-path="/temperature"]'
-            ).fill("°C")
+            await panel.locator('input[data-field="selected"][data-path="/temperature"]').check()
+            await panel.locator('input[data-field="selected"][data-path="/online"]').check()
+            await panel.locator('input[data-field="unit"][data-path="/temperature"]').fill("°C")
             await click("review")
             assert "°C" in await panel.locator(".review-list").inner_text()
             await screenshot("review")
@@ -208,9 +192,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await url.wait_for()
             await panel.locator('[data-action="builder-copy-url"]:enabled').wait_for()
             destination = await url.input_value()
-            assert destination != capture and destination.startswith(
-                base + "/api/webhook/"
-            )
+            assert destination != capture and destination.startswith(base + "/api/webhook/")
             res = await session.post(destination, json={"temperature": 17})
             assert (await res.json())["ok"]
             feedback = panel.locator("[data-sender-observation]")
@@ -222,9 +204,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                     mask=[url],
                     mask_color="#31465f",
                 )
-            res = await session.post(
-                destination, json={"temperature": 18, "online": True}
-            )
+            res = await session.post(destination, json={"temperature": 18, "online": True})
             assert (await res.json())["ok"]
             await feedback.filter(has_text="2 of 2").wait_for()
             record("Sent complete snapshot", "2 of 2" in await feedback.inner_text())
@@ -248,9 +228,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 len(errors),
             )
             await click("settings")
-            await page.wait_for_url(
-                base + "/config/integrations/integration/http_data_bridge"
-            )
+            await page.wait_for_url(base + "/config/integrations/integration/http_data_bridge")
             await panel.wait_for(state="hidden")
             await page.get_by_text("Room A", exact=True).first.wait_for()
             record(

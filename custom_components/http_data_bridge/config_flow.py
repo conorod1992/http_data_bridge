@@ -56,16 +56,16 @@ from .const import (
 )
 from .examples import field_shape, sender_example
 from .helpers import (
+    IntegerOutOfRange,
     JsonValue,
     iter_json_nodes,
     mapping_value_problem,
     parse_json,
-    IntegerOutOfRange,
     pointer_to_label,
     sample_display,
     source_revision,
-    validate_stale_after,
     suggested_names,
+    validate_stale_after,
 )
 from .presets import PRESETS, apply_preset
 from .senders import sender_examples

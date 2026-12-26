@@ -51,17 +51,19 @@ async def async_get_config_entry_diagnostics(
                 counts["sensor"] += 1
         received = runtime.last_received if runtime else None
         reason = (runtime.last_request or {}).get("reason") if runtime else None
-        sources.append({
-            "enabled": bool(subentry.data.get(CONF_ENABLED, True)),
-            "local_only": bool(subentry.data.get(CONF_LOCAL_ONLY, False)),
-            "registered": bool(runtime and runtime.webhook_registered),
-            "fresh": bool(runtime and runtime.available),
-            "last_accepted_seconds_ago": (
-                max(0, int((now - received).total_seconds())) if received else None
-            ),
-            "last_rejection": reason if reason in _REJECTIONS else None,
-            "mappings": counts,
-        })
+        sources.append(
+            {
+                "enabled": bool(subentry.data.get(CONF_ENABLED, True)),
+                "local_only": bool(subentry.data.get(CONF_LOCAL_ONLY, False)),
+                "registered": bool(runtime and runtime.webhook_registered),
+                "fresh": bool(runtime and runtime.available),
+                "last_accepted_seconds_ago": (
+                    max(0, int((now - received).total_seconds())) if received else None
+                ),
+                "last_rejection": reason if reason in _REJECTIONS else None,
+                "mappings": counts,
+            }
+        )
     return {
         "home_assistant_version": HA_VERSION,
         "integration_version": str(integration.version),

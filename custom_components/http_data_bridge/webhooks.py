@@ -36,7 +36,7 @@ def _get_cloud_component() -> Any:
     Bridge only needs it when Cloud is already loaded and a source can use a
     cloudhook, so keep that import behind the runtime availability check.
     """
-    from homeassistant.components import cloud  # noqa: PLC0415
+    from homeassistant.components import cloud
 
     return cloud
 

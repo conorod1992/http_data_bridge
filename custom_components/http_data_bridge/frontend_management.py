@@ -46,14 +46,14 @@ from .const import (
 )
 from .examples import field_shape, mapped_sample_json, sender_example
 from .helpers import (
+    IntegerOutOfRange,
     JsonValue,
     get_by_pointer,
     iter_json_nodes,
     json_kind,
-    mapping_value_problem,
     mapping_value_is_available,
+    mapping_value_problem,
     parse_json,
-    IntegerOutOfRange,
     pointer_to_label,
     sample_display,
     source_revision,

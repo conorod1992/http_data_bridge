@@ -29,16 +29,22 @@ class MeasurementPreset:
 
 PRESETS = {
     "temperature": MeasurementPreset(
-        "Temperature", (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT),
-        SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT,
+        "Temperature",
+        (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT),
+        SensorDeviceClass.TEMPERATURE,
+        SensorStateClass.MEASUREMENT,
     ),
     "power": MeasurementPreset(
-        "Power", (UnitOfPower.WATT, UnitOfPower.KILO_WATT),
-        SensorDeviceClass.POWER, SensorStateClass.MEASUREMENT,
+        "Power",
+        (UnitOfPower.WATT, UnitOfPower.KILO_WATT),
+        SensorDeviceClass.POWER,
+        SensorStateClass.MEASUREMENT,
     ),
     "energy_increasing": MeasurementPreset(
-        "Energy counter that increases and may reset to zero", (UnitOfEnergy.KILO_WATT_HOUR,),
-        SensorDeviceClass.ENERGY, SensorStateClass.TOTAL_INCREASING,
+        "Energy counter that increases and may reset to zero",
+        (UnitOfEnergy.KILO_WATT_HOUR,),
+        SensorDeviceClass.ENERGY,
+        SensorStateClass.TOTAL_INCREASING,
     ),
 }
 

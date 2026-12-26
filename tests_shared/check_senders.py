@@ -44,7 +44,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         response = case["body"].encode()
         self.send_response(case["status"])
-        self.send_header("Content-Type", "text/html" if self.path == "/html" else "application/json")
+        self.send_header(
+            "Content-Type", "text/html" if self.path == "/html" else "application/json"
+        )
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
         self.wfile.write(response)
@@ -56,7 +58,9 @@ class Handler(BaseHTTPRequestHandler):
 def examples(url: str, capture: bool) -> dict[str, str]:
     """Panel and native examples should match, including escaping and flags."""
     generated = subprocess.run(
-        ["node", "--input-type=module", "-e", GENERATE], cwd=ROOT, check=True,
+        ["node", "--input-type=module", "-e", GENERATE],
+        cwd=ROOT,
+        check=True,
         input=json.dumps({"payload": PAYLOAD, "url": url, "capture": capture}).encode(),
         capture_output=True,
     )
@@ -72,12 +76,18 @@ def main():
     bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash")
     commands = {"curl": ([bash], "sh")}
     if not args.curl_only:
-        commands.update({
-            "powershell": (["pwsh", "-NoProfile", "-NonInteractive", "-File"], "ps1"),
-            "javascript": (["node"], "js"), "php": (["php"], "php"),
-        })
+        commands.update(
+            {
+                "powershell": (["pwsh", "-NoProfile", "-NonInteractive", "-File"], "ps1"),
+                "javascript": (["node"], "js"),
+                "php": (["php"], "php"),
+            }
+        )
     count = 0
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as work:
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+        tempfile.TemporaryDirectory() as work,
+    ):
         server.requests = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -92,13 +102,22 @@ def main():
                         script.write_bytes(snippets[f"{language}_example"].encode("utf-8"))
                         server.requests.clear()
                         proc = subprocess.run(
-                            [*command, str(script)], check=False, capture_output=True, timeout=40,
+                            [*command, str(script)],
+                            check=False,
+                            capture_output=True,
+                            timeout=40,
                             env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                         )
                         assert server.requests == [(path, PAYLOAD.encode(), "application/json")], (
-                            label, server.requests, proc.stderr,
+                            label,
+                            server.requests,
+                            proc.stderr,
                         )
-                        assert (proc.returncode == 0) == case[mode], (label, proc.stdout, proc.stderr)
+                        assert (proc.returncode == 0) == case[mode], (
+                            label,
+                            proc.stdout,
+                            proc.stderr,
+                        )
                         assert case[mode] or proc.stderr.strip(), label
                         count += 1
         finally:

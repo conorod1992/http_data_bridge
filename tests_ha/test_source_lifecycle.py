@@ -55,10 +55,17 @@ async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_c
     original_id = registry.async_get_entity_id("sensor", DOMAIN, "test-source-id:/temperature")
     registry.async_update_entity(original_id, new_entity_id="sensor.custom_reading")
     other = ConfigSubentry(
-        data=MappingProxyType({
-            **original.config, "source_id": "b", "source_name": "Second", "webhook_id": "second",
-        }),
-        subentry_type="source", title="Second", unique_id=None,
+        data=MappingProxyType(
+            {
+                **original.config,
+                "source_id": "b",
+                "source_name": "Second",
+                "webhook_id": "second",
+            }
+        ),
+        subentry_type="source",
+        title="Second",
+        unique_id=None,
     )
     assert hass.config_entries.async_add_subentry(entry, other)
     await hass.async_block_till_done()
@@ -108,7 +115,7 @@ async def test_late_post_cannot_write_after_retirement(
     async def delayed_body():
         yield b'{"temperature":'
         await resume.wait()
-        yield b'42}'
+        yield b"42}"
 
     async def observe(*args, **kwargs):
         started.set()
@@ -162,16 +169,20 @@ async def test_integer_bounds_and_nested_snapshot_are_atomic(
     hass, entry_factory, hass_client, hass_ws_client
 ):
     """Never acknowledge a value which breaks the store or the admin socket."""
-    entry, runtime = await _start(hass, entry_factory, fields=[
-        {"path": "/temp", "name": "Temp", "platform": "sensor"},
-        {"path": "/ids", "name": "IDs", "platform": "sensor", "store_in_attribute": True},
-    ])
+    entry, runtime = await _start(
+        hass,
+        entry_factory,
+        fields=[
+            {"path": "/temp", "name": "Temp", "platform": "sensor"},
+            {"path": "/ids", "name": "IDs", "platform": "sensor", "store_in_attribute": True},
+        ],
+    )
     client = await hass_client()
     valid = {"ids": [-(2**63), 2**64 - 1], "temp": 14}
     assert (await client.post(URL, data=json.dumps(valid))).status == 200
     previous = runtime.last_received
     for literal in (str(-(2**63) - 1), str(2**64), "9" * 5000):
-        response = await client.post(URL, data='{"temp":25,"ids":[{"id":' + literal + '}]}')
+        response = await client.post(URL, data='{"temp":25,"ids":[{"id":' + literal + "}]}")
         assert response.status == 400
         assert (await response.json())["error"] == "integer_out_of_range"
         assert runtime.last_received == previous
@@ -187,9 +198,7 @@ async def test_integer_bounds_and_nested_snapshot_are_atomic(
 
 
 @pytest.mark.parametrize("delete", [False, True])
-async def test_handover_drains_an_in_progress_disk_write(
-    hass, entry_factory, monkeypatch, delete
-):
+async def test_handover_drains_an_in_progress_disk_write(hass, entry_factory, monkeypatch, delete):
     """Stop a real executor write while a newer snapshot and a handover arrive."""
     monkeypatch.setattr(data, "STORAGE_SAVE_DELAY", 0.05)
     entry, runtime = await _start(hass, entry_factory)
@@ -230,26 +239,29 @@ async def test_handover_drains_an_in_progress_disk_write(
 
 
 @pytest.mark.parametrize("failed", [False, True])
-async def test_panel_deletion_without_live_source(
-    hass, entry_factory, hass_ws_client, failed
-):
+async def test_panel_deletion_without_live_source(hass, entry_factory, hass_ws_client, failed):
     """The admin socket can remove storage after unload or a failed setup."""
     entry, runtime = await _start(hass, entry_factory)
     path = Path(runtime._store.path)
     assert await runtime.async_accept_payload({"temperature": 19})
     assert await hass.config_entries.async_unload(entry.entry_id)
     if failed:
-        with patch.object(data.HttpDataBridgeRuntime, "async_load", side_effect=ConfigEntryError("fixture")):
+        with patch.object(
+            data.HttpDataBridgeRuntime, "async_load", side_effect=ConfigEntryError("fixture")
+        ):
             assert not await hass.config_entries.async_setup(entry.entry_id)
         assert entry.state is ConfigEntryState.SETUP_ERROR
     assert await hass.async_add_executor_job(_snapshot, path) == {"/temperature": 19}
     ws = await hass_ws_client(hass)
     await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
     source = (await ws.receive_json())["result"]["sources"][0]
-    await ws.send_json_auto_id({
-        "type": f"{DOMAIN}/source/delete", "source_id": runtime.source_id,
-        "revision": source["revision"],
-    })
+    await ws.send_json_auto_id(
+        {
+            "type": f"{DOMAIN}/source/delete",
+            "source_id": runtime.source_id,
+            "revision": source["revision"],
+        }
+    )
     assert (await ws.receive_json())["success"]
     await hass.async_block_till_done()
     assert await hass.async_add_executor_job(_snapshot, path) is None
@@ -263,9 +275,16 @@ async def test_delete_while_unloading_a_later_source(hass, entry_factory):
     path = Path(first._store.path)
     assert await first.async_accept_payload({"temperature": 30})
     other = ConfigSubentry(
-        data=MappingProxyType({
-            **first.config, "source_id": "other", "webhook_id": "other-hook",
-        }), subentry_type="source", title="Other", unique_id=None,
+        data=MappingProxyType(
+            {
+                **first.config,
+                "source_id": "other",
+                "webhook_id": "other-hook",
+            }
+        ),
+        subentry_type="source",
+        title="Other",
+        unique_id=None,
     )
     assert hass.config_entries.async_add_subentry(entry, other)
     await hass.async_block_till_done()

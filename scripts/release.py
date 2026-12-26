@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from pathlib import Path
+import subprocess
 
 from set_release_version import (
     ROOT,
@@ -45,9 +45,7 @@ def remote_state(root: Path, expected: str, tag: str) -> str | None:
     refs = git(root, "ls-remote", "origin", MAIN, ref, ref + "^{}")
     targets = {name: sha for sha, name in (line.split() for line in refs.splitlines())}
     if targets.get(MAIN) != expected:
-        raise RuntimeError(
-            "main moved or is missing. Start a new run from current main."
-        )
+        raise RuntimeError("main moved or is missing. Start a new run from current main.")
     return targets.get(ref + "^{}", targets.get(ref))
 
 
@@ -81,17 +79,11 @@ def prepare(
     requested = version_key(target)
     current = current_version(root)
     tag = f"v{target}"
-    if git(root, "rev-parse", "HEAD") != source or git(
-        root, "status", "--porcelain", "-uno"
-    ):
+    if git(root, "rev-parse", "HEAD") != source or git(root, "status", "--porcelain", "-uno"):
         raise RuntimeError("Release requires a clean checkout of the validated commit.")
     if any(row["tag_name"] == tag for row in releases):
         raise RuntimeError(f"A release or draft for {tag} already exists.")
-    stable = [
-        row["tag_name"]
-        for row in releases
-        if not row["draft"] and not row["prerelease"]
-    ]
+    stable = [row["tag_name"] for row in releases if not row["draft"] and not row["prerelease"]]
     if any(not name.startswith("v") for name in stable):
         raise RuntimeError("Unexpected published release tag.")
     latest = max((name[1:] for name in stable), key=version_key, default=None)
@@ -122,16 +114,12 @@ def prepare(
     elif current == target:
         verify_bump(root, latest, target)
     else:
-        raise RuntimeError(
-            f"Review the unpublished version {current} before advancing."
-        )
+        raise RuntimeError(f"Review the unpublished version {current} before advancing.")
 
     head = git(root, "rev-parse", "HEAD")
     if tagged is None:
         if remote_state(root, source, tag) is not None:
-            raise RuntimeError(
-                "Tag appeared while preparing the release. Check and retry."
-            )
+            raise RuntimeError("Tag appeared while preparing the release. Check and retry.")
         git(root, "push", "--atomic", "origin", f"HEAD:{MAIN}", f"HEAD:refs/tags/{tag}")
     if remote_state(root, head, tag) != head:
         raise RuntimeError("Tag does not point to the intended release commit.")
@@ -157,9 +145,7 @@ def main() -> None:
             ]
         )
     )
-    head = prepare(
-        ROOT, os.environ["GITHUB_SHA"], target, [row for page in pages for row in page]
-    )
+    head = prepare(ROOT, os.environ["GITHUB_SHA"], target, [row for page in pages for row in page])
     tag = f"v{target}"
     subprocess.run(
         [

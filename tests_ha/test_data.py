@@ -68,9 +68,8 @@ async def test_manager_setup_rolls_back_earlier_sources_if_later_source_fails(
             ("/api/webhook/test-http-data-bridge-webhook", None, False),
             RuntimeError("second source setup failed"),
         ],
-    ):
-        with pytest.raises(RuntimeError, match="second source setup failed"):
-            await manager.async_setup()
+    ), pytest.raises(RuntimeError, match="second source setup failed"):
+        await manager.async_setup()
 
     async def _probe_handler(
         _hass: HomeAssistant, _webhook_id: str, _request: Request

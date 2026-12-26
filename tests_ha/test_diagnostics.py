@@ -20,7 +20,12 @@ async def test_diagnostics_allowlist(hass, entry_factory, hass_client):
         fields=[
             {"path": "/PRIVATE_PATH", "name": "PRIVATE_LABEL", "platform": "sensor"},
             {"path": "/PRIVATE_ON", "name": "Status", "platform": "binary_sensor"},
-            {"path": "/PRIVATE_GROUP", "name": "Details", "platform": "sensor", "store_in_attribute": True},
+            {
+                "path": "/PRIVATE_GROUP",
+                "name": "Details",
+                "platform": "sensor",
+                "store_in_attribute": True,
+            },
         ],
     )
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -28,10 +33,14 @@ async def test_diagnostics_allowlist(hass, entry_factory, hass_client):
     assert await async_setup_component(hass, "diagnostics", {})
     client = await hass_client()
     url = "/api/webhook/PRIVATE_WEBHOOK"
-    response = await client.post(url, json={
-        "PRIVATE_PATH": "PRIVATE_VALUE", "PRIVATE_ON": False,
-        "PRIVATE_GROUP": {"key": "PRIVATE_DATA"},
-    })
+    response = await client.post(
+        url,
+        json={
+            "PRIVATE_PATH": "PRIVATE_VALUE",
+            "PRIVATE_ON": False,
+            "PRIVATE_GROUP": {"key": "PRIVATE_DATA"},
+        },
+    )
     assert response.status == 200
     assert (await client.post(url, data="PRIVATE_RAW")).status == 400
     report = await get_diagnostics_for_config_entry(hass, hass_client, entry)

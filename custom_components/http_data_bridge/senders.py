@@ -23,20 +23,24 @@ def sender_examples(url: str, payload: str, *, capture: bool = False) -> dict[st
     quotes = {
         "curl": (_shell_quote(url), _shell_quote(payload), str(capture)),
         "javascript": (
-            json.dumps(url, ensure_ascii=False), json.dumps(payload, ensure_ascii=False),
+            json.dumps(url, ensure_ascii=False),
+            json.dumps(payload, ensure_ascii=False),
             str(capture).lower(),
         ),
         "powershell": ("'" + url.replace("'", "''") + "'", payload, "$" + str(capture).lower()),
         "php": (
             "'" + url.replace("\\", "\\\\").replace("'", "\\'") + "'",
-            payload, str(capture).lower(),
+            payload,
+            str(capture).lower(),
         ),
     }
     examples = {}
     for language, lines in _templates().items():
         endpoint, body, expected = quotes[language]
         values = {
-            "url": endpoint, "payload": body, "capture": expected,
+            "url": endpoint,
+            "payload": body,
+            "capture": expected,
             "operation": "capture" if capture else "acceptance",
         }
         examples[f"{language}_example"] = re.sub(

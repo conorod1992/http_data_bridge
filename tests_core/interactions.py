@@ -29,9 +29,7 @@ async def check_editor(page, item, session, base, call):
     assert await page.locator("[data-builder-json]").input_value() == raw
     await click("builder-use")
     await page.locator('input[data-field="selected"][data-path="/speed"]').check()
-    await page.locator('[data-field="preset"][data-path="/speed"]').select_option(
-        "power"
-    )
+    await page.locator('[data-field="preset"][data-path="/speed"]').select_option("power")
     await page.locator('[data-field="unit"][data-path="/speed"]').select_option("kW")
     for _ in range(3):
         await click("back")
@@ -40,21 +38,14 @@ async def check_editor(page, item, session, base, call):
     review = await page.locator(".review-list").inner_text()
     assert "kW" in review and "Power" in review
     # Invalidate the sample server-side while the user is still editing.
-    await call(
-        "source/draft/cancel", draft_id=await page.evaluate("panel._editor.draftId")
-    )
+    await call("source/draft/cancel", draft_id=await page.evaluate("panel._editor.draftId"))
     await click("renew-draft")
     await page.locator("[data-draft-status]").filter(has_text="expired").wait_for()
     await click("replace-sample")
     assert await page.locator("[data-builder-json]").input_value() == raw
     await click("builder-use")
-    await page.locator(
-        'input[data-path="/speed"][data-field="selected"]:checked'
-    ).wait_for()
-    assert (
-        await page.locator('[data-field="unit"][data-path="/speed"]').input_value()
-        == "kW"
-    )
+    await page.locator('input[data-path="/speed"][data-field="selected"]:checked').wait_for()
+    assert await page.locator('[data-field="unit"][data-path="/speed"]').input_value() == "kW"
     await click("review")
     await click("save")
     await item.get_by_text("Speed", exact=True).wait_for()
@@ -73,23 +64,16 @@ async def check_editor(page, item, session, base, call):
       await panel._pollCapture();
     }""")
     await page.locator(".modal .error").filter(has_text="Retrying").wait_for()
-    assert (
-        await session.post(capture, json={"live": True, "online": True})
-    ).status == 200
+    assert (await session.post(capture, json={"live": True, "online": True})).status == 200
     assert (await session.post(capture, json={"other": 1})).status == 409
-    await page.locator('input[data-field="selected"][data-path="/live"]').check(
-        timeout=12000
-    )
-    await page.locator('[data-field="platform"][data-path="/online"]').select_option(
-        "sensor"
-    )
+    await page.locator('input[data-field="selected"][data-path="/live"]').check(timeout=12000)
+    await page.locator('[data-field="platform"][data-path="/online"]').select_option("sensor")
     await click("back")
     await click("back")
     await page.locator(".entity-heading").filter(has_text="Pending addition").wait_for()
     await click("review")
     assert (
-        "A different entity ID will be created"
-        in await page.locator(".review-list").inner_text()
+        "A different entity ID will be created" in await page.locator(".review-list").inner_text()
     )
     await click("save")
     await item.get_by_text("Live", exact=True).wait_for()
@@ -144,9 +128,7 @@ async def check_editor(page, item, session, base, call):
     preview = page.locator(".leaf-select span").first
     await preview.filter(has_text=payload["x3999"]).wait_for()
     assert await preview.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-    assert await page.locator(".modal-body").evaluate(
-        "el => el.scrollWidth <= el.clientWidth + 1"
-    )
+    assert await page.locator(".modal-body").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     await click("technical")
     await page.locator(".technical").filter(has_text="/x3999").wait_for()
     await click("editor-cancel")
@@ -180,9 +162,7 @@ async def check_sender(page, item, call):
     await page.locator("[data-sender-notice]").filter(has_text="Offline").wait_for()
     for action in ("copy", "builder-copy", "builder-copy-url"):
         assert await page.locator(f'[data-action="{action}"]').is_disabled()
-    source = next(
-        s for s in (await call("sources"))["sources"] if s["name"] == "Office"
-    )
+    source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
     await call(
         "source/save",
         name="Office renamed",
@@ -195,11 +175,7 @@ async def check_sender(page, item, call):
         remove_paths=["/live"],
     )
     await page.evaluate("() => panel._load(true)")
-    await (
-        page.locator("[data-sender-notice]")
-        .filter(has_text="Office renamed")
-        .wait_for()
-    )
+    await page.locator("[data-sender-notice]").filter(has_text="Office renamed").wait_for()
     assert await page.locator("[data-builder-json]").input_value() == raw
     assert await page.locator('[data-action="builder-copy-url"]').is_disabled()
     await page.locator('[data-action="sender-review"]').click()
@@ -215,9 +191,7 @@ async def check_stale_delete(page, item, call):
     """Another administrator changes the source while the confirmation is open."""
     await item.locator('[data-action="delete"]').click()
     await page.locator('[data-action="delete-go"]').wait_for()
-    source = next(
-        s for s in (await call("sources"))["sources"] if s["name"] == "Office renamed"
-    )
+    source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office renamed")
     await call(
         "source/save",
         name="Office sensors",
@@ -233,9 +207,7 @@ async def check_stale_delete(page, item, call):
     await page.locator('[role="dialog"]').wait_for(state="hidden")
     await (
         page.locator(".notice")
-        .filter(
-            has_text=f"Office sensors changed and now has {len(source['fields']) - 1} mappings"
-        )
+        .filter(has_text=f"Office sensors changed and now has {len(source['fields']) - 1} mappings")
         .wait_for()
     )
     assert await item.is_visible()

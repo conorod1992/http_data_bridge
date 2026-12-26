@@ -10,9 +10,9 @@ and GitHub release.
 from __future__ import annotations
 
 import argparse
-import re
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
@@ -116,14 +116,14 @@ def main() -> None:
     if args.check:
         if args.version is not None:
             parser.error("--check does not accept a target version")
-        print(current_version())  # noqa: T201 - CLI output consumed by release workflow
+        print(current_version())
         return
     if args.version is None:
         parser.error("a target version is required unless --check is used")
 
     before = current_version()
     set_release_version(args.version)
-    print(  # noqa: T201 - explicit CLI status output
+    print(
         f"Staged release version {before} -> {args.version}"
     )
 

@@ -9,14 +9,15 @@ import importlib.metadata
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import socket
 import sys
 import tempfile
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
+
 from homeassistant import bootstrap, config_entries, core, loader
 from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.components import frontend
@@ -24,11 +25,7 @@ from homeassistant.helpers import entity_registry as er
 
 ROOT = Path.cwd()
 DOMAIN = "http_data_bridge"
-OUT = (
-    Path(os.environ["BRIDGE_SCREENSHOTS"])
-    if "BRIDGE_SCREENSHOTS" in os.environ
-    else None
-)
+OUT = Path(os.environ["BRIDGE_SCREENSHOTS"]) if "BRIDGE_SCREENSHOTS" in os.environ else None
 VERSION = importlib.metadata.version("homeassistant")
 
 
@@ -96,12 +93,8 @@ async def execute(work):
         assert frontend.async_panel_exists(hass, "http-data-bridge")
         record("Panel visible in frontend registry", True)
         assert hass.data[DOMAIN].get("frontend_panel_registered")
-        admin = await hass.auth.async_create_user(
-            "Local fixture", group_ids=[GROUP_ID_ADMIN]
-        )
-        refresh = await hass.auth.async_create_refresh_token(
-            admin, client_id=base + "/"
-        )
+        admin = await hass.auth.async_create_user("Local fixture", group_ids=[GROUP_ID_ADMIN])
+        refresh = await hass.auth.async_create_refresh_token(admin, client_id=base + "/")
         token = hass.auth.async_create_access_token(refresh)
         async with (
             aiohttp.ClientSession() as session,
@@ -169,9 +162,7 @@ async def execute(work):
                 len(source["fields"]),
             )
             path = urlsplit(source["webhook_url"]).path
-            async with session.post(
-                base + path, json={"temperature": 18.2, "online": True}
-            ) as r:
+            async with session.post(base + path, json={"temperature": 18.2, "online": True}) as r:
                 assert await r.json() == {"ok": True}
                 assert r.status == 200
             entity_id = er.async_get(hass).async_get_entity_id(
@@ -187,9 +178,7 @@ async def execute(work):
             if "--shell" in sys.argv:
                 from dashboard import check_ha_shell
 
-                await check_ha_shell(
-                    base, token, refresh.token, session, call, hass, OUT, record
-                )
+                await check_ha_shell(base, token, refresh.token, session, call, hass, OUT, record)
             if "--browser" in sys.argv:
                 await check_browser(hass, session, base, rpc, call)
             if "--history" in sys.argv:
@@ -226,9 +215,7 @@ async def check_history(hass, work, session, base, call):
 
     from homeassistant.components.recorder import get_instance
 
-    sample = await call(
-        "source/prepare_sample", sample_payload='{"details":{"note":"setup"}}'
-    )
+    sample = await call("source/prepare_sample", sample_payload='{"details":{"note":"setup"}}')
     added = await call(
         "source/save",
         name="Archive",
@@ -249,9 +236,7 @@ async def check_history(hass, work, session, base, call):
     await hass.async_block_till_done()
     url = base + urlsplit(added["webhook_url"]).path
     sid = added["source_id"]
-    entity_id = er.async_get(hass).async_get_entity_id(
-        "sensor", DOMAIN, sid + ":/details"
-    )
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, sid + ":/details")
     for i in [1, 2]:
         marker = {"note": "REVIEW_ATTRIBUTE_VALUE", "readings": [1, 2, i]}
         async with session.post(
@@ -261,13 +246,9 @@ async def check_history(hass, work, session, base, call):
         await hass.async_block_till_done()
         assert hass.states.get(entity_id).attributes["value"] == marker
         await asyncio.sleep(0.2)
-    listing = next(
-        s for s in (await call("sources"))["sources"] if s["source_id"] == sid
-    )
+    listing = next(s for s in (await call("sources"))["sources"] if s["source_id"] == sid)
     assert listing["fields"][0]["value"] is None
-    assert (await call("attribute_value", source_id=sid, path="/details"))[
-        "value"
-    ] == marker
+    assert (await call("attribute_value", source_id=sid, path="/details"))["value"] == marker
     await get_instance(hass).async_block_till_done()
 
     def read_rows():
@@ -295,11 +276,7 @@ async def check_history(hass, work, session, base, call):
         "value recorded",
         attr_recorded,
     )
-    assert (
-        len(updated) >= 2
-        and not attr_recorded
-        and "REVIEW_ATTRIBUTE_VALUE" not in repr(rows)
-    )
+    assert len(updated) >= 2 and not attr_recorded and "REVIEW_ATTRIBUTE_VALUE" not in repr(rows)
     await call("source/delete", source_id=sid, revision=listing["revision"])
     await hass.async_block_till_done()
 
@@ -365,16 +342,12 @@ async def check_browser(hass, session, base, rpc, call):
                 page.set_default_timeout(15000)
                 await page.route(
                     base + "/audit-fixture",
-                    lambda r: r.fulfill(
-                        status=200, body=fixture, content_type="text/html"
-                    ),
+                    lambda r: r.fulfill(status=200, body=fixture, content_type="text/html"),
                 )
                 await page.goto(base + "/audit-fixture")
                 await page.expose_function("hdbCall", rpc)
                 await page.add_script_tag(url=base + module, type="module")
-                await page.wait_for_function(
-                    "() => !!customElements.get('http-data-bridge-panel')"
-                )
+                await page.wait_for_function("() => !!customElements.get('http-data-bridge-panel')")
                 await page.evaluate("""() => {
                     window.panel=document.createElement('http-data-bridge-panel');
                     panel.hass={connection:{sendMessagePromise:async (message)=>{
@@ -399,9 +372,7 @@ async def check_browser(hass, session, base, rpc, call):
                 )
                 await click("analyze")
                 for path in ("/temp", "/online", "/order_id"):
-                    await page.locator(
-                        f'[data-field="selected"][data-path="{path}"]'
-                    ).check()
+                    await page.locator(f'[data-field="selected"][data-path="{path}"]').check()
                 await page.locator('[data-field="unit"][data-path="/temp"]').fill("°C")
                 await page.locator('[data-key="use-sample"]').check()
                 await click("review")
@@ -435,9 +406,7 @@ async def check_browser(hass, session, base, rpc, call):
                 ) as res:
                     assert res.status == 200 and (await res.json())["ok"]
                 await page.evaluate("() => panel._load(true)")
-                observation = await page.locator(
-                    "[data-sender-observation]"
-                ).inner_text()
+                observation = await page.locator("[data-sender-observation]").inner_text()
                 assert "3 of 3" in observation, observation
                 await page.keyboard.press("Escape")
                 await page.locator('[role="dialog"]').wait_for(state="hidden")
@@ -449,9 +418,7 @@ async def check_browser(hass, session, base, rpc, call):
                     .last.inner_text()
                 )
                 source = next(
-                    s
-                    for s in (await call("sources"))["sources"]
-                    if s["name"] == "Office"
+                    s for s in (await call("sources"))["sources"] if s["name"] == "Office"
                 )
                 id_entity = er.async_get(hass).async_get_entity_id(
                     "sensor", DOMAIN, source["source_id"] + ":/order_id"
@@ -470,9 +437,7 @@ async def check_browser(hass, session, base, rpc, call):
                 await click("next")
                 await page.locator('[data-key="sample"]').fill('{"temp":23,"extra":7}')
                 await click("analyze")
-                await page.locator(
-                    'input[data-field="selected"][data-path="/extra"]'
-                ).check()
+                await page.locator('input[data-field="selected"][data-path="/extra"]').check()
                 for _ in range(3):
                     await click("back")
                 visible = await page.locator(".entity-heading").all_inner_texts()
@@ -485,20 +450,13 @@ async def check_browser(hass, session, base, rpc, call):
                 assert await item.get_by_text("Extra", exact=True).count()
                 record("Pending addition visible after Back and saved")
                 await item.locator('[data-action="preview"]').click()
-                await page.locator('[data-key="preview"]').fill(
-                    '{"temp":23,"online":"no"}'
-                )
+                await page.locator('[data-key="preview"]').fill('{"temp":23,"online":"no"}')
                 await click("preview-run")
                 await (
-                    page.locator("[data-preview-result]")
-                    .filter(has_text="Would update")
-                    .wait_for()
+                    page.locator("[data-preview-result]").filter(has_text="Would update").wait_for()
                 )
                 feedback = await page.locator("[data-preview-result]").inner_text()
-                assert (
-                    "Would become unavailable" in feedback
-                    and "missing" in feedback.lower()
-                )
+                assert "Would become unavailable" in feedback and "missing" in feedback.lower()
                 assert "true or false" in feedback
                 assert hass.states.get(id_entity).state == "9007199254740993"
                 await click("preview-close")
@@ -507,9 +465,7 @@ async def check_browser(hass, session, base, rpc, call):
                 await check_editor(page, item, session, base, call)
                 await check_sender(page, item, call)
                 await check_stale_delete(page, item, call)
-                record(
-                    "Draft recovery, 4,000-field search and multi-admin checks passed"
-                )
+                record("Draft recovery, 4,000-field search and multi-admin checks passed")
                 await item.locator('[data-action="delete"]').click()
                 await click("delete-go")
                 await page.locator('[role="dialog"]').wait_for(state="hidden")

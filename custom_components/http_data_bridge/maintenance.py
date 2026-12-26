@@ -46,7 +46,8 @@ def async_watch_sources(hass: HomeAssistant) -> None:
                 continue
             if (
                 manager is not None
-                and entry.state in (
+                and entry.state
+                in (
                     ConfigEntryState.LOADED,
                     ConfigEntryState.SETUP_IN_PROGRESS,
                     ConfigEntryState.UNLOAD_IN_PROGRESS,
@@ -78,6 +79,7 @@ def async_watch_sources(hass: HomeAssistant) -> None:
     if "cloud" in hass.config.components:
         listen_cloud()
     else:
+
         @callback
         def component_loaded(event: Event) -> None:
             if event.data.get("component") == "cloud":

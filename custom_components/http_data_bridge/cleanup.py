@@ -47,14 +47,14 @@ class PendingCleanup:
         return {"cloudhooks": len(self._hooks), "stores": len(self._sources)}
 
     async def _save(self) -> None:
-        await self._store.async_save({
-            "cloudhooks": sorted(self._hooks),
-            "stores": sorted(self._sources),
-        })
+        await self._store.async_save(
+            {
+                "cloudhooks": sorted(self._hooks),
+                "stores": sorted(self._sources),
+            }
+        )
 
-    async def async_run(
-        self, *, hook: str | None = None, source: str | None = None
-    ) -> None:
+    async def async_run(self, *, hook: str | None = None, source: str | None = None) -> None:
         """Register new work before I/O, or retry just the outstanding work."""
         async with self._lock:
             if not self._loaded:

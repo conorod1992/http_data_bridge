@@ -2,6 +2,8 @@
 
 Run commands from the repository root. [Validate](../.github/workflows/validate.yml) lists the versions used on GitHub.
 
+To run the Python lint checks locally, install `ruff==0.16.8` in a development environment and run `python -m ruff check custom_components scripts tests_ha tests_core tests_shared`.
+
 ## Home Assistant contracts
 
 Use a separate Linux Python 3.14 virtual environment for each row in the CI matrix. Install the three package pins together. `habluetooth` must match the Bluetooth manifest of that Core version for the pytest fixtures to load.
@@ -27,7 +29,7 @@ The script copies the integration into a temporary directory, starts Core on loo
 
 - `--history` verifies that Recorder stores timestamps and omits the large attribute value.
 - `--browser` exercises the installed panel in Chromium, Firefox and WebKit through a test page connected to the real Home Assistant WebSocket. It covers discovery, drafts, copying, preview, multiple admins and narrow screens.
-- `--shell` loads the Home Assistant dashboard in Chromium, including navigation, live capture, webhook feedback and removal. Set `BRIDGE_SCREENSHOTS` to an output directory for screenshots of synthetic data.
+- `--shell` loads the Home Assistant dashboard in Chromium, including the mobile sidebar, entity details, preview, live capture, webhook feedback and removal. Set `BRIDGE_SCREENSHOTS` to an output directory for screenshots of synthetic data.
 
 ## JavaScript and sender checks
 

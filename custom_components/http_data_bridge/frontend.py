@@ -100,7 +100,7 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         return
 
     # Import lazily because panel_custom imports frontend at module import time.
-    from homeassistant.components import panel_custom  # noqa: PLC0415
+    from homeassistant.components import panel_custom
 
     await panel_custom.async_register_panel(
         hass=hass,
@@ -134,7 +134,7 @@ def async_remove_frontend_panel(hass: HomeAssistant) -> None:
     ):
         return
 
-    from homeassistant.components import frontend  # noqa: PLC0415
+    from homeassistant.components import frontend
 
     frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)
     domain_data[_PANEL_REGISTERED] = False

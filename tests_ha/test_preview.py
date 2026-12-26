@@ -25,10 +25,13 @@ async def test_exact_live_numbers_and_disabled_entities(
     hass, entry_factory, hass_client, hass_ws_client
 ):
     """Match the entity registry and cross the JS integer boundary losslessly."""
-    entry = entry_factory(local_only=True, fields=[
-        {"path": "/id", "name": "ID", "platform": "sensor"},
-        {"path": "/meta", "name": "Meta", "platform": "sensor", "store_in_attribute": True},
-    ])
+    entry = entry_factory(
+        local_only=True,
+        fields=[
+            {"path": "/id", "name": "ID", "platform": "sensor"},
+            {"path": "/meta", "name": "Meta", "platform": "sensor", "store_in_attribute": True},
+        ],
+    )
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     client = await hass_client()
@@ -39,7 +42,9 @@ async def test_exact_live_numbers_and_disabled_entities(
         source = await _source(ws)
         field, details = source["fields"]
         assert hass.states.get(field["entity_id"]).state == str(number)
-        result = (await _call(ws, "attribute_value", source_id="test-source-id", path="/meta"))["result"]
+        result = (await _call(ws, "attribute_value", source_id="test-source-id", path="/meta"))[
+            "result"
+        ]
         if abs(number) > 2**53 - 1:
             assert field["value"] == str(number)
             assert json.loads(result["value_json"]) == meta and "value" not in result
@@ -53,8 +58,11 @@ async def test_exact_live_numbers_and_disabled_entities(
     assert source["last_request"]["applied"] == 2
     assert source["fields"][1]["disabled"] and not source["fields"][1]["available"]
     assert source["fields"][0]["available"] and not source["fields"][0]["disabled"]
-    assert (await _call(ws, "attribute_value", source_id="test-source-id", path="/meta"))["result"] == {
-        "available": False, "value": None,
+    assert (await _call(ws, "attribute_value", source_id="test-source-id", path="/meta"))[
+        "result"
+    ] == {
+        "available": False,
+        "value": None,
     }
 
 
@@ -73,8 +81,9 @@ async def test_preview_predicts_real_mapping_results_without_writes(
     pending = runtime._checkpoint_scheduled
 
     async def preview(raw, revision=before["revision"]):
-        return await _call(ws, "source/preview", source_id="test-source-id",
-                           revision=revision, sample_payload=raw)
+        return await _call(
+            ws, "source/preview", source_id="test-source-id", revision=revision, sample_payload=raw
+        )
 
     with (
         patch.object(runtime._store, "async_save") as save,
@@ -82,18 +91,22 @@ async def test_preview_predicts_real_mapping_results_without_writes(
         patch.object(runtime, "_notify_listeners") as notify,
     ):
         result = await preview('{"temperature":23,"secret":"omit me"}')
-        assert result["result"] == {"outcomes": [
-            {"action": "update", "reason": None},
-            {"action": "unavailable", "reason": "missing"},
-        ]}
+        assert result["result"] == {
+            "outcomes": [
+                {"action": "update", "reason": None},
+                {"action": "unavailable", "reason": "missing"},
+            ]
+        }
         incompatible = await preview('{"temperature":"warm","online":1}')
         assert incompatible["result"]["outcomes"] == [
             {"action": "unavailable", "reason": "expected_number"},
             {"action": "unavailable", "reason": "expected_boolean"},
         ]
         for raw, code in [
-            ("{}", "source_changed"), ("{", "invalid_json"),
-            ("1" * 50, "integer_out_of_range"), (" " * (256 * 1024 + 1), "payload_too_large"),
+            ("{}", "source_changed"),
+            ("{", "invalid_json"),
+            ("1" * 50, "integer_out_of_range"),
+            (" " * (256 * 1024 + 1), "payload_too_large"),
         ]:
             response = await preview(raw, "old" if raw == "{}" else before["revision"])
             assert response["error"]["code"] == code
@@ -116,6 +129,11 @@ async def test_preview_identifies_a_disabled_source(hass, entry_factory, hass_ws
     assert await hass.config_entries.async_setup(entry.entry_id)
     ws = await hass_ws_client(hass)
     source = await _source(ws)
-    preview = await _call(ws, "source/preview", source_id=source["source_id"],
-                          revision=source["revision"], sample_payload='{"temperature": 42}')
+    preview = await _call(
+        ws,
+        "source/preview",
+        source_id=source["source_id"],
+        revision=source["revision"],
+        sample_payload='{"temperature": 42}',
+    )
     assert {row["action"] for row in preview["result"]["outcomes"]} == {"source_disabled"}
