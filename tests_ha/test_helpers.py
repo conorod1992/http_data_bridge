@@ -1,5 +1,10 @@
 """Unit tests for HTTP Data Bridge payload helpers."""
 
+import json
+from pathlib import Path
+
+import pytest
+
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 
 from custom_components.http_data_bridge.const import (
@@ -15,6 +20,7 @@ from custom_components.http_data_bridge.helpers import (
     iter_scalar_fields,
     mapping_value_is_available,
     normalise_sensor_value,
+    parse_json,
     pointer_to_label,
     sample_display,
     suggested_name,
@@ -123,3 +129,15 @@ def test_mapping_compatibility_matches_home_assistant_entity_contract() -> None:
     assert mapping_value_is_available(
         attribute_sensor, "x" * (MAX_LENGTH_STATE_STATE + 1)
     ) is True
+
+
+def test_shared_setup_and_sender_samples() -> None:
+    """The native flow, panel and webhook must agree on sample acceptance."""
+    path = Path(__file__).parents[1] / "tests_shared" / "contracts.json"
+    for case in json.loads(path.read_text(encoding="utf-8"))["samples"]:
+        for preserve in (False, True):
+            if case["accepted"]:
+                assert parse_json(case["raw"], preserve_numbers=preserve) == json.loads(case["raw"])
+            else:
+                with pytest.raises(ValueError):
+                    parse_json(case["raw"], preserve_numbers=preserve)

@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import {
+  acceptSample, backStep, changeBuilderMode, draftTimeLeft,
+  newBuilder, newEditor, savedMappings, visibleMappings,
+} from "../custom_components/http_data_bridge/frontend/editor.js";
+import {
+  searchNodes, showMore, treeIndex, visibleGroup,
+} from "../custom_components/http_data_bridge/frontend/mapping-tree.js";
+import { endpointUrl } from "../custom_components/http_data_bridge/frontend/transport.js";
+
+const builder = newBuilder(1);
+builder.rows = [{ name: "temp", type: "number", value: "17" }];
+changeBuilderMode(builder, "json");
+assert.deepEqual(JSON.parse(builder.json), { temp: 17 });
+for (const json of ['{"temp":22,"unit":"C"}', '{"id":9007199254740993,"raw":[true]}', '{"unfinished":']) {
+  builder.json = json;
+  builder.manualJson = true;
+  changeBuilderMode(builder, "fields");
+  assert.equal(builder.rows[0].value, "17");
+  changeBuilderMode(builder, "json");
+  assert.equal(builder.json, json);
+}
+const nodes = [{ path: "", kind: "object" }];
+for (let index = 0; index < 4000; index++) nodes.push({ path: `/key_${index}`, kind: "number" });
+const editor = newEditor({ source_id: "one", fields: [{ path: "/old", name: "Old" }] }, "entities", builder);
+editor.mappings.get("/old").name = "Pending name";
+assert.equal(savedMappings(editor), savedMappings(editor));
+assert.equal(savedMappings(editor).get("/old").name, "Old");
+const rooms = [{ path: "/rooms" }, { path: "/rooms/0" }, { path: "/rooms/0/temp" }];
+assert.deepEqual(searchNodes(rooms, "rooms", new Set(["/rooms", "/rooms/0"])), [rooms[0]]);
+assert.deepEqual(searchNodes(rooms, "temp", new Set(["/rooms", "/rooms/0"])), [rooms[2]]);
+const expires = "2026-03-04T10:15:00Z";
+acceptSample(editor, { draft_id: "draft", expires_at: expires, nodes });
+editor.mappings.set("/key_3999", { path: "/key_3999", name: "Extra" });
+for (const method of ["paste", "build", "live"]) {
+  editor.method = method;
+  editor.step = "mappings";
+  editor.step = backStep(editor);
+  if (method !== "live") editor.step = backStep(editor);
+  assert.equal(editor.step, "discover");
+  editor.step = backStep(editor);
+  assert.equal(editor.step, "entities");
+  assert.equal(editor.draftId, "draft");
+  assert.equal(editor.mappings.get("/old").name, "Pending name");
+  assert.deepEqual(visibleMappings(editor).map((field) => field.path), ["/old", "/key_3999"]);
+}
+assert.equal(draftTimeLeft(expires, Date.parse(expires) - 1000), 1);
+assert.equal(draftTimeLeft(expires, Date.parse(expires) + 10), 0);
+const tree = treeIndex(nodes);
+assert.equal(tree, treeIndex(editor.nodes));
+assert.equal(tree.leaves, 4000);
+assert.equal(tree.children.get("").length, 4000);
+assert.equal(tree.byPath.get("/key_3999"), nodes.at(-1));
+assert.deepEqual(searchNodes(nodes, "KEY_3999"), [nodes.at(-1)]);
+const first = visibleGroup(editor, "", tree.children.get(""));
+assert.ok(first.visible.length < 100);
+assert.equal(first.more + first.visible.length, 4000);
+showMore(editor, "");
+assert.equal(visibleGroup(editor, "", tree.children.get("")).visible.length, first.visible.length * 2);
+acceptSample(editor, { draft_id: "second", expires_at: expires, nodes: nodes.slice(0, 3) });
+assert.notEqual(treeIndex(editor.nodes), tree);
+assert.equal(treeIndex(editor.nodes).leaves, 2);
+assert.equal(editor.visibleCounts.size, 0);
+assert.equal(endpointUrl("/api/webhook/TEST", "https://ha.example/panel"), "https://ha.example/api/webhook/TEST");
+assert.equal(endpointUrl("/api/webhook/TEST", "about:blank"), "");
+assert.equal(endpointUrl("https://example.test/TEST"), "https://example.test/TEST");
+console.log("Draft, URL and 4,000-field indexing checks passed");

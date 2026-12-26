@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 import json
 from types import MappingProxyType
 from typing import Any
@@ -17,7 +19,9 @@ from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
+from .cleanup import async_cleanup_cloudhook
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -32,6 +36,7 @@ from .const import (
     FIELD_NAME,
     FIELD_PATH,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     MAX_PAYLOAD_BYTES,
@@ -41,21 +46,23 @@ from .const import (
 )
 from .examples import field_shape, mapped_sample_json, sender_example
 from .helpers import (
+    IntegerOutOfRange,
     JsonValue,
     get_by_pointer,
     iter_json_nodes,
     json_kind,
-    mapping_value_problem,
     mapping_value_is_available,
+    mapping_value_problem,
     parse_json,
     pointer_to_label,
     sample_display,
     source_revision,
-    suggested_name,
+    suggested_names,
+    validate_stale_after,
 )
+from .presets import apply_preset
 from .webhooks import (
     PayloadValidationError,
-    async_delete_cloudhook,
     async_read_json_payload,
     async_resolve_webhook_url,
     payload_error_response,
@@ -65,6 +72,7 @@ _DRAFTS_KEY = "frontend_management_drafts"
 _DRAFT_TTL_SECONDS = 15 * 60
 _UNSET = object()
 _SOURCE_CHANGED = "This source changed in another session. Review your edits against the current configuration."
+_SAVE_FAILED = "Could not save this source. Check the settings and retry."
 
 
 @dataclass
@@ -80,6 +88,42 @@ class FrontendDraft:
     capture_registered: bool = False
     capture_error: str | None = None
     cancel_expiry: Callable[[], None] | None = None
+    expires_at: str = ""
+    nodes: list[dict[str, Any]] | None = None
+    save_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def metadata(self) -> dict[str, Any]:
+        """Build the mapping tree only once, regardless of polling or retries."""
+        if self.nodes is None:
+            self.nodes = _sample_nodes(self.sample)
+        return {
+            "draft_id": self.draft_id, "expires_at": self.expires_at, "nodes": self.nodes,
+        }
+
+
+@dataclass(frozen=True)
+class SaveReceipt:
+    """Short-lived proof of a commit, with no sample, fields or URL."""
+
+    fingerprint: str
+    source_id: str
+    revision: str
+    expires: float
+
+
+def _receipts(hass: HomeAssistant) -> dict[str, SaveReceipt]:
+    receipts: dict[str, SaveReceipt] = hass.data.setdefault(DOMAIN, {}).setdefault(
+        "save_receipts", {}
+    )
+    now = hass.loop.time()
+    for key in list(receipts):
+        if receipts[key].expires <= now:
+            del receipts[key]
+    return receipts
+
+
+def _save_fingerprint(msg: dict[str, Any]) -> str:
+    return source_revision("save", {k: v for k, v in msg.items() if k != "id"})
 
 
 def _parent_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -116,7 +160,9 @@ def _requires_attribute_storage(value: JsonValue) -> bool:
 def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
     """Serialize sample-node metadata without duplicating large container values."""
     nodes: list[dict[str, Any]] = []
-    for path, value in iter_json_nodes(sample):
+    fields = dict(iter_json_nodes(sample))
+    names = suggested_names(fields)
+    for path, value in fields.items():
         is_boolean = isinstance(value, bool)
         is_number = isinstance(value, (int, float)) and not is_boolean
         nodes.append(
@@ -124,7 +170,8 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 "path": path,
                 "label": pointer_to_label(path),
                 "preview": sample_display(value),
-                "suggested_name": "Value" if path == "" and not isinstance(value, (dict, list)) else suggested_name(path),
+                "suggested_name": names[path],
+                **({"truncated": True} if isinstance(value, str) and len(value) > 80 else {}),
                 "kind": json_kind(value),
                 "is_boolean": is_boolean,
                 "is_number": is_number,
@@ -145,16 +192,29 @@ def _new_draft(
         sample_available=sample is not _UNSET,
     )
     _drafts(hass)[draft_id] = draft
+    _renew_draft(hass, draft)
+    return draft
+
+
+def _renew_draft(hass: HomeAssistant, draft: FrontendDraft) -> None:
+    """Only explicit admin activity extends a mapping session."""
+    if draft.cancel_expiry:
+        draft.cancel_expiry()
+    draft.expires_at = (
+        dt_util.utcnow() + timedelta(seconds=_DRAFT_TTL_SECONDS)
+    ).isoformat()
 
     @callback
     def _expire(_now: Any) -> None:
+        if _drafts(hass).get(draft.draft_id) is not draft:
+            return
+        draft.cancel_expiry = None
         hass.async_create_task(
-            async_delete_management_draft(hass, draft_id),
+            async_delete_management_draft(hass, draft.draft_id),
             "expire HTTP Data Bridge frontend draft",
         )
 
     draft.cancel_expiry = async_call_later(hass, _DRAFT_TTL_SECONDS, _expire)
-    return draft
 
 
 async def async_delete_management_draft(hass: HomeAssistant, draft_id: str) -> None:
@@ -172,11 +232,12 @@ async def async_delete_management_draft(hass: HomeAssistant, draft_id: str) -> N
         draft.capture_registered = False
 
     if draft.capture_cloudhook_url and draft.capture_webhook_id:
-        await async_delete_cloudhook(hass, draft.capture_webhook_id)
+        await async_cleanup_cloudhook(hass, draft.capture_webhook_id)
 
 
 async def async_cleanup_management_drafts(hass: HomeAssistant) -> None:
     """Clean all temporary panel drafts, for example when the integration is removed."""
+    _receipts(hass).clear()
     for draft_id in tuple(_drafts(hass)):
         await async_delete_management_draft(hass, draft_id)
 
@@ -187,17 +248,6 @@ def _validate_name(value: Any) -> str:
     if not name:
         raise ValueError("A name is required")
     return name
-
-
-def _validate_stale_after(value: Any) -> int:
-    """Validate a non-negative stale timeout."""
-    try:
-        stale_after = int(value)
-    except (TypeError, ValueError) as err:
-        raise ValueError("Stale timeout must be a whole number of seconds") from err
-    if stale_after < 0:
-        raise ValueError("Stale timeout cannot be negative")
-    return stale_after
 
 
 def _update_mappings(
@@ -218,7 +268,7 @@ def _update_mappings(
     seen_paths: set[str] = set()
     for raw_field in raw_fields:
         if not isinstance(raw_field, dict):
-            raise ValueError("Invalid field mapping")
+            raise TypeError("Invalid field mapping")
 
         path = str(raw_field.get(FIELD_PATH, ""))
         if path in seen_paths or path in removed:
@@ -256,11 +306,14 @@ def _update_mappings(
                     raise ValueError("Attribute-backed sensors cannot have a unit of measurement")
                 field[FIELD_UNIT] = unit
 
+        apply_preset(field, str(raw_field.get(FIELD_PRESET, "")))
         same_type = bool(old) and (
             (old[FIELD_PLATFORM], bool(old.get(FIELD_STORE_IN_ATTRIBUTE)))
             == (platform, bool(field.get(FIELD_STORE_IN_ATTRIBUTE)))
         )
-        unit_changed = field.get(FIELD_UNIT) != (old or {}).get(FIELD_UNIT)
+        unit_changed = any(
+            field.get(key) != (old or {}).get(key) for key in (FIELD_UNIT, FIELD_PRESET)
+        )
         problem = mapping_value_problem(field, value) if value is not _UNSET else None
         if not same_type and value is _UNSET:
             raise ValueError(f"Provide an example containing {pointer_to_label(path)} to add it or change its type")
@@ -327,11 +380,15 @@ async def _capture_handler(
             draft.capture_error = err.error
         return payload_error_response(err)
 
-    if not draft.sample_available:
-        draft.sample = sample
-        draft.sample_available = True
+    if _drafts(hass).get(draft_id) is not draft:
+        return json_response({"ok": False, "error": "capture_expired"}, status=410)
+    if draft.sample_available:
+        return json_response({"ok": False, "error": "already_captured"}, status=409)
+    draft.sample = sample
+    draft.sample_available = True
+    _renew_draft(hass, draft)
     return json_response(
-        {"ok": True, "captured": True, "fields": len(_sample_nodes(draft.sample))}
+        {"ok": True, "captured": True, "fields": len(draft.metadata()["nodes"])}
     )
 
 
@@ -358,6 +415,9 @@ async def websocket_prepare_sample(
 
     try:
         sample = parse_json(raw, preserve_numbers=True)
+    except IntegerOutOfRange as err:
+        connection.send_error(msg["id"], "integer_out_of_range", str(err))
+        return
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         connection.send_error(msg["id"], "invalid_json", "Enter valid JSON")
         return
@@ -365,7 +425,7 @@ async def websocket_prepare_sample(
     draft = _new_draft(hass, sample)
     connection.send_result(
         msg["id"],
-        {"draft_id": draft.draft_id, "nodes": _sample_nodes(sample)},
+        draft.metadata(),
     )
 
 
@@ -418,12 +478,18 @@ async def websocket_capture_start(
         await async_delete_management_draft(hass, draft.draft_id)
         raise
 
+    if _drafts(hass).get(draft.draft_id) is not draft:
+        if cloudhook_url:
+            await async_cleanup_cloudhook(hass, capture_webhook_id)
+        connection.send_error(msg["id"], "not_found", "Capture session expired")
+        return
     draft.capture_url = url
     draft.capture_cloudhook_url = cloudhook_url
     connection.send_result(
         msg["id"],
         {
             "draft_id": draft.draft_id,
+            "expires_at": draft.expires_at,
             "capture_url": url,
             "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
         },
@@ -451,14 +517,64 @@ async def websocket_capture_status(
 
     if not draft.sample_available:
         connection.send_result(
-            msg["id"], {"captured": False, "rejection": draft.capture_error}
+            msg["id"], {
+                "captured": False, "rejection": draft.capture_error,
+                "expires_at": draft.expires_at,
+            }
         )
         return
 
     connection.send_result(
         msg["id"],
-        {"captured": True, "nodes": _sample_nodes(draft.sample)},
+        {"captured": True, **draft.metadata()},
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/source/draft/value",
+        vol.Required("draft_id"): str,
+        vol.Required("path"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_draft_value(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Expand one text preview on demand, while the example still exists."""
+    draft = _drafts(hass).get(msg["draft_id"])
+    if draft is None or not draft.sample_available:
+        connection.send_error(msg["id"], "not_found", "Example expired")
+        return
+    try:
+        value = get_by_pointer(draft.sample, msg["path"])
+    except KeyError:
+        value = None
+    if not isinstance(value, str):
+        connection.send_error(msg["id"], "not_found", "Text field not found")
+        return
+    connection.send_result(msg["id"], {"value": value})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/source/draft/renew",
+        vol.Required("draft_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_draft_renew(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Give an active editor more time without keeping idle captures alive."""
+    draft = _drafts(hass).get(msg["draft_id"])
+    if draft is None or not draft.sample_available:
+        connection.send_error(msg["id"], "not_found", "Example expired")
+        return
+    _renew_draft(hass, draft)
+    connection.send_result(msg["id"], {"expires_at": draft.expires_at})
 
 
 @websocket_api.websocket_command(
@@ -503,6 +619,49 @@ async def websocket_source_save(
     msg: dict[str, Any],
 ) -> None:
     """Create or edit a push source directly from the management panel."""
+    draft_id = msg.get("draft_id")
+    if not draft_id:
+        await _async_save(hass, connection, msg)
+        return
+
+    # Reserve the draft before any endpoint I/O. A retry that waited for the
+    # first commit can acknowledge it without creating another webhook.
+    if draft := _drafts(hass).get(draft_id):
+        async with draft.save_lock:
+            if _drafts(hass).get(draft_id) is draft:
+                await _async_save(hass, connection, msg)
+                return
+
+    receipt = _receipts(hass).get(draft_id)
+    if not receipt:
+        connection.send_error(
+            msg["id"], "sample_required", "Example expired. Provide another to continue."
+        )
+        return
+    entry = _parent_entry(hass)
+    source = _source_by_id(entry, receipt.source_id) if entry else None
+    if (
+        source is None or receipt.fingerprint != _save_fingerprint(msg)
+        or receipt.revision != source_revision(source.title, source.data)
+    ):
+        connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
+        return
+    data = dict(source.data)
+    url, _, _ = await async_resolve_webhook_url(hass, data, create_cloudhook=False)
+    result = {
+        "source_id": receipt.source_id, "webhook_url": url,
+        "created": not msg.get("source_id"), "revision": receipt.revision,
+        "example": sender_example(data[CONF_FIELDS], data.get(CONF_FIELD_SHAPES, {})),
+    }
+    if msg["use_sample_values"]:
+        result["sample_warning"] = "Already saved. Private setup values have been discarded."
+    connection.send_result(msg["id"], result)
+
+
+async def _async_save(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Validate and commit once. Check all ownership again after awaited work."""
     entry = _parent_entry(hass)
     if entry is None:
         connection.send_error(
@@ -512,7 +671,7 @@ async def websocket_source_save(
 
     try:
         name = _validate_name(msg["name"])
-        stale_after = _validate_stale_after(msg["stale_after"])
+        stale_after = validate_stale_after(msg["stale_after"])
     except ValueError as err:
         connection.send_error(msg["id"], "invalid_input", str(err))
         return
@@ -547,7 +706,7 @@ async def websocket_source_save(
         )
         if old_subentry is None and not fields:
             raise ValueError("Select at least one value")
-    except ValueError as err:
+    except (TypeError, ValueError) as err:
         connection.send_error(msg["id"], "invalid_mapping", str(err))
         return
 
@@ -577,6 +736,14 @@ async def websocket_source_save(
         }
         try:
             webhook_url, created_cloudhook = await _prepare_endpoint(hass, data)
+            if (
+                _parent_entry(hass) is not entry or draft is None
+                or _drafts(hass).get(draft.draft_id) is not draft
+            ):
+                if created_cloudhook:
+                    await async_cleanup_cloudhook(hass, webhook_id)
+                connection.send_error(msg["id"], "sample_required", "Example expired")
+                return
             subentry = ConfigSubentry(
                 data=MappingProxyType(data),
                 subentry_type=SUBENTRY_TYPE_SOURCE,
@@ -585,10 +752,10 @@ async def websocket_source_save(
             )
             if not hass.config_entries.async_add_subentry(entry, subentry):
                 raise ValueError("Home Assistant rejected the new source")
-        except Exception as err:
+        except Exception:  # noqa: BLE001 - undo any creation without exposing provider URLs
             if created_cloudhook:
-                await async_delete_cloudhook(hass, webhook_id)
-            connection.send_error(msg["id"], "save_failed", str(err))
+                await async_cleanup_cloudhook(hass, webhook_id)
+            connection.send_error(msg["id"], "save_failed", _SAVE_FAILED)
             return
     else:
         source_id = str(old_subentry.data[CONF_SOURCE_ID])
@@ -607,52 +774,72 @@ async def websocket_source_save(
             }
         )
         try:
-            # Reload owns endpoint transitions for an existing source. Do not
+            # The manager owns endpoint transitions for an existing source. Do not
             # delete or create a Cloud endpoint while its old handler is serving.
             webhook_url, _cloudhook_url, _created = await async_resolve_webhook_url(
                 hass, data, create_cloudhook=False
             )
             # Compare immediately before the write, with no await in between.
-            if entry.subentries.get(old_subentry.subentry_id) is not old_subentry:
+            if (
+                _parent_entry(hass) is not entry
+                or entry.subentries.get(old_subentry.subentry_id) is not old_subentry
+            ):
                 connection.send_error(msg["id"], "not_found", "Push source not found")
+                return
+            if draft is not None and _drafts(hass).get(draft.draft_id) is not draft:
+                connection.send_error(msg["id"], "sample_required", "Example expired")
                 return
             if expected_revision != source_revision(old_subentry.title, old_subentry.data):
                 connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
                 return
+            # Cloud metadata does not change the edit revision.
+            if current_url := old_subentry.data.get(CONF_CLOUDHOOK_URL):
+                data[CONF_CLOUDHOOK_URL] = current_url
+            else:
+                data.pop(CONF_CLOUDHOOK_URL, None)
             hass.config_entries.async_update_subentry(
                 entry,
                 old_subentry,
                 title=name,
                 data=data,
             )
-        except Exception as err:
-            if created_cloudhook:
-                await async_delete_cloudhook(hass, webhook_id)
-            connection.send_error(msg["id"], "save_failed", str(err))
+        except Exception:  # noqa: BLE001 - omit provider and registry details from replies
+            connection.send_error(msg["id"], "save_failed", _SAVE_FAILED)
             return
 
         _cleanup_removed_entities(hass, source_id, old_fields, fields)
 
+    revision = source_revision(name, data)
     if draft is not None:
-        await async_delete_management_draft(hass, draft.draft_id)
-
-    connection.send_result(
-        msg["id"],
-        {
-            "source_id": source_id,
-            "webhook_url": webhook_url,
-            "created": old_subentry is None,
-            "revision": source_revision(name, data),
-            "example": sender_example(fields, shapes),
-            **sample_fields,
-        },
-    )
+        receipts = _receipts(hass)
+        if len(receipts) >= 100:
+            del receipts[next(iter(receipts))]
+        receipts[draft.draft_id] = SaveReceipt(
+            _save_fingerprint(msg), source_id, revision, hass.loop.time() + _DRAFT_TTL_SECONDS
+        )
+    try:
+        connection.send_result(
+            msg["id"],
+            {
+                "source_id": source_id,
+                "webhook_url": webhook_url,
+                "created": old_subentry is None,
+                "revision": revision,
+                "example": sender_example(fields, shapes),
+                **sample_fields,
+            },
+        )
+    finally:
+        # A disconnected client must not leave the committed draft reusable.
+        if draft is not None:
+            await async_delete_management_draft(hass, draft.draft_id)
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/source/delete",
         vol.Required("source_id"): str,
+        vol.Required("revision"): str,
     }
 )
 @websocket_api.require_admin
@@ -675,6 +862,12 @@ async def websocket_source_delete(
         connection.send_error(msg["id"], "not_found", "Push source not found")
         return
 
+    if msg["revision"] != source_revision(subentry.title, subentry.data):
+        connection.send_error(
+            msg["id"], "source_changed",
+            "The source changed. Review the current source before confirming deletion again.",
+        )
+        return
     if not hass.config_entries.async_remove_subentry(entry, subentry.subentry_id):
         connection.send_error(
             msg["id"], "delete_failed", "Home Assistant rejected source deletion"
@@ -689,6 +882,8 @@ def async_register_management_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_prepare_sample)
     websocket_api.async_register_command(hass, websocket_capture_start)
     websocket_api.async_register_command(hass, websocket_capture_status)
+    websocket_api.async_register_command(hass, websocket_draft_renew)
+    websocket_api.async_register_command(hass, websocket_draft_value)
     websocket_api.async_register_command(hass, websocket_draft_cancel)
     websocket_api.async_register_command(hass, websocket_source_save)
     websocket_api.async_register_command(hass, websocket_source_delete)

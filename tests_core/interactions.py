@@ -1,0 +1,214 @@
+"""Exercise multi-admin changes, capture recovery and large mapping trees."""
+
+from __future__ import annotations
+
+import json
+
+
+async def check_editor(page, item, session, base, call):
+    """Use the registered panel, an admin socket and actual temporary webhooks."""
+
+    async def click(action):
+        await page.locator(f'button[data-action="{action}"]').first.click()
+
+    async def discover(method):
+        await item.locator('[data-action="entities"]').click()
+        await click("discover")
+        await page.locator(f'input[value="{method}"]').check()
+        await click("next")
+
+    await discover("build")
+    await page.locator('[data-builder-field="name"]').fill("speed")
+    await page.locator('[data-builder-field="type"]').select_option("number")
+    await page.locator('[data-builder-field="value"]').fill("17")
+    await page.locator('[data-mode="json"]').click()
+    raw = '{"speed":22,"unit":"C","nested":[9007199254740993]}'
+    await page.locator("[data-builder-json]").fill(raw)
+    await page.locator('[data-mode="fields"]').click()
+    await page.locator('[data-mode="json"]').click()
+    assert await page.locator("[data-builder-json]").input_value() == raw
+    await click("builder-use")
+    await page.locator('input[data-field="selected"][data-path="/speed"]').check()
+    await page.locator('[data-field="preset"][data-path="/speed"]').select_option("power")
+    await page.locator('[data-field="unit"][data-path="/speed"]').select_option("kW")
+    for _ in range(3):
+        await click("back")
+    await page.locator(".entity-heading").filter(has_text="Pending addition").wait_for()
+    await click("review")
+    review = await page.locator(".review-list").inner_text()
+    assert "kW" in review and "Power" in review
+    # Invalidate the sample server-side while the user is still editing.
+    await call("source/draft/cancel", draft_id=await page.evaluate("panel._editor.draftId"))
+    await click("renew-draft")
+    await page.locator("[data-draft-status]").filter(has_text="expired").wait_for()
+    await click("replace-sample")
+    assert await page.locator("[data-builder-json]").input_value() == raw
+    await click("builder-use")
+    await page.locator('input[data-path="/speed"][data-field="selected"]:checked').wait_for()
+    assert await page.locator('[data-field="unit"][data-path="/speed"]').input_value() == "kW"
+    await click("review")
+    await click("save")
+    await item.get_by_text("Speed", exact=True).wait_for()
+
+    await discover("live")
+    capture = await page.locator("#capture-url").input_value()
+    assert capture.startswith(base + "/api/webhook/")
+    # Simulate one disconnected status check. The next one uses the live API.
+    await page.evaluate("""async () => {
+      const ws = panel._ws.bind(panel);
+      panel._ws = async (type, data) => {
+        if (type !== "source/capture/status") return ws(type, data);
+        panel._ws = ws;
+        throw new Error("Temporary disconnect");
+      };
+      await panel._pollCapture();
+    }""")
+    await page.locator(".modal .error").filter(has_text="Retrying").wait_for()
+    assert (await session.post(capture, json={"live": True, "online": True})).status == 200
+    assert (await session.post(capture, json={"other": 1})).status == 409
+    await page.locator('input[data-field="selected"][data-path="/live"]').check(timeout=12000)
+    await page.locator('[data-field="platform"][data-path="/online"]').select_option("sensor")
+    await click("back")
+    await click("back")
+    await page.locator(".entity-heading").filter(has_text="Pending addition").wait_for()
+    await click("review")
+    assert (
+        "A different entity ID will be created" in await page.locator(".review-list").inner_text()
+    )
+    await click("save")
+    await item.get_by_text("Live", exact=True).wait_for()
+    await item.get_by_text("sensor.office_online", exact=True).wait_for()
+    assert not await item.get_by_text("binary_sensor.office_online", exact=True).count()
+
+    async def analyze_large(name, sample):
+        raw = json.dumps(sample, separators=(",", ":"))
+        await page.locator('[data-key="sample"]').fill(raw)
+        start = await page.evaluate("performance.now()")
+        await click("analyze")
+        await page.locator('[data-key="search"]').wait_for()
+        elapsed, size = await page.evaluate(
+            """start => [
+            Math.round(performance.now()-start),
+            new TextEncoder().encode(JSON.stringify(panel._editor.nodes)).length
+        ]""",
+            start,
+        )
+        print(
+            name,
+            "input bytes",
+            len(raw.encode()),
+            "node bytes",
+            size,
+            "click to selection including WebSocket (ms)",
+            elapsed,
+            flush=True,
+        )
+
+    # Real narrow viewport. Search to the last of 4,000 flat fields, expand a
+    # long token and verify that the text fits the selection column.
+    await page.set_viewport_size({"width": 360, "height": 780})
+    await discover("paste")
+    payload = {f"x{i}": i for i in range(4000)}
+    payload["x3999"] = "LongToken" * 24
+    await analyze_large("Flat", payload)
+    await page.locator('[data-action="show-more"]').first.wait_for()
+    assert await page.locator(".leaf-node").count() <= 100
+    timing = await page.evaluate("""() => {
+      const measurements = [];
+      for (let i=0; i<7; i++) {
+        const start = performance.now();
+        panel._mappingsStep();
+        measurements.push(performance.now()-start);
+      }
+      return measurements.sort((a,b)=>a-b)[3];
+    }""")
+    print("4,000 fields, median visible HTML render (ms)", timing, flush=True)
+    await page.locator('[data-key="search"]').fill("x3999")
+    await click("expand-value")
+    preview = page.locator(".leaf-select span").first
+    await preview.filter(has_text=payload["x3999"]).wait_for()
+    assert await preview.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    assert await page.locator(".modal-body").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    await click("technical")
+    await page.locator(".technical").filter(has_text="/x3999").wait_for()
+    await click("editor-cancel")
+
+    await discover("paste")
+    rooms = [{"temp": 21, "online": True, "id": i} for i in range(1000)]
+    await analyze_large("Nested", {"rooms": rooms})
+    await page.locator('[data-key="search"]').fill("/rooms/999/temp")
+    await page.locator('[data-field="selected"][data-path="/rooms/999/temp"]').check()
+    field = page.locator('[data-field="name"][data-path="/rooms/999/temp"]')
+    assert await field.input_value() == "Item 1000 Temp"
+    await page.locator('[data-key="search"]').fill("/rooms/999")
+    assert await field.count() == 1
+    await click("review")
+    await page.locator(".review-list").filter(has_text="/rooms/999/temp").wait_for()
+    await click("editor-cancel")
+
+
+async def check_sender(page, item, call):
+    """A working draft must survive failures and updates from another admin."""
+    await item.locator('[data-action="sender"]').click()
+    await page.locator("[data-sender-edit] summary").click()
+    raw = '{"working_copy":9007199254740993}'
+    await page.locator("[data-builder-json]").fill(raw)
+    await page.evaluate("""async () => {
+      const ws = panel._ws.bind(panel);
+      panel._ws = async () => { throw new Error("Offline"); };
+      await panel._load(true);
+      panel._ws = ws;
+    }""")
+    await page.locator("[data-sender-notice]").filter(has_text="Offline").wait_for()
+    for action in ("copy", "builder-copy", "builder-copy-url"):
+        assert await page.locator(f'[data-action="{action}"]').is_disabled()
+    source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    await call(
+        "source/save",
+        name="Office renamed",
+        source_id=source["source_id"],
+        enabled=True,
+        local_only=True,
+        stale_after=0,
+        replace_mappings=False,
+        revision=source["revision"],
+        remove_paths=["/live"],
+    )
+    await page.evaluate("() => panel._load(true)")
+    await page.locator("[data-sender-notice]").filter(has_text="Office renamed").wait_for()
+    assert await page.locator("[data-builder-json]").input_value() == raw
+    assert await page.locator('[data-action="builder-copy-url"]').is_disabled()
+    await page.locator('[data-action="sender-review"]').click()
+    await page.locator(".modal-head").filter(has_text="Office renamed").wait_for()
+    assert "live" not in await page.locator("[data-builder-json]").input_value()
+    await page.get_by_text("Previous working JSON").click()
+    await page.locator('[data-action="sender-restore"]').click()
+    assert await page.locator("[data-builder-json]").input_value() == raw
+    await page.locator('[data-action="sender-close"]').click()
+
+
+async def check_stale_delete(page, item, call):
+    """Another administrator changes the source while the confirmation is open."""
+    await item.locator('[data-action="delete"]').click()
+    await page.locator('[data-action="delete-go"]').wait_for()
+    source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office renamed")
+    await call(
+        "source/save",
+        name="Office sensors",
+        source_id=source["source_id"],
+        enabled=True,
+        local_only=True,
+        stale_after=0,
+        replace_mappings=False,
+        revision=source["revision"],
+        remove_paths=["/speed"],
+    )
+    await page.locator('[data-action="delete-go"]').click()
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+    await (
+        page.locator(".notice")
+        .filter(has_text=f"Office sensors changed and now has {len(source['fields']) - 1} mappings")
+        .wait_for()
+    )
+    assert await item.is_visible()
+    assert len((await call("sources"))["sources"]) == 2

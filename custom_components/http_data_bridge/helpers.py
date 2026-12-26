@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from hashlib import sha256
 import json
@@ -14,6 +15,7 @@ from homeassistant.const import MAX_LENGTH_STATE_STATE
 from .const import (
     CONF_CLOUDHOOK_URL,
     FIELD_PLATFORM,
+    FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
     FIELD_UNIT,
     PLATFORM_BINARY_SENSOR,
@@ -26,11 +28,35 @@ _CANONICAL_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _MAX_JSON_DEPTH = 128
 
 
+def validate_stale_after(value: Any) -> int:
+    """Keep the timeout exact across native selectors, storage and JavaScript."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("Stale timeout must be a whole number of seconds")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError("Stale timeout must be a whole number of seconds") from err
+    if not 0 <= seconds < 2**53:
+        raise ValueError("Enter a non-negative timeout within the supported range")
+    return seconds
+
+
 def source_revision(title: str, data: Mapping[str, Any]) -> str:
     """Fingerprint source configuration independently of runtime and Cloud status."""
     settings = {key: value for key, value in data.items() if key != CONF_CLOUDHOOK_URL}
     encoded = json.dumps([title, settings], sort_keys=True, separators=(",", ":"))
     return sha256(encoded.encode()).hexdigest()
+
+
+class IntegerOutOfRange(ValueError):
+    """An integer would be rejected by Home Assistant's JSON serializer."""
+
+
+def _parse_integer(literal: str, *, preserve: bool) -> int:
+    """Bound even very long literals before converting them to Python integers."""
+    if len(literal) > 20 or not -(2**63) <= (value := int(literal)) < 2**64:
+        raise IntegerOutOfRange("Quote large identifiers as JSON strings")
+    return SampleInt(literal) if preserve else value
 
 
 class SampleInt(int):
@@ -74,9 +100,14 @@ def _validate_json_depth(value: JsonValue) -> None:
             raise ValueError("JSON nesting is too deep")
 
         if isinstance(current, dict):
+            for key in current:
+                # Escaped lone surrogates parse in Python but cannot be sent to HA.
+                key.encode("utf-8")
             stack.extend((child, depth + 1) for child in current.values())
         elif isinstance(current, list):
             stack.extend((child, depth + 1) for child in current)
+        elif isinstance(current, str):
+            current.encode("utf-8")
 
 
 def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
@@ -84,7 +115,7 @@ def parse_json(raw: str, *, preserve_numbers: bool = False) -> JsonValue:
     parsed: JsonValue = json.loads(
         raw,
         parse_constant=_reject_json_constant,
-        parse_int=SampleInt if preserve_numbers else int,
+        parse_int=lambda literal: _parse_integer(literal, preserve=preserve_numbers),
         parse_float=SampleFloat if preserve_numbers else _parse_finite_float,
     )
     _validate_json_depth(parsed)
@@ -192,6 +223,8 @@ def pointer_to_label(pointer: str) -> str:
     for part in parts:
         if part.isdigit():
             label += f"[{part}]"
+        elif not part or any(character in part for character in ".[]"):
+            label += f"[{json.dumps(part, ensure_ascii=False)}]"
         else:
             label = f"{label}.{part}" if label else part
     return label
@@ -199,13 +232,33 @@ def pointer_to_label(pointer: str) -> str:
 
 def suggested_name(pointer: str) -> str:
     """Create a human-friendly default name from a pointer."""
-    label = pointer_to_label(pointer)
-    if label == "$":
+    if not pointer:
         return "Payload"
-    leaf = label.rsplit(".", 1)[-1]
-    if "[" in leaf and leaf.endswith("]"):
-        leaf = leaf.split("[", 1)[0] or "Value"
+    leaf = _unescape_pointer_part(pointer.rsplit("/", 1)[-1])
     return leaf.replace("_", " ").replace("-", " ").strip().title() or "Value"
+
+
+def suggested_names(fields: Mapping[str, JsonValue]) -> dict[str, str]:
+    """Disambiguate repeated leaves with the nearest useful parent or array item."""
+    def label(path: str) -> str:
+        parent, _, part = path.rpartition("/")
+        if path and isinstance(fields.get(parent), list):
+            return f"Item {int(part) + 1}"
+        if not path and not isinstance(fields.get(""), (dict, list)):
+            return "Value"
+        return suggested_name(path)
+
+    names = {path: label(path) for path in fields}
+    parents = {path: path.rpartition("/")[0] for path in names}
+    while True:
+        counts = Counter(names.values())
+        pending = [path for path, name in names.items() if counts[name] > 1 and parents[path]]
+        if not pending:
+            return names
+        for path in pending:
+            parent = parents[path]
+            names[path] = f"{label(parent)} {names[path]}"
+            parents[path] = parent.rpartition("/")[0]
 
 
 def sample_display(value: JsonValue, *, limit: int = 80) -> str:
@@ -259,6 +312,8 @@ def mapping_value_problem(field: dict[str, Any], value: JsonValue) -> str | None
         isinstance(value, (int, float)) and not isinstance(value, bool)
     ):
         return "expected_number"
+    if field.get(FIELD_PRESET) == "energy_increasing" and isinstance(value, (int, float)) and value < 0:
+        return "negative_counter"
 
     normalised = normalise_sensor_value(value)
     if normalised is not None and len(str(normalised)) > MAX_LENGTH_STATE_STATE:

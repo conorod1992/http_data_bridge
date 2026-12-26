@@ -23,6 +23,7 @@ SAMPLE_METHOD_PASTE = "paste"
 FIELD_NAME = "name"
 FIELD_PATH = "path"
 FIELD_PLATFORM = "platform"
+FIELD_PRESET = "preset"
 FIELD_STORE_IN_ATTRIBUTE = "store_in_attribute"
 FIELD_UNIT = "unit"
 

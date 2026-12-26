@@ -1,0 +1,10 @@
+target-version = "py314"
+line-length = 100
+
+[lint.isort]
+combine-as-imports = true
+force-sort-within-sections = true
+section-order = ["future", "standard-library", "third-party", "homeassistant", "first-party", "local-folder"]
+
+[lint.isort.sections]
+homeassistant = ["homeassistant", "pytest_homeassistant_custom_component"]

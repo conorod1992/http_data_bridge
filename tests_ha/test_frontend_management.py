@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from http import HTTPStatus
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestClient
@@ -14,6 +14,8 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
+from custom_components.http_data_bridge import frontend_management as management, webhooks
+from custom_components.http_data_bridge.cleanup import pending_cleanup
 from custom_components.http_data_bridge.const import (
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
@@ -107,6 +109,12 @@ async def test_two_admin_sessions_cannot_save_an_outdated_review(
         assert not response["success"]
         assert response["error"]["code"] == "source_changed"
         assert (await _ws_call(session_a, _save_message(initial)))["error"]["code"] == "source_changed"
+        # A stale confirmation (or an outdated client with no revision) must
+        # not delete the source the other administrator just changed.
+        deletion = {"type": f"{DOMAIN}/source/delete", "source_id": initial["source_id"]}
+        assert not (await _ws_call(session_a, deletion))["success"]
+        response = await _ws_call(session_a, {**deletion, "revision": initial["revision"]})
+        assert response["error"]["code"] == "source_changed"
         await hass.async_block_till_done()
         current = await _snapshot(session_a)
         assert current["name"] == "Current source" and current["stale_after"] == 90
@@ -336,7 +344,7 @@ async def test_saved_settings_are_reported_before_the_endpoint_is_ready(
     runtime = entry.runtime_data.sources["test-source-subentry"]
     revision = (await _snapshot(ws))["revision"]
 
-    with patch.object(hass.config_entries, "async_schedule_reload"):
+    with patch.object(entry.runtime_data, "async_sync"):
         saved = await _ws_call(ws, {
             "type": f"{DOMAIN}/source/save", "source_id": "test-source-id", "revision": revision,
             "name": "Renamed source", "enabled": True, "local_only": True, "stale_after": 25,
@@ -652,6 +660,7 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     assert started["success"] is True
     draft_id = started["result"]["draft_id"]
     assert "panel-capture-webhook" in started["result"]["capture_url"]
+    assert started["result"]["expires_at"]
     assert "panel-capture-webhook" in await _webhook_ids(ws_client)
 
     client: TestClient = await hass_client()
@@ -661,6 +670,9 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     )
     assert response.status == HTTPStatus.OK
 
+    duplicate = await client.post("/api/webhook/panel-capture-webhook", json={"other": 1})
+    assert duplicate.status == 409
+    assert await duplicate.json() == {"ok": False, "error": "already_captured"}
     status = await _ws_call(
         ws_client,
         {
@@ -670,6 +682,11 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     )
     assert status["success"] is True
     assert status["result"]["captured"] is True
+    assert "/other" not in {node["path"] for node in status["result"]["nodes"]}
+    renewed = await _ws_call(ws_client, {
+        "type": f"{DOMAIN}/source/draft/renew", "draft_id": draft_id,
+    })
+    assert renewed["result"]["expires_at"] >= status["result"]["expires_at"]
     assert {node["path"] for node in status["result"]["nodes"]} >= {
         "",
         "/message",
@@ -721,6 +738,7 @@ async def test_panel_delete_removes_source_and_unregisters_webhook(
         {
             "type": f"{DOMAIN}/source/delete",
             "source_id": "test-source-id",
+            "revision": (await _snapshot(ws_client))["revision"],
         },
     )
     assert deleted["success"] is True
@@ -735,3 +753,262 @@ async def test_panel_delete_removes_source_and_unregisters_webhook(
         json={"temperature": 21, "online": True},
     )
     assert after.status == HTTPStatus.OK
+
+
+async def test_concurrent_create_and_lost_response_are_idempotent(
+    hass, entry_factory, hass_ws_client,
+):
+    """Retry during and after a blocked save, including a private example."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    left, right = await hass_ws_client(hass), await hass_ws_client(hass)
+    draft = await _paste(left, '{"id":"private sample"}')
+    request = _save_message(
+        draft_id=draft, replace_mappings=True, use_sample_values=True,
+        fields=[_mapping("/id", "ID")],
+    )
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_prepare = management._prepare_endpoint
+
+    async def stalled(*args):
+        started.set()
+        await resume.wait()
+        return await real_prepare(*args)
+
+    with patch.object(management, "_prepare_endpoint", side_effect=stalled) as prepare:
+        first = asyncio.create_task(_ws_call(left, request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            second = asyncio.create_task(_ws_call(right, request))
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        saved, retried = await asyncio.gather(first, second)
+        later = await _ws_call(left, request)
+    assert saved["success"] and retried["success"] and later["success"]
+    assert prepare.await_count == 1
+    assert len(entry.subentries) == 2
+    assert saved["result"]["source_id"] == retried["result"]["source_id"] == later["result"]["source_id"]
+    assert "private sample" in saved["result"]["sample_json"]
+    assert "private sample" not in str(management._receipts(hass))
+    assert "sample_json" not in retried["result"] and retried["result"]["sample_warning"]
+    assert draft not in management._drafts(hass)
+    changed = await _ws_call(right, {**request, "name": "Another"})
+    assert changed["error"]["code"] == "source_changed" and len(entry.subentries) == 2
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_endpoint_created_after_draft_cancellation_is_cleaned(
+    hass, entry_factory, hass_ws_client, capture,
+):
+    """Cancellation during provider I/O revokes the reservation and late URL."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    started, resume = asyncio.Event(), asyncio.Event()
+    cloud = Mock()
+    cloud.async_delete_cloudhook = AsyncMock()
+
+    async def delayed_create(*args):
+        started.set()
+        await resume.wait()
+        return "https://hooks.example/temporary"
+
+    cloud.async_get_or_create_cloudhook = AsyncMock(side_effect=delayed_create)
+    hass.config.components.add("cloud")
+    with patch.object(webhooks, "_get_cloud_component", return_value=cloud):
+        request = (
+            {"type": f"{DOMAIN}/source/capture/start", "local_only": False} if capture
+            else _save_message(
+                draft_id=await _paste(ws, '{"x":1}'), local_only=False,
+                replace_mappings=True, fields=[_mapping("/x", "X")],
+            )
+        )
+        saving = asyncio.create_task(_ws_call(ws, request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await management.async_cleanup_management_drafts(hass)
+        finally:
+            resume.set()
+        result = await saving
+        assert not result["success"]
+        cloud.async_delete_cloudhook.assert_awaited_once()
+        assert len(entry.subentries) == 1
+        assert not management._drafts(hass)
+
+
+async def test_capture_cleanup_failure_does_not_mask_save(
+    hass, entry_factory, hass_ws_client, hass_client,
+):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    cloud = Mock()
+    cloud.CloudNotAvailable = ConnectionError
+    cloud.async_get_or_create_cloudhook = AsyncMock(return_value="https://hooks.example/temp")
+    cloud.async_delete_cloudhook = AsyncMock(side_effect=TimeoutError())
+    hass.config.components.add("cloud")
+    with patch.object(webhooks, "_get_cloud_component", return_value=cloud):
+        started = await _ws_call(ws, {
+            "type": f"{DOMAIN}/source/capture/start", "local_only": False,
+        })
+        draft = management._drafts(hass)[started["result"]["draft_id"]]
+        client = await hass_client()
+        path = "/api/webhook/" + draft.capture_webhook_id
+        assert (await client.post(path, json={"temp": 12})).status == 200
+        saved = await _ws_call(ws, _save_message(
+            draft_id=draft.draft_id, replace_mappings=True, fields=[_mapping("/temp", "Temp")],
+        ))
+        await hass.async_block_till_done()
+        assert saved["success"] and len(entry.subentries) == 2
+        assert draft.draft_id not in management._drafts(hass)
+        assert not draft.capture_registered
+        assert pending_cleanup(hass).counts["cloudhooks"] == 1
+        cloud.async_delete_cloudhook.side_effect = None
+        await pending_cleanup(hass).async_run()
+        assert pending_cleanup(hass).counts["cloudhooks"] == 0
+
+
+@pytest.mark.parametrize(
+    ("preset", "unit", "device_class", "state_class"),
+    [
+        ("temperature", "°C", "temperature", "measurement"),
+        ("temperature", "°F", "temperature", "measurement"),
+        ("power", "W", "power", "measurement"),
+        ("power", "kW", "power", "measurement"),
+        ("energy_increasing", "kWh", "energy", "total_increasing"),
+        ("", "W", None, None),
+    ],
+)
+async def test_measurement_presets_publish_ha_metadata(
+    hass, entry_factory, hass_ws_client, hass_client, preset, unit, device_class, state_class
+):
+    """Only explicit presets add statistics metadata. Reload preserves it."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"reading":18.5}')
+    request = _save_message(
+        replace_mappings=True, draft_id=draft,
+        fields=[_mapping("/reading", "Reading", unit=unit, preset=preset)],
+    )
+    saved = await _ws_call(ws, request)
+    assert saved["success"], saved
+    await hass.async_block_till_done()
+    source = await _snapshot(ws, saved["result"]["source_id"])
+    field = source["fields"][0]
+    assert field["preset"] == preset and field["unit"] == unit
+    client = await hass_client()
+    path = urlsplit(source["webhook_url"]).path
+    assert (await client.post(path, json={"reading": 18.5})).status == 200
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    state = hass.states.get(field["entity_id"])
+    assert state.state not in ("unknown", "unavailable")
+    assert state.attributes.get("device_class") == device_class
+    assert state.attributes.get("state_class") == state_class
+    if preset == "energy_increasing":
+        await client.post(path, json={"reading": -1})
+        assert hass.states.get(field["entity_id"]).state == "unavailable"
+        await client.post(path, json={"reading": 0})
+        assert float(hass.states.get(field["entity_id"]).state) == 0
+
+
+async def test_measurement_presets_reject_unsupported_combinations(
+    hass, entry_factory, hass_ws_client
+):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"x":-1,"y":true}')
+    for field in [
+        _mapping("/x", "X", unit="W", preset="temperature"),
+        _mapping("/x", "X", unit="kWh", preset="energy_increasing"),
+        _mapping("/x", "X", unit="kW", preset="unsupported"),
+        _mapping("/x", "X", preset="power", store_in_attribute=True),
+        _mapping("/y", "Y", PLATFORM_BINARY_SENSOR, preset="power"),
+    ]:
+        result = await _ws_call(ws, _save_message(
+            replace_mappings=True, draft_id=draft, fields=[field],
+        ))
+        assert result["error"]["code"] == "invalid_mapping"
+    assert len(entry.subentries) == 1
+    await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft})
+
+
+async def test_contextual_names_and_on_demand_draft_text(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    message = "café" * 70
+    prepared = await _ws_call(ws, {
+        "type": f"{DOMAIN}/source/prepare_sample",
+        "sample_payload": json.dumps({
+            "a.b": 1, "a": {"b": 2}, "notes": message,
+            "rooms": [{"temperature": 16}, {"temperature": 17}],
+        }),
+    })
+    draft = prepared["result"]
+    by_path = {node["path"]: node for node in draft["nodes"]}
+    assert by_path["/a.b"]["label"] != by_path["/a/b"]["label"]
+    assert by_path["/rooms/0/temperature"]["suggested_name"] == "Item 1 Temperature"
+    assert by_path["/rooms/1/temperature"]["suggested_name"] == "Item 2 Temperature"
+    assert by_path["/notes"]["truncated"] and len(by_path["/notes"]["preview"]) == 80
+    assert message not in str(draft)
+    request = {
+        "type": f"{DOMAIN}/source/draft/value", "draft_id": draft["draft_id"], "path": "/notes",
+    }
+    assert (await _ws_call(ws, request))["result"]["value"] == message
+    await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft["draft_id"]})
+    assert (await _ws_call(ws, request))["error"]["code"] == "not_found"
+
+
+async def test_failed_reply_cannot_reopen_committed_draft(hass, entry_factory, hass_ws_client):
+    """Simulate a connection failure inside send_result, then use a new socket."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"x": 1}')
+    message = _save_message(
+        draft_id=draft, replace_mappings=True, fields=[_mapping("/x", "X")],
+        remove_paths=[], use_sample_values=False,
+    )
+    disconnected = Mock()
+    disconnected.send_result.side_effect = ConnectionResetError
+    with pytest.raises(ConnectionResetError):
+        await management._async_save(hass, disconnected, {**message, "id": 99})
+    assert draft not in management._drafts(hass)
+    saved_id = management._receipts(hass)[draft].source_id
+    new_client = await hass_ws_client(hass)
+    retried = await _ws_call(new_client, message)
+    assert retried["success"] and retried["result"]["source_id"] == saved_id
+    assert len(entry.subentries) == 2
+
+
+async def test_failed_endpoint_before_commit_allows_retry(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    draft = await _paste(ws, '{"value": 7}')
+    request = _save_message(
+        draft_id=draft, replace_mappings=True, fields=[_mapping("/value", "Value")],
+    )
+    with patch.object(management, "_prepare_endpoint", side_effect=TimeoutError()):
+        error = await _ws_call(ws, request)
+    assert error["error"]["code"] == "save_failed"
+    assert draft in management._drafts(hass)
+    assert draft not in management._receipts(hass)
+    assert len(entry.subentries) == 1
+    assert (await _ws_call(ws, request))["success"]
+    assert len(entry.subentries) == 2
+
+
+async def test_out_of_range_timeout_cannot_break_saved_entry(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    source = await _snapshot(ws)
+    for value in ("123456789012345678901", "-1", str(2**53), "0.5"):
+        response = await _ws_call(ws, _save_message(source, stale_after=value))
+        assert response["error"]["code"] == "invalid_input"
+        assert (await _snapshot(ws))["revision"] == source["revision"]

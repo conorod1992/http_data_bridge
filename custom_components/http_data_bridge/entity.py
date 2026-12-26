@@ -49,6 +49,7 @@ class HttpDataBridgeEntity(Entity):
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to runtime updates."""
+        self._runtime.track_entity(self)
         self.async_on_remove(
             self._runtime.async_add_listener(self._async_handle_runtime_update)
         )

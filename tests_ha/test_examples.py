@@ -9,7 +9,11 @@ from custom_components.http_data_bridge.const import (
     PLATFORM_BINARY_SENSOR,
     PLATFORM_SENSOR,
 )
-from custom_components.http_data_bridge.examples import field_shape, mapped_sample_json, sender_example
+from custom_components.http_data_bridge.examples import (
+    field_shape,
+    mapped_sample_json,
+    sender_example,
+)
 from custom_components.http_data_bridge.helpers import parse_json
 
 

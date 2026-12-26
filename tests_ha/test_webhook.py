@@ -190,14 +190,16 @@ async def test_oversized_rendered_sensor_value_becomes_unavailable(
     path = "/api/webhook/test-http-data-bridge-webhook"
     message_id = _entity_id(hass, "sensor", "test-source-id", "/message")
 
-    for value in (
-        "x" * (MAX_LENGTH_STATE_STATE + 1),
-        10 ** (MAX_LENGTH_STATE_STATE + 1),
-    ):
-        response = await client.post(path, json={"message": value})
-        assert response.status == HTTPStatus.OK
-        await hass.async_block_till_done()
-        assert hass.states.get(message_id).state == "unavailable"
+    response = await client.post(path, json={"message": "x" * (MAX_LENGTH_STATE_STATE + 1)})
+    assert response.status == HTTPStatus.OK
+    await hass.async_block_till_done()
+    assert hass.states.get(message_id).state == "unavailable"
+
+    # Unlike a long string, this cannot be serialized even as an attribute.
+    response = await client.post(path, json={"message": 10 ** (MAX_LENGTH_STATE_STATE + 1)})
+    assert response.status == HTTPStatus.BAD_REQUEST
+    assert (await response.json())["error"] == "integer_out_of_range"
+    assert hass.states.get(message_id).state == "unavailable"
 
     response = await client.post(path, json={"message": "short enough"})
     assert response.status == HTTPStatus.OK

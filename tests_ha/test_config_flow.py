@@ -333,6 +333,11 @@ async def test_live_capture_uses_temporary_webhook_then_same_mapping_flow(
         )
         assert response.status == HTTPStatus.OK
         assert await response.json() == {"ok": True, "captured": True, "fields": 3}
+        duplicate = await client.post(
+            "/api/webhook/temporary-capture-id", json={"unexpected": 999}
+        )
+        assert duplicate.status == 409
+        assert await duplicate.json() == {"ok": False, "error": "already_captured"}
 
         result = await hass.config_entries.subentries.async_configure(
             result["flow_id"], user_input={}
@@ -547,7 +552,7 @@ async def test_native_confirmation_rejects_stale_source_settings(
         parent, source, title="Current source", data={**source.data, CONF_STALE_AFTER: 90},
     )
     with patch(
-        "custom_components.http_data_bridge.config_flow.async_delete_cloudhook",
+        "custom_components.http_data_bridge.config_flow.async_cleanup_cloudhook",
         new_callable=AsyncMock,
     ) as delete_cloudhook:
         result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
@@ -667,7 +672,7 @@ async def test_reconfigure_remote_source_to_local_defers_cloud_cleanup(
             return_value=("http://ha.local/api/webhook/test", None, False),
         ),
         patch(
-            "custom_components.http_data_bridge.config_flow.async_delete_cloudhook",
+            "custom_components.http_data_bridge.config_flow.async_cleanup_cloudhook",
             new_callable=AsyncMock,
             return_value=True,
         ) as delete_cloudhook,
@@ -692,3 +697,70 @@ async def test_reconfigure_remote_source_to_local_defers_cloud_cleanup(
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_CLOUDHOOK_URL] == "https://hooks.nabu.casa/old"
     assert updated.data[CONF_LOCAL_ONLY] is True
+
+
+async def test_removed_source_aborts_native_confirmation(hass, entry_factory):
+    """Deleting a source during reconfiguration must not raise UnknownSubEntry."""
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    flow = await entry.start_subentry_reconfigure_flow(hass, "test-source-subentry")
+    result = await hass.config_entries.subentries.async_configure(
+        flow["flow_id"], user_input={
+            "source_name": "Updated", "enabled": True, "sample_method": "keep",
+            "local_only": True, "stale_after": 60,
+        },
+    )
+    assert result["step_id"] == "confirm_existing"
+    assert hass.config_entries.async_remove_subentry(entry, "test-source-subentry")
+    await hass.async_block_till_done()
+    final = await hass.config_entries.subentries.async_configure(flow["flow_id"], user_input={})
+    assert final["type"] == "abort" and final["reason"] == "source_removed"
+    assert not entry.subentries
+
+
+async def test_native_measurement_preset_requires_matching_unit(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    result = await _enter_pasted_sample(hass, parent, local_only=True)
+    configure = hass.config_entries.subentries.async_configure
+    flow = result["flow_id"]
+    await configure(flow, user_input={CONF_FIELDS: ["/temperature"]})
+    result = await configure(flow, user_input={FIELD_NAME: "Outside", FIELD_PLATFORM: "sensor"})
+    assert result["step_id"] == "configure_sensor"
+    settings = {FIELD_STORE_IN_ATTRIBUTE: False, "preset": "temperature"}
+    invalid = await configure(flow, user_input={**settings, FIELD_UNIT: "W"})
+    assert invalid["errors"]["preset"] == "invalid_preset"
+    review = await configure(flow, user_input={**settings, FIELD_UNIT: "°F"})
+    assert review["step_id"] == "confirm"
+    summary = review["description_placeholders"]["mapping_review"]
+    assert "Temperature" in summary and "°F" in summary and "/temperature" in summary
+    result = await configure(flow, user_input={})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_FIELDS][0]["preset"] == "temperature"
+
+
+async def test_native_examples_need_a_host_and_integral_timeout(hass, entry_factory):
+    """Native setup must not emit a relative URL in a ready-to-run sender."""
+    parent = entry_factory(local_only=True)
+    flow = (await _start_source_flow(hass, parent))["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    settings = {
+        CONF_SOURCE_NAME: "Room", CONF_SAMPLE_METHOD: SAMPLE_METHOD_PASTE,
+        CONF_LOCAL_ONLY: True, CONF_ENABLED: True,
+    }
+    invalid = await configure(flow, user_input={**settings, CONF_STALE_AFTER: 1.5})
+    assert invalid["errors"][CONF_STALE_AFTER] == "invalid_timeout"
+    await configure(flow, user_input={**settings, CONF_STALE_AFTER: 15})
+    await configure(flow, user_input={CONF_SAMPLE_PAYLOAD: '{"temperature": 21}'})
+    selected = await configure(flow, user_input={CONF_FIELDS: ["/temperature"]})
+    with patch(
+        "custom_components.http_data_bridge.config_flow.async_resolve_webhook_url",
+        return_value=("/api/webhook/relative", None, False),
+    ):
+        result = await _configure_normal_sensor(hass, selected, name="Temperature")
+    placeholders = result["description_placeholders"]
+    assert placeholders["webhook_url"] == "/api/webhook/relative"
+    assert "WEBHOOK_URL" in placeholders["example_note"]
+    for key in ("powershell", "curl", "php", "javascript"):
+        code = placeholders[f"{key}_example"]
+        assert "WEBHOOK_URL" in code and "/api/webhook/relative" not in code
+    hass.config_entries.subentries.async_abort(flow)

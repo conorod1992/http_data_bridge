@@ -65,7 +65,7 @@
         },
         "capture": {
           "title": "Send one test request",
-          "description": "Send a JSON POST to the temporary capture URL below, then choose **Continue**.\n\n`{capture_url}`\n\nThis temporary endpoint is only for setup and is removed when you continue or leave the flow. The source's permanent webhook URL is shown before saving."
+          "description": "Send one JSON POST to this temporary URL, then choose **Continue**.\n\n`{capture_url}`\n\nIf only a path is shown, prefix it with the Home Assistant address your sender can reach. The first valid POST supplies the sample. Another valid POST returns HTTP 409 while the URL remains registered. To replace the sample, close this flow and start again. After saving, switch to the permanent URL."
         },
         "select_fields": {
           "title": "Choose values",
@@ -90,34 +90,40 @@
           "description": "{storage_guidance}\n\nHome Assistant sensor states are limited to {state_limit} characters. With attribute storage enabled, the sensor state is the time the value was received and the complete JSON value is available in the `value` attribute.",
           "data": {
             "store_in_attribute": "Store value in an attribute",
+            "preset": "Measurement preset",
             "unit": "Unit of measurement"
           },
           "data_description": {
             "store_in_attribute": "Use this for long text, objects, arrays, or a complete JSON payload. The `value` attribute is excluded from Recorder history to avoid database growth.",
+            "preset": "Choose a preset only for numeric readings in the listed units. Enter the matching unit below. An increasing energy counter treats a decrease as a meter reset.",
             "unit": "Optional for a normal numeric sensor. Units are not available when the value is stored in an attribute because the sensor state becomes a timestamp."
           }
         },
         "confirm": {
           "title": "Review mappings and save",
-          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check which entities received values. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### curl (Bash)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
+          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check the mapping count and entity statuses. Reachability depends on your network.\n\n**Permanent webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
         },
         "confirm_existing": {
           "title": "Ready to save changes",
-          "description": "The webhook ID is unchanged. Keep the URL secret: anyone who knows it can submit values to this source.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nSave to apply these settings."
+          "description": "The webhook ID is unchanged. Anyone who knows the URL and can reach it can submit data.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nIf only a path is shown, prefix it with a reachable Home Assistant address. After saving, check the current address in **Connect your sender**."
         }
       },
       "error": {
         "invalid_json": "Enter valid JSON.",
+        "integer_out_of_range": "Quote large identifiers as JSON strings. Integers must fit in a signed or unsigned 64-bit value.",
         "payload_too_large": "The example payload is too large. The maximum size is 256 KiB.",
         "no_payload_received": "No valid payload has been captured yet. Send a JSON POST to the temporary URL, then continue.",
         "select_at_least_one": "Select at least one value.",
         "binary_requires_boolean": "Only JSON true/false values can be configured as binary sensors.",
         "empty_name": "Enter a name.",
         "attribute_required": "This example cannot fit safely in a normal Home Assistant sensor state. Keep attribute storage enabled.",
-        "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state."
+        "invalid_preset": "Choose a numeric sensor and enter one of the units shown for this preset. Energy counters must be non-negative.",
+        "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state.",
+        "invalid_timeout": "Enter a whole number of seconds from 0 to 9007199254740991."
       },
       "abort": {
         "source_changed": "This source changed in another session. Open its current configuration to review your edits.",
+        "source_removed": "This source was removed in another session. No changes were saved.",
         "reconfigure_successful": "HTTP Data Bridge source was reconfigured successfully."
       }
     }

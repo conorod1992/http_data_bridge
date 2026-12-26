@@ -23,16 +23,17 @@ async def async_setup_entry(
     """Set up binary sensors for every configured push-source subentry."""
     manager: HttpDataBridgeManager = entry.runtime_data
 
-    for runtime in manager.sources.values():
-        fields = [
-            field
-            for field in runtime.config.get(CONF_FIELDS, [])
-            if field.get(FIELD_PLATFORM) == PLATFORM_BINARY_SENSOR
-        ]
-        async_add_entities(
-            [HttpDataBridgeBinarySensor(runtime, field) for field in fields],
-            config_subentry_id=runtime.subentry.subentry_id,
-        )
+    manager.register_platform(async_add_entities, _entities)
+
+
+def _entities(runtime: HttpDataBridgeRuntime) -> list[BinarySensorEntity]:
+    """Build binary sensors for one source."""
+    entities: list[BinarySensorEntity] = [
+        HttpDataBridgeBinarySensor(runtime, field)
+        for field in runtime.config.get(CONF_FIELDS, [])
+        if field.get(FIELD_PLATFORM) == PLATFORM_BINARY_SENSOR
+    ]
+    return entities
 
 
 class HttpDataBridgeBinarySensor(HttpDataBridgeEntity, BinarySensorEntity):
