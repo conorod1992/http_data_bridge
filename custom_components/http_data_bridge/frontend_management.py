@@ -57,7 +57,7 @@ from .helpers import (
     pointer_to_label,
     sample_display,
     source_revision,
-    suggested_name,
+    suggested_names,
 )
 from .presets import apply_preset
 from .webhooks import (
@@ -158,7 +158,9 @@ def _requires_attribute_storage(value: JsonValue) -> bool:
 def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
     """Serialize sample-node metadata without duplicating large container values."""
     nodes: list[dict[str, Any]] = []
-    for path, value in iter_json_nodes(sample):
+    fields = dict(iter_json_nodes(sample))
+    names = suggested_names(fields)
+    for path, value in fields.items():
         is_boolean = isinstance(value, bool)
         is_number = isinstance(value, (int, float)) and not is_boolean
         nodes.append(
@@ -166,7 +168,8 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 "path": path,
                 "label": pointer_to_label(path),
                 "preview": sample_display(value),
-                "suggested_name": "Value" if path == "" and not isinstance(value, (dict, list)) else suggested_name(path),
+                "suggested_name": names[path],
+                **({"truncated": True} if isinstance(value, str) and len(value) > 80 else {}),
                 "kind": json_kind(value),
                 "is_boolean": is_boolean,
                 "is_number": is_number,
@@ -538,6 +541,33 @@ async def websocket_capture_status(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/source/draft/value",
+        vol.Required("draft_id"): str,
+        vol.Required("path"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_draft_value(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Expand one text preview on demand, while the example still exists."""
+    draft = _drafts(hass).get(msg["draft_id"])
+    if draft is None or not draft.sample_available:
+        connection.send_error(msg["id"], "not_found", "Example expired")
+        return
+    try:
+        value = get_by_pointer(draft.sample, msg["path"])
+    except KeyError:
+        value = None
+    if not isinstance(value, str):
+        connection.send_error(msg["id"], "not_found", "Text field not found")
+        return
+    connection.send_result(msg["id"], {"value": value})
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/source/draft/renew",
         vol.Required("draft_id"): str,
     }
@@ -862,6 +892,7 @@ def async_register_management_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_capture_start)
     websocket_api.async_register_command(hass, websocket_capture_status)
     websocket_api.async_register_command(hass, websocket_draft_renew)
+    websocket_api.async_register_command(hass, websocket_draft_value)
     websocket_api.async_register_command(hass, websocket_draft_cancel)
     websocket_api.async_register_command(hass, websocket_source_save)
     websocket_api.async_register_command(hass, websocket_source_delete)

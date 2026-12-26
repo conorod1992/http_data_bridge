@@ -33,5 +33,31 @@ export function panelStyles() {
     .container-title{gap:10px;overflow-wrap:anywhere}.container-title:focus-visible{outline-offset:0}
     .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
     @media(max-width:700px){.modal{max-height:calc(100dvh - 16px)}.modal-head,.modal-footer{padding:12px 14px}.modal-head h2{font-size:1.35rem}.review-list li{grid-template-columns:4em minmax(0,1fr)}.mapping-list .row{align-items:flex-start}}
+    .page-title,.draft-status{display:flex;align-items:center;gap:10px;min-width:0}
+    .draft-status{flex-wrap:wrap;margin-bottom:12px}
+    .draft-status small{flex:1 1 11rem}
+    ha-menu-button:not(:defined){display:none}
+    .entity-link{display:block;color:var(--primary-color);font:inherit;background:transparent;border:0;text-decoration:underline;padding:4px 0;white-space:normal;text-align:start}
+    .leaf-select span,.container-title span,.mapping-editor>*,.tree,.form,.form>*,.sender-example,.modal-body label,.modal-head>div,.card-title>div{min-width:0;overflow-wrap:anywhere}
+    .leaf-select span{flex:1;grid-template-columns:minmax(0,1fr)}
+    .leaf-select small,.technical code,.entity-link,.card td,.preview-result li,.modal-body li,.modal-body code{overflow-wrap:anywhere;white-space:normal}
+    .leaf-select input{flex-shrink:0}
+    .leaf-node>button{margin:0 12px 12px}
+    .draft-status button{font-size:.875rem;padding:6px 10px}
+    .modal-body textarea[data-key="preview"]{display:block;width:100%;margin:8px 0;font:inherit;font-family:monospace}
+    .modal-body [data-preview-result] li{margin:8px 0}
+    [data-preview-result] small{display:block}
+    .modal-body li,.sender-example pre,.card-title h2,.card .warning{overflow-wrap:anywhere}
+    .capture-actions{flex-wrap:wrap}
+    @media(max-width:870px){
+      ha-menu-button:not(:defined){display:block}
+      .page-title h1{font-size:1.55rem}
+      .depth-5>.children{padding-inline:0}
+      .container-head{flex-wrap:wrap}
+      .container-title{min-width:0;flex-basis:100%}
+      .tree-node,.children,.mapping-step,.mapping-intro,.tree,.container-head,.leaf-node{min-width:0;max-width:100%}
+      .sender-example,.form,.mapping-step,.builder-content{grid-template-columns:minmax(0,1fr)}
+      .sender-example pre{white-space:pre-wrap}
+    }
   </style>`;
 }

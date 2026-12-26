@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from hashlib import sha256
 import json
@@ -209,6 +210,8 @@ def pointer_to_label(pointer: str) -> str:
     for part in parts:
         if part.isdigit():
             label += f"[{part}]"
+        elif not part or any(character in part for character in ".[]"):
+            label += f"[{json.dumps(part, ensure_ascii=False)}]"
         else:
             label = f"{label}.{part}" if label else part
     return label
@@ -216,13 +219,33 @@ def pointer_to_label(pointer: str) -> str:
 
 def suggested_name(pointer: str) -> str:
     """Create a human-friendly default name from a pointer."""
-    label = pointer_to_label(pointer)
-    if label == "$":
+    if not pointer:
         return "Payload"
-    leaf = label.rsplit(".", 1)[-1]
-    if "[" in leaf and leaf.endswith("]"):
-        leaf = leaf.split("[", 1)[0] or "Value"
+    leaf = _unescape_pointer_part(pointer.rsplit("/", 1)[-1])
     return leaf.replace("_", " ").replace("-", " ").strip().title() or "Value"
+
+
+def suggested_names(fields: Mapping[str, JsonValue]) -> dict[str, str]:
+    """Disambiguate repeated leaves with the nearest useful parent or array item."""
+    def label(path: str) -> str:
+        parent, _, part = path.rpartition("/")
+        if path and isinstance(fields.get(parent), list):
+            return f"Item {int(part) + 1}"
+        if not path and not isinstance(fields.get(""), (dict, list)):
+            return "Value"
+        return suggested_name(path)
+
+    names = {path: label(path) for path in fields}
+    parents = {path: path.rpartition("/")[0] for path in names}
+    while True:
+        counts = Counter(names.values())
+        pending = [path for path, name in names.items() if counts[name] > 1 and parents[path]]
+        if not pending:
+            return names
+        for path in pending:
+            parent = parents[path]
+            names[path] = f"{label(parent)} {names[path]}"
+            parents[path] = parent.rpartition("/")[0]
 
 
 def sample_display(value: JsonValue, *, limit: int = 80) -> str:

@@ -934,3 +934,30 @@ async def test_measurement_presets_reject_unsupported_combinations(
         assert result["error"]["code"] == "invalid_mapping"
     assert len(entry.subentries) == 1
     await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft})
+
+
+async def test_contextual_names_and_on_demand_draft_text(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    message = "café" * 70
+    prepared = await _ws_call(ws, {
+        "type": f"{DOMAIN}/source/prepare_sample",
+        "sample_payload": json.dumps({
+            "a.b": 1, "a": {"b": 2}, "notes": message,
+            "rooms": [{"temperature": 16}, {"temperature": 17}],
+        }),
+    })
+    draft = prepared["result"]
+    by_path = {node["path"]: node for node in draft["nodes"]}
+    assert by_path["/a.b"]["label"] != by_path["/a/b"]["label"]
+    assert by_path["/rooms/0/temperature"]["suggested_name"] == "Item 1 Temperature"
+    assert by_path["/rooms/1/temperature"]["suggested_name"] == "Item 2 Temperature"
+    assert by_path["/notes"]["truncated"] and len(by_path["/notes"]["preview"]) == 80
+    assert message not in str(draft)
+    request = {
+        "type": f"{DOMAIN}/source/draft/value", "draft_id": draft["draft_id"], "path": "/notes",
+    }
+    assert (await _ws_call(ws, request))["result"]["value"] == message
+    await _ws_call(ws, {"type": f"{DOMAIN}/source/draft/cancel", "draft_id": draft["draft_id"]})
+    assert (await _ws_call(ws, request))["error"]["code"] == "not_found"

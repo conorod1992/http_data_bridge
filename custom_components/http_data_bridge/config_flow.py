@@ -64,7 +64,7 @@ from .helpers import (
     pointer_to_label,
     sample_display,
     source_revision,
-    suggested_name,
+    suggested_names,
 )
 from .presets import PRESETS, apply_preset
 from .senders import sender_examples
@@ -219,6 +219,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         self._sample_payload: JsonValue = None
         self._sample_available = False
         self._sample_fields: dict[str, JsonValue] = {}
+        self._sample_names: dict[str, str] = {}
         self._selected_paths: list[str] = []
         self._field_configs: list[dict[str, Any]] = []
         self._field_index = 0
@@ -462,7 +463,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
     @staticmethod
     def _sample_label(path: str, value: JsonValue) -> str:
-        return "Value" if path == "" and not isinstance(value, (dict, list)) else pointer_to_label(path)
+        if not path:
+            return "$" if isinstance(value, (dict, list)) else "Value"
+        return f"{pointer_to_label(path)} ({path})"
 
     def _existing_fields(self) -> list[dict[str, Any]]:
         if self._reconfiguring:
@@ -475,7 +478,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Configure name and entity type for one selected JSON value."""
         path = self._selected_paths[self._field_index]
         sample = self._sample_fields[path]
-        default_name = "Value" if self._sample_label(path, sample) == "Value" else suggested_name(path)
+        default_name = self._sample_names[path]
         is_boolean = isinstance(sample, bool)
         default_platform = PLATFORM_BINARY_SENSOR if is_boolean else PLATFORM_SENSOR
         errors: dict[str, str] = {}
@@ -724,6 +727,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Store one setup-only sample in flow memory."""
         self._sample_payload = sample
         self._sample_fields = sample_fields
+        self._sample_names = suggested_names(sample_fields)
         self._sample_available = True
 
     async def _ensure_capture_endpoint(self) -> str:

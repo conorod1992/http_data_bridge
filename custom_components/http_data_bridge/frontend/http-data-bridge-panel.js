@@ -1,5 +1,7 @@
-import { changeBuilderMode, newBuilder, newEditor } from "./editor.js";
+import { acceptSample, backStep, changeBuilderMode, draftTimeLeft, exampleProblem, newBuilder, newEditor, typeChanged } from "./editor.js";
 import { builderPayload, senderCode } from "./senders.js";
+import { escapeHtml, MappingView } from "./mapping-view.js";
+import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
 import { panelStyles } from "./styles.js";
 import { bridgeRequest, endpointUrl } from "./transport.js";
 
@@ -41,7 +43,20 @@ class HttpDataBridgePanel extends HTMLElement {
 
   set hass(value) {
     this._hass = value;
+    this._setMenuContext();
     if (!this._data && !this._loading) void this._load();
+  }
+
+  set narrow(value) {
+    this._narrow = value;
+    this._setMenuContext();
+  }
+
+  _setMenuContext() {
+    const menu = this.shadowRoot?.querySelector?.("ha-menu-button");
+    if (!menu || !this._hass) return;
+    menu.hass = this._hass;
+    menu.narrow = this._narrow ?? globalThis.matchMedia?.("(max-width: 870px)")?.matches;
   }
 
   set panel(value) {
@@ -52,7 +67,10 @@ class HttpDataBridgePanel extends HTMLElement {
     globalThis.addEventListener("http-data-bridge-updated", this._showUpdate);
     this._render();
     this._timer ??= setInterval(() => {
-      if (document.visibilityState === "visible") void this._load(true);
+      if (document.visibilityState === "visible") {
+        this._updateDraftTime();
+        void this._load(true);
+      }
     }, 4000);
   }
 
@@ -63,7 +81,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._stopCapture();
     for (const timer of this._feedbackTimers.values()) clearTimeout(timer);
     this._feedbackTimers.clear();
-    if (this._editor?.draftId) void this._cancelDraft(this._editor.draftId);
+    if (this._editor) void this._closeEditor();
   }
 
   async _ws(type, data = {}) {
@@ -148,6 +166,7 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
 
+    this._recordDraftActivity();
     const builder = this._activeBuilder(target);
     const rowIndex = target.dataset.builderIndex;
     const builderField = target.dataset.builderField;
@@ -169,6 +188,12 @@ class HttpDataBridgePanel extends HTMLElement {
     if (key === "name") this._editor.name = target.value;
     if (key === "stale") this._editor.staleDuration = target.value;
     if (key === "sample") this._editor.sample = target.value;
+    if (key === "search") {
+      this._editor.search = target.value;
+      this._editor.visibleCounts.delete("search");
+      this._render();
+      this.shadowRoot.querySelector(".modal-body").scrollTop = 0;
+    }
 
     const path = target.dataset.path;
     const field = target.dataset.field;
@@ -222,7 +247,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const path = target.dataset.path;
     const field = target.dataset.field;
     if (path === undefined || !field) return;
-    const node = this._editor.nodes.find((item) => item.path === path);
+    const node = this._nodeMap().get(path);
 
     if (field === "selected" && target instanceof HTMLInputElement) {
       if (target.checked && !this._editor.mappings.has(path)) {
@@ -316,6 +341,12 @@ class HttpDataBridgePanel extends HTMLElement {
 
     if (action === "reload-panel") return void location.reload();
     if (action === "refresh") return void await this._load();
+    if (action === "entity-info" || action === "menu") {
+      this.dispatchEvent(new CustomEvent(action === "menu" ? "hass-toggle-menu" : "hass-more-info", {
+        bubbles: true, composed: true, detail: action === "menu" ? {} : { entityId: id },
+      }));
+      return;
+    }
     if (action === "settings") {
       history.pushState(null, "", "/config/integrations/integration/http_data_bridge");
       dispatchEvent(new Event("location-changed"));
@@ -358,7 +389,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (action === "delete-go") return void await this._deleteSource();
     if (action === "copy") {
-      if (!this._source(id)?.endpoint_ready) return;
+      if (this._senderBlocked() || !this._source(id)?.endpoint_ready) return;
       return void await this._copy(
         this._senderUrl(this._source(id)),
         `source-copy:${id}`,
@@ -368,6 +399,31 @@ class HttpDataBridgePanel extends HTMLElement {
       const source = this._source(id);
       if (!source) return;
       this._openSender(source);
+      this._render();
+      return;
+    }
+    if (action === "sender-review") {
+      const current = this._source(this._sender.sourceId);
+      if (!current || this._refreshError) return;
+      const { builder, previousJson, realValues } = this._sender;
+      this._openSender(current);
+      this._sender.builder.tab = builder.tab;
+      this._sender.previousJson = builder.manualJson || realValues ? builder.json : previousJson;
+      this._previousSenderTab = null;
+      this._render();
+      return;
+    }
+    if (action === "sender-copy-draft") {
+      return void await this._copy(this._sender.builder.json, "sender-draft", "Copied");
+    }
+    if (action === "sender-restore") {
+      const { builder, previousJson } = this._sender;
+      if (previousJson == null) return;
+      this._sender.previousJson = builder.json;
+      builder.json = previousJson;
+      builder.manualJson = true;
+      this._previousSenderTab = null;
+      this._builderEdited(builder);
       this._render();
       return;
     }
@@ -383,6 +439,13 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "editor-cancel") return void await this._closeEditor();
+    if (action === "renew-draft") return void await this._renewDraft();
+    if (action === "replace-sample") return void await this._replaceSample();
+    if (action === "resume-mappings") {
+      this._editor.step = "mappings";
+      this._render();
+      return;
+    }
     if (action === "back") return void await this._back();
     if (action === "review-latest") return void await this._reviewLatest();
     if (action === "discover") {
@@ -400,6 +463,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (action === "next") return void await this._next();
     if (action === "analyze") return void await this._prepareSample();
     if (action === "capture-copy") {
+      if (this._editor?.captureExpired || !this._editor?.captureUrl) return;
       return void await this._copy(this._editor?.captureUrl || "", "capture-copy");
     }
     if (action === "capture-check") return void await this._pollCapture(true);
@@ -422,7 +486,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (action === "select-whole") {
       const path = button.dataset.path ?? "";
-      const node = this._editor?.nodes.find((item) => item.path === path);
+      const node = this._nodeMap().get(path);
       if (!node) return;
       if (this._editor.mappings.has(path)) {
         this._editor.mappings.delete(path);
@@ -438,6 +502,12 @@ class HttpDataBridgePanel extends HTMLElement {
       this._render();
       return;
     }
+    if (action === "show-more") {
+      showMore(this._editor, button.dataset.path);
+      this._render();
+      return;
+    }
+    if (action === "expand-value") return void await this._expandPreview(button.dataset.path);
     if (action === "technical") {
       this._technical = !this._technical;
       this._render();
@@ -496,6 +566,7 @@ class HttpDataBridgePanel extends HTMLElement {
       return void await this._prepareSample(parsed.json);
     }
     if ((action === "builder-copy" || action === "builder-copy-url") && builder) {
+      if (this._sender && this._senderBlocked()) return;
       const source = this._sender && this._source(this._sender.sourceId);
       const withUrl = action === "builder-copy-url";
       const activeUrl = this._sender
@@ -548,32 +619,21 @@ class HttpDataBridgePanel extends HTMLElement {
 
   async _back() {
     const editor = this._editor;
-    if (editor.step === "review") {
-      editor.step = editor.reviewBack;
-    } else if (editor.step === "mappings") {
-      if (editor.method === "live") return void await this._startCapture();
-      editor.step = editor.method === "paste" ? "sample" : "build";
-    } else {
-      await this._cancelCurrentDraft();
-      editor.step = editor.step === "discover" ? "entities" : editor.mode === "edit" ? "discover" : "settings";
-    }
+    if (editor.step === "capture") await this._cancelCapture();
+    // Discovery is a retained draft. Back changes only the visible step, so
+    // pending additions and type edits always travel with their sample.
+    editor.step = backStep(editor);
     this._error = "";
     this._render();
   }
 
   async _prepareSample(sample = this._editor.sample) {
+    const editor = this._editor;
     this._busy = true;
     this._render();
     try {
-      const result = await this._ws("source/prepare_sample", {
-        sample_payload: sample,
-      });
-      await this._cancelCurrentDraft();
-      this._editor.draftId = result.draft_id;
-      this._editor.nodes = result.nodes;
-      this._primeMappings();
-      this._editor.step = "mappings";
-      this._error = "";
+      const result = await this._ws("source/prepare_sample", { sample_payload: sample });
+      this._acceptSample(editor, result);
     } catch (error) {
       this._error = this._err(error);
     } finally {
@@ -582,23 +642,38 @@ class HttpDataBridgePanel extends HTMLElement {
     }
   }
 
+  _acceptSample(editor, result) {
+    if (this._editor !== editor) {
+      void this._cancelDraft(result.draft_id);
+      return;
+    }
+    const previous = editor.draftId;
+    this._stopCapture();
+    editor.captureId = null;
+    acceptSample(editor, result);
+    Object.assign(editor.builder, { url: "", capture: false, generatedJson: null });
+    this._primeMappings();
+    this._error = "";
+    if (previous && previous !== editor.draftId) void this._cancelDraft(previous);
+  }
+
   async _startCapture() {
+    const editor = this._editor;
     this._busy = true;
     this._render();
     try {
-      await this._cancelCurrentDraft();
+      await this._cancelCapture();
       const result = await this._ws("source/capture/start", {
-        source_name: this._editor.name,
-        local_only: !!this._editor.localOnly,
+        source_name: editor.name, local_only: !!editor.localOnly,
       });
-      this._editor.draftId = result.draft_id;
-      this._editor.captureUrl = endpointUrl(result.capture_url);
-      this._editor.captureKind = result.endpoint_kind;
-      this._editor.captureRejection = "";
-      this._editor.captureExpired = false;
-      this._editor.builder.url = this._editor.captureUrl;
-      this._editor.builder.capture = true;
-      this._editor.step = "capture";
+      if (this._editor !== editor) return void await this._cancelDraft(result.draft_id);
+      Object.assign(editor, {
+        captureId: result.draft_id, captureExpiresAt: result.expires_at,
+        captureUrl: endpointUrl(result.capture_url), captureKind: result.endpoint_kind,
+        captureRejection: "", captureExpired: false, retryDelay: 1800, step: "capture",
+      });
+      editor.builder.url = editor.captureUrl;
+      editor.builder.capture = true;
       this._error = "";
       this._startCapturePoll();
     } catch (error) {
@@ -611,47 +686,62 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _startCapturePoll() {
     this._stopCapture();
-    this._captureTimer = setInterval(() => void this._pollCapture(), 1800);
+    this._captureTimer = setTimeout(() => void this._pollCapture(), this._editor.retryDelay);
   }
 
   _stopCapture() {
-    if (this._captureTimer) {
-      clearInterval(this._captureTimer);
-      this._captureTimer = null;
-    }
+    clearTimeout(this._captureTimer);
+    this._captureTimer = null;
+  }
+
+  async _cancelCapture() {
+    this._stopCapture();
+    const editor = this._editor;
+    if (!editor?.captureId) return;
+    const id = editor.captureId;
+    editor.captureId = null;
+    editor.captureUrl = null;
+    editor.builder.url = "";
+    editor.builder.capture = false;
+    await this._cancelDraft(id);
   }
 
   async _pollCapture(manual = false) {
     const editor = this._editor;
-    const draftId = editor?.draftId;
-    if (editor?.step !== "capture" || !draftId || this._busy) return;
+    const draftId = editor?.captureId;
+    if (editor?.step !== "capture" || !draftId || editor.polling === draftId || this._busy) return;
+    editor.polling = draftId;
+    this._stopCapture();
     if (manual) this._flash("capture-check", "Checking…", 5000);
     try {
-      const result = await this._ws("source/capture/status", {
-        draft_id: draftId,
-      });
-      if (this._editor !== editor || editor.draftId !== draftId) return;
+      const result = await this._ws("source/capture/status", { draft_id: draftId });
+      if (this._editor !== editor || editor.captureId !== draftId) return;
+      editor.retryDelay = 1800;
       if (result.captured) {
-        this._stopCapture();
         this._feedback.delete("capture-check");
-        this._editor.nodes = result.nodes;
-        this._primeMappings();
-        this._editor.step = "mappings";
-        this._error = "";
+        this._acceptSample(editor, { ...result, draft_id: draftId });
         this._render();
       } else {
         editor.captureRejection = result.rejection;
+        editor.captureExpiresAt = result.expires_at;
         if (manual) this._flash("capture-check", result.rejection ? "Request rejected" : "Still waiting");
+        if (this._error) {
+          this._error = "";
+          this._render();
+        }
         const status = this.shadowRoot.querySelector("[data-capture-status]");
         if (status) this._replaceRegion(status, this._captureStatus());
       }
     } catch (error) {
-      if (this._editor !== editor || editor.draftId !== draftId) return;
-      this._stopCapture();
+      if (this._editor !== editor || editor.captureId !== draftId) return;
       this._feedback.delete("capture-check");
       editor.captureExpired = error?.code === "not_found";
-      this._error = this._err(error);
+      editor.retryDelay = Math.min(15000, editor.retryDelay * 2);
+      this._error = editor.captureExpired ? this._err(error) : `Connection interrupted. Retrying automatically. ${this._err(error)}`;
       this._render();
+    } finally {
+      if (editor.polling === draftId) editor.polling = null;
+      if (this._editor === editor && editor.captureId === draftId && !editor.captureExpired) this._startCapturePoll();
     }
   }
 
@@ -659,30 +749,18 @@ class HttpDataBridgePanel extends HTMLElement {
     for (const path of this._editor.mappings.keys()) this._expandAncestors(path);
   }
 
-  _typeChanged(mapping, old) {
-    return mapping.platform !== old.platform || mapping.store_in_attribute !== old.store_in_attribute;
-  }
-
-  _exampleProblem(mapping, node) {
-    if (!node) return "Missing from this example";
-    if (mapping.platform === "binary_sensor" && !node.is_boolean) return "Incompatible example. This entity needs true or false.";
-    if (node.requires_attribute && !mapping.store_in_attribute) return "Incompatible example. This value needs attribute storage.";
-    if (mapping.unit && !node.is_number) return "Incompatible example. A sensor with a unit needs a number.";
-    if (mapping.exampleKind && mapping.exampleKind !== node.kind) return `Example type changed to ${this._technicalType(node)}.`;
-    return "";
-  }
-
   _mappingError() {
+    if (this._editor.expired) return "The example expired. Replace the sample to keep your selections and continue.";
     if (this._editor.mode === "add" && !this._editor.mappings.size) return "Choose at least one value to add to Home Assistant.";
     for (const mapping of this._editor.mappings.values()) {
       if (!mapping.name.trim()) return "Every selected value needs an entity name.";
       if (mapping.preset && !this._data?.presets?.[mapping.preset]?.units.includes(mapping.unit)) {
         return `Choose an appropriate unit for ${mapping.name}.`;
       }
-      const node = this._editor.nodes.find((item) => item.path === mapping.path);
+      const node = this._nodeMap().get(mapping.path);
       const old = this._editor.existing.find((field) => field.path === mapping.path);
-      if (!old || this._typeChanged(mapping, old)) {
-        const problem = this._exampleProblem({ ...mapping, exampleKind: null }, node);
+      if (!old || typeChanged(mapping, old)) {
+        const problem = exampleProblem({ ...mapping, exampleKind: null }, node);
         if (problem) return `${mapping.name} · ${problem}`;
       }
     }
@@ -693,7 +771,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._busy) return;
     const editor = this._editor;
     const settingsOnly = editor.step === "settings";
-    const useDraft = editor.reviewBack === "mappings";
+    const useDraft = !settingsOnly && (editor.reviewBack === "mappings" || !!editor.draftId);
     const error = this._validateSettings() || (!settingsOnly && this._mappingError());
     if (error) {
       this._error = error === editor.durationError && settingsOnly ? "" : error;
@@ -761,6 +839,7 @@ class HttpDataBridgePanel extends HTMLElement {
       this._error = this._err(error);
       if (error?.code === "source_changed") editor.revisionConflict = true;
       if (error?.code === "sample_required" && useDraft) {
+        editor.expired = true;
         editor.step = "mappings";
       }
     } finally {
@@ -798,7 +877,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _sameMapping(a, b) {
     if (!a || !b) return a === b;
-    return a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !this._typeChanged(a, b);
+    return a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !typeChanged(a, b);
   }
 
   _restorePendingEdits(editor, source) {
@@ -875,26 +954,88 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   async _closeEditor() {
-    await this._cancelCurrentDraft();
+    const editor = this._editor;
+    this._stopCapture();
     this._editor = null;
+    this._error = "";
+    this._render();
+    await Promise.all([editor?.draftId, editor?.captureId].filter(Boolean).map((id) => this._cancelDraft(id)));
+  }
+
+  _replaceSample() {
+    const editor = this._editor;
+    if (editor.method === "live") return this._startCapture();
+    editor.step = editor.method === "paste" ? "sample" : "build";
     this._error = "";
     this._render();
   }
 
-  async _cancelCurrentDraft() {
-    this._stopCapture();
-    const id = this._editor?.draftId;
-    if (id) {
-      this._editor.draftId = null;
-      try {
-        await this._cancelDraft(id);
-      } catch (_error) {
-      }
+  _recordDraftActivity() {
+    const editor = this._editor;
+    if (!editor?.draftId || editor.expired || editor.renewing || !editor.expiresAt) return;
+    if (draftTimeLeft(editor.expiresAt) < 300 && Date.now() >= (editor.retryRenewalAt || 0)) {
+      void this._renewDraft();
     }
   }
 
+  async _renewDraft() {
+    const editor = this._editor;
+    const id = editor?.draftId;
+    if (!id || editor.renewing) return;
+    editor.renewing = true;
+    try {
+      const result = await this._ws("source/draft/renew", { draft_id: id });
+      if (this._editor !== editor || editor.draftId !== id) return;
+      editor.expiresAt = result.expires_at;
+      editor.expired = false;
+      editor.renewError = "";
+      this._updateDraftTime();
+    } catch (error) {
+      if (this._editor !== editor || editor.draftId !== id) return;
+      editor.retryRenewalAt = Date.now() + 30000;
+      editor.expired = error?.code === "not_found";
+      editor.renewError = "Could not extend the session. Try again.";
+      this._render();
+    } finally {
+      editor.renewing = false;
+    }
+  }
+
+  _draftStatus() {
+    const editor = this._editor;
+    const capture = editor.step === "capture";
+    const remaining = draftTimeLeft(capture ? editor.captureExpiresAt : editor.expiresAt);
+    if (capture) return remaining ? `<small>Setup URL expires in ${Math.ceil(remaining / 60)} min</small>` : "";
+    if (!editor.draftId || !["mappings", "review", "entities"].includes(editor.step)) return "";
+    const expired = editor.expired || remaining === 0;
+    return `<div class="draft-status">
+      <small>${expired ? "Example expired. Your selections are still here." : `Example expires in ${Math.ceil(remaining / 60)} min. ${editor.renewError || ""}`}</small>
+      ${expired ? "" : '<button data-action="renew-draft">Keep editing</button>'}
+      <button data-action="replace-sample">Replace sample</button>
+    </div>`;
+  }
+
+  _updateDraftTime() {
+    const editor = this._editor;
+    if (!editor) return;
+    const capture = editor.step === "capture";
+    if (capture && !editor.captureExpired && draftTimeLeft(editor.captureExpiresAt) === 0) {
+      // Check with the server once more. A successful capture renews the TTL.
+      void this._pollCapture();
+    } else if (!capture && !editor.expired && draftTimeLeft(editor.expiresAt) === 0) {
+      editor.expired = true;
+      this._render();
+    }
+    const status = this.shadowRoot.querySelector("[data-draft-status]");
+    if (status) this._replaceRegion(status, this._draftStatus());
+  }
+
   async _cancelDraft(id) {
-    return this._ws("source/draft/cancel", { draft_id: id });
+    try {
+      await this._ws("source/draft/cancel", { draft_id: id });
+    } catch {
+      // The server also expires abandoned sessions after 15 minutes.
+    }
   }
 
   async _viewValue(source, path) {
@@ -952,90 +1093,21 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _nodeMap() {
-    return new Map((this._editor?.nodes || []).map((node) => [node.path, node]));
-  }
-
-  _parentPath(path) {
-    if (!path) return null;
-    const index = path.lastIndexOf("/");
-    return index <= 0 ? "" : path.slice(0, index);
-  }
-
-  _children(path) {
-    return (this._editor?.nodes || []).filter(
-      (node) => node.path !== "" && this._parentPath(node.path) === path,
-    );
-  }
-
-  _decodePointerSegment(segment) {
-    return segment.replaceAll("~1", "/").replaceAll("~0", "~");
-  }
-
-  _friendlyKey(value) {
-    const spaced = String(value).replace(/[_-]+/g, " ").trim();
-    if (!spaced) return "Value";
-    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-  }
-
-  _friendlyName(node) {
-    if (!node) return "Value";
-    if (node.path === "") return this._structured(node) ? "Entire request" : "Value";
-    const rawSegment = node.path.slice(node.path.lastIndexOf("/") + 1);
-    const segment = this._decodePointerSegment(rawSegment);
-    const parent = this._nodeMap().get(this._parentPath(node.path));
-    if (parent?.kind === "array" && /^\d+$/.test(segment)) {
-      return `Item ${Number(segment) + 1}`;
-    }
-    return this._friendlyKey(segment);
-  }
-
-  _friendlyPreview(node) {
-    if (!node) return "";
-    if (node.kind === "object") {
-      const count = this._children(node.path).length;
-      return `Group containing ${count} ${count === 1 ? "value" : "values"}`;
-    }
-    if (node.kind === "array") {
-      const count = this._children(node.path).length;
-      return `List containing ${count} ${count === 1 ? "item" : "items"}`;
-    }
-    if (node.kind === "boolean") return node.preview === "true" ? "Yes" : "No";
-    if (node.kind === "null") return "Empty value";
-    return node.preview;
-  }
-
-  _technicalType(node) {
-    return ({
-      object: "JSON object",
-      array: "JSON array",
-      boolean: "Boolean",
-      number: "Number",
-      string: "Text",
-      null: "Null",
-    })[node?.kind] || node?.kind || "Value";
+    return treeIndex(this._editor.nodes).byPath;
   }
 
   _expandAncestors(path) {
-    let parent = this._parentPath(path);
+    let parent = parentPath(path);
     while (parent !== null) {
       if (parent !== "") this._expanded.add(parent);
-      parent = this._parentPath(parent);
+      parent = parentPath(parent);
     }
-  }
-
-  _esc(value) {
-    return String(value ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#039;");
   }
 
   _time(value) {
     if (!value) return "Never";
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? this._esc(value) : this._esc(date.toLocaleString());
+    return Number.isNaN(date.getTime()) ? escapeHtml(value) : escapeHtml(date.toLocaleString());
   }
 
   _elapsed(value) {
@@ -1081,15 +1153,15 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     const request = source.last_request;
     if (!request) {
-      return `<div class="observation"><b>${source.last_received ? "Waiting for a new request" : "No request received"}</b><small>${source.last_received ? "Send another request to see which entities receive values." : "Send a POST from your app to test this endpoint."}</small></div>`;
+      return `<div class="observation"><b>${source.last_received ? "Waiting for a new request" : "No request received"}</b><small>${source.last_received ? "The last snapshot was restored. The next POST will show new per-mapping results." : "Send a POST from your app to test this endpoint."}</small></div>`;
     }
-    const time = this._esc(new Date(request.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    const time = escapeHtml(new Date(request.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
     if (request.result === "rejected") {
       return `<div class="observation problem"><b>Request received but rejected</b><small>Received at ${time} · ${this._rejection(request.reason)}</small></div>`;
     }
     const problems = showEntities ? source.fields.flatMap((field, index) => {
       const reason = request.unmatched?.[index];
-      return reason ? [`<li><b>${this._esc(field.name)}</b> · ${this._unmatched(reason)}</li>`] : [];
+      return reason ? [`<li><b>${escapeHtml(field.name)}</b> · ${this._unmatched(reason)}</li>`] : [];
     }) : [];
     return `<div class="observation ${request.result === "partial" ? "problem" : "received"}">
       <b>${request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
@@ -1114,15 +1186,15 @@ class HttpDataBridgePanel extends HTMLElement {
         const current = !field.available
           ? `<span class="muted">${field.disabled ? "Disabled in Home Assistant" : "Unavailable"}</span>`
           : field.attribute_backed
-            ? `<button data-action="view" data-id="${this._esc(source.source_id)}" data-path="${this._esc(field.path)}">View value</button>`
-            : this._esc(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
+            ? `<button data-action="view" data-id="${escapeHtml(source.source_id)}" data-path="${escapeHtml(field.path)}">View value</button>`
+            : escapeHtml(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
         const type = field.attribute_backed
           ? "Sensor · value stored in attribute"
           : field.platform === "binary_sensor"
             ? "Binary sensor"
-            : `Sensor${field.unit ? ` · ${this._esc(field.unit)}` : ""}`;
+            : `Sensor${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}`;
         return `<tr>
-          <td><b>${this._esc(field.name)}</b><small>${this._esc(field.path || "Entire request")}</small>${field.entity_id ? `<small>${this._esc(field.entity_id)}</small>` : ""}</td>
+          <td><b>${escapeHtml(field.name)}</b><small>${escapeHtml(field.path || "Entire request")}</small>${field.entity_id ? `<small>${field.disabled ? escapeHtml(field.entity_id) : `<button class="entity-link" data-action="entity-info" data-id="${escapeHtml(field.entity_id)}">${escapeHtml(field.entity_id)}</button>`}</small>` : ""}</td>
           <td>${type}</td>
           <td>${current}${source.last_request?.unmatched?.[index] ? `<small>${this._unmatched(source.last_request.unmatched[index])}</small>` : ""}</td>
         </tr>`;
@@ -1131,26 +1203,26 @@ class HttpDataBridgePanel extends HTMLElement {
     return `<section class="card">
       <div class="row card-title">
         <div>
-          <h2>${this._esc(source.name)}</h2>
+          <h2>${escapeHtml(source.name)}</h2>
           <small>${this._endpointLabel(this._endpointKind(source))}</small>
         </div>
         <div class="actions">
-          <span class="status ${this._esc(source.status)}">${this._esc(this._status(source.status))}</span>
-          <button data-action="entities" data-id="${this._esc(source.source_id)}">Edit entities</button>
-          <button data-action="edit" data-id="${this._esc(source.source_id)}">Source settings</button>
-          <button class="dangerText" data-action="delete" data-id="${this._esc(source.source_id)}">Delete</button>
+          <span class="status ${escapeHtml(source.status)}">${escapeHtml(this._status(source.status))}</span>
+          <button data-action="entities" data-id="${escapeHtml(source.source_id)}">Edit entities</button>
+          <button data-action="edit" data-id="${escapeHtml(source.source_id)}">Source settings</button>
+          <button class="dangerText" data-action="delete" data-id="${escapeHtml(source.source_id)}">Delete</button>
         </div>
       </div>
       <div class="stats">
-        <div><small>Last update</small><b title="${this._time(source.last_received)}">${source.last_received ? this._esc(this._elapsed(source.last_received)) : "Never"}</b></div>
+        <div><small>Last update</small><b title="${this._time(source.last_received)}">${source.last_received ? escapeHtml(this._elapsed(source.last_received)) : "Never"}</b></div>
         <div><small>Mark unavailable after</small><b>${source.stale_after ? `${source.stale_after} seconds` : "Never"}</b></div>
         <div><small>Home Assistant entities</small><b>${source.fields.length}</b></div>
       </div>
       ${this._observation(source)}
       ${source.cloud_fallback ? '<p class="warning">Cloud is unavailable. The displayed Home Assistant URL must be reachable from the sender. Cloud will retry automatically.</p>' : ""}
       <div class="row secondary-row">
-        <button data-action="sender" data-id="${this._esc(source.source_id)}">Connect your sender</button>
-        <button data-action="preview" data-id="${this._esc(source.source_id)}">Preview an update</button>
+        <button data-action="sender" data-id="${escapeHtml(source.source_id)}">Connect your sender</button>
+        <button data-action="preview" data-id="${escapeHtml(source.source_id)}">Preview an update</button>
       </div>
       <div class="table"><table>
         <thead><tr><th>Entity</th><th>Type</th><th>Current</th></tr></thead>
@@ -1163,7 +1235,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const editor = this._editor;
     return `<div class="form">
       <label>Source name
-        <input data-key="name" value="${this._esc(editor.name)}">
+        <input data-key="name" value="${escapeHtml(editor.name)}">
       </label>
       <label>Mark unavailable if no update arrives for…
         <select data-key="stale-mode">
@@ -1172,8 +1244,8 @@ class HttpDataBridgePanel extends HTMLElement {
         </select>
       </label>
       ${editor.staleMode === "never" ? "" : `<label>Duration in seconds
-        <input data-key="stale" type="number" min="1" step="1" value="${this._esc(editor.staleDuration)}" ${editor.durationError ? 'aria-invalid="true" aria-describedby="duration-error"' : ""}>
-        ${editor.durationError ? `<small id="duration-error" class="problem" role="alert">${this._esc(editor.durationError)}</small>` : ""}
+        <input data-key="stale" type="number" min="1" step="1" value="${escapeHtml(editor.staleDuration)}" ${editor.durationError ? 'aria-invalid="true" aria-describedby="duration-error"' : ""}>
+        ${editor.durationError ? `<small id="duration-error" class="problem" role="alert">${escapeHtml(editor.durationError)}</small>` : ""}
       </label>`}
       <label class="check"><input data-key="enabled" type="checkbox" ${editor.enabled ? "checked" : ""}>Enable source</label>
       <label class="check"><input data-key="local" type="checkbox" ${editor.localOnly ? "checked" : ""}>Only allow local network requests</label>
@@ -1194,8 +1266,8 @@ class HttpDataBridgePanel extends HTMLElement {
     return `<div class="form">
       <h3>Paste example JSON</h3>
       <p class="lead">Paste one example of the data your app or service will send. You'll choose what becomes Home Assistant entities on the next screen.</p>
-      <label>Example JSON<textarea class="sample" data-key="sample" spellcheck="false">${this._esc(this._editor.sample)}</textarea></label>
-      <small>The example is used only for setup and is not kept as a raw payload.</small>
+      <label>Example JSON<textarea class="sample" data-key="sample" spellcheck="false">${escapeHtml(this._editor.sample)}</textarea></label>
+      <small>The setup example expires after 15 minutes. Quote large identifiers as strings. Use a complete snapshot.</small>
     </div>`;
   }
 
@@ -1205,15 +1277,17 @@ class HttpDataBridgePanel extends HTMLElement {
     const checkLabel = this._feedbackText("capture-check", "Check now");
     return `<div class="form">
       <h3>Send a test from your app</h3>
-      <p class="lead">Send JSON to this temporary setup URL. After saving, your app will use a separate permanent URL.</p>
+      <p class="lead">The first valid JSON request supplies the example. Further attempts return “already captured”. After saving, switch to the permanent URL.</p>
+      <small>Use a host your sender can reach. ${this._editor.localOnly ? "This URL only accepts local network requests. A remote browser address may not work." : "Check the address from the sender’s network."}</small>
+      ${!this._editor.captureUrl ? '<p class="problem">Configure a reachable Home Assistant URL and start a new setup URL.</p>' : ""}
       <div class="capture-status" role="status" data-capture-status>${this._captureStatus()}</div>
       <label for="capture-url">Temporary setup URL · ${this._endpointLabel(this._editor.captureKind) || "Webhook"}</label>
       <div class="url">
-        <input id="capture-url" readonly value="${this._esc(this._editor.captureExpired ? "" : this._editor.captureUrl || "")}">
-        <button data-action="capture-copy" data-feedback="capture-copy" data-label="Copy URL" ${this._editor.captureExpired ? "disabled" : ""}>${this._esc(copyLabel)}</button>
+        <input id="capture-url" readonly value="${escapeHtml(this._editor.captureExpired ? "" : this._editor.captureUrl || "")}">
+        <button data-action="capture-copy" data-feedback="capture-copy" data-label="Copy URL" ${this._editor.captureExpired || !this._editor.captureUrl ? "disabled" : ""}>${escapeHtml(copyLabel)}</button>
       </div>
       <div class="capture-actions">
-        <button data-action="capture-check" data-feedback="capture-check" data-label="Check now" ${this._editor.captureExpired ? "disabled" : ""}>${this._esc(checkLabel)}</button>
+        <button data-action="capture-check" data-feedback="capture-check" data-label="Check now" ${this._editor.captureExpired ? "disabled" : ""}>${escapeHtml(checkLabel)}</button>
         <button data-action="capture-retry">Start a new setup URL</button>
       </div>
       ${this._editor.captureExpired ? "" : this._builderHtml(builder, { collapsible: true, title: "Need help sending a request?" })}
@@ -1226,220 +1300,38 @@ class HttpDataBridgePanel extends HTMLElement {
       <small>${captureExpired ? "Start a new temporary URL and resend the example." : captureRejection ? this._rejection(captureRejection) : "This URL expires after 15 minutes. Where it can be reached depends on your network."}</small></div>`;
   }
 
-  _leafCount() {
-    return (this._editor?.nodes || []).filter(
-      (node) => !this._structured(node),
-    ).length;
-  }
-
-  _containerCount() {
-    return (this._editor?.nodes || []).filter(
-      (node) => node.path !== "" && (node.kind === "object" || node.kind === "array"),
-    ).length;
-  }
-
-  _structured(node) {
-    return node.kind === "object" || node.kind === "array";
-  }
-
-  _mappingEditor(node, mapping) {
-    const structured = this._structured(node);
-    const friendly = this._friendlyName(node);
-    const warning = this._exampleProblem(mapping, node);
-    if (structured && mapping.store_in_attribute) {
-      return `<div class="mapping-editor structured-editor">
-        <label>Home Assistant entity name
-          <input data-path="${this._esc(node.path)}" data-field="name" value="${this._esc(mapping.name)}">
-        </label>
-        <div class="info-box"><b>Creates a Sensor</b><span>The selected ${node.path === "" ? "request" : node.kind === "array" ? "list" : "group"} is stored in the sensor's <code>value</code> attribute. The sensor state shows when the data was last received.</span></div>
-        ${warning ? `<small class="problem">${this._esc(warning)}</small>` : ""}
-        ${this._technical ? `<small>Technical path: <code>${this._esc(node.label)}</code> · ${this._esc(this._technicalType(node))}</small>` : ""}
-      </div>`;
-    }
-
-    const sensor = mapping.platform === "sensor";
-    const requiredAttribute = !!node.requires_attribute;
-    const canHaveUnit = sensor && !mapping.store_in_attribute && (node.is_number || !!mapping.unit);
-    return `<div class="mapping-editor">
-      <label>Home Assistant entity name
-        <input data-path="${this._esc(node.path)}" data-field="name" value="${this._esc(mapping.name)}">
-      </label>
-      <label>Entity type
-        <select data-path="${this._esc(node.path)}" data-field="platform">
-          <option value="sensor" ${sensor ? "selected" : ""}>Sensor</option>
-          ${node.is_boolean || !sensor ? `<option value="binary_sensor" ${!sensor ? "selected" : ""}>Binary sensor</option>` : ""}
-        </select>
-        <small>${mapping.platform === "binary_sensor" ? "Binary sensors are designed for simple Yes/No or On/Off values." : "Sensors hold a value such as text, a number, or a timestamp."}</small>
-      </label>
-      ${sensor ? `<label class="check attribute-option"><input data-path="${this._esc(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute instead of the sensor state</b><small>Home Assistant sensor states are limited to 255 characters. Use this for long text or structured data.${requiredAttribute ? ` Required for this example (${this._esc(friendly)} cannot fit in a normal sensor state).` : ""}</small></span></label>` : ""}
-      ${canHaveUnit ? this._measurementControls(mapping) : ""}
-      ${warning ? `<small class="problem">${this._esc(warning)}</small>` : ""}
-      ${this._technical ? `<small>Technical path: <code>${this._esc(node.label)}</code> · ${this._esc(this._technicalType(node))}</small>` : ""}
-    </div>`;
-  }
-
-  _nodeHtml(node, depth = 0) {
-    const mapping = this._editor.mappings.get(node.path);
-    const selected = !!mapping;
-    const structured = this._structured(node);
-    const name = this._friendlyName(node);
-    const preview = this._friendlyPreview(node);
-    const technical = this._technical
-      ? `<small class="technical">Path: <code>${this._esc(node.label)}</code> · ${this._esc(this._technicalType(node))}</small>`
-      : "";
-
-    if (structured) {
-      const expanded = this._expanded.has(node.path);
-      const noun = node.kind === "array" ? "list" : "group";
-      const children = expanded
-        ? this._children(node.path).map((child) => this._nodeHtml(child, depth + 1)).join("")
-        : "";
-      return `<div class="tree-node container-node depth-${Math.min(depth, 5)}">
-        <div class="container-head">
-          <button class="container-title" data-action="toggle-node" data-path="${this._esc(node.path)}" aria-expanded="${expanded}">
-            <span aria-hidden="true">${expanded ? "▾" : "▸"}</span><span><b>${this._esc(name)}</b><small>${this._esc(preview)}</small>${technical}</span>
-          </button>
-          <button class="secondary ${selected ? "selected" : ""}" data-action="select-whole" data-path="${this._esc(node.path)}">${selected ? `Remove whole ${noun} sensor` : `Use entire ${noun} as one sensor`}</button>
-        </div>
-        ${selected ? this._mappingEditor(node, mapping) : ""}
-        ${expanded ? `<div class="children">${children || '<div class="empty-child">This group is empty.</div>'}</div>` : ""}
-      </div>`;
-    }
-
-    return `<div class="tree-node leaf-node depth-${Math.min(depth, 5)} ${selected ? "selected-node" : ""}">
-      <label class="leaf-select">
-        <input type="checkbox" data-path="${this._esc(node.path)}" data-field="selected" ${selected ? "checked" : ""}>
-        <span><b>${this._esc(name)}</b><small>Example value · ${this._esc(preview)}</small>${technical}</span>
-      </label>
-      ${selected ? this._mappingEditor(node, mapping) : ""}
-    </div>`;
-  }
-
-  _advancedRootHtml() {
-    const root = this._editor.nodes.find((node) => node.path === "");
-    if (!root || !this._structured(root)) return "";
-    const selected = this._editor.mappings.has("");
-    const mapping = this._editor.mappings.get("");
-    return `<details class="advanced" ${selected ? "open" : ""}>
-      <summary>Advanced options</summary>
-      <div class="advanced-body">
-        <p>Most people should choose individual values above. You can instead keep the complete JSON request as one sensor.</p>
-        <button class="secondary ${selected ? "selected" : ""}" data-action="select-whole" data-path="">${selected ? "Remove entire-request sensor" : "Use the entire request as one sensor"}</button>
-        ${selected ? this._mappingEditor(root, mapping) : ""}
-        ${this._technical ? `<small>Technical JSON Pointer for the entire document: <code>$</code> (internally an empty pointer).</small>` : ""}
-      </div>
-    </details>`;
+  _mappingView() {
+    return new MappingView(this._editor, this._expanded, this._technical, this._data?.presets);
   }
 
   _mappingsStep() {
-    const root = this._nodeMap().get("");
-    const topLevel = root && !this._structured(root) ? [root] : this._children("");
-    const leafCount = this._leafCount();
-    const containerCount = this._containerCount();
-    const selectedCount = this._editor.mappings.size;
-    return `<div class="mapping-step">
-      <div class="mapping-intro">
-        <div>
-          <h3>Choose what you want in Home Assistant</h3>
-          <p class="lead">Select individual values below. Groups and lists can also be kept whole when you need the complete structured data.</p>
-          <small>Found ${leafCount} individual ${leafCount === 1 ? "value" : "values"}${containerCount ? ` and ${containerCount} ${containerCount === 1 ? "group/list" : "groups/lists"}` : ""}.</small>
-        </div>
-        <button class="secondary" data-action="technical">${this._technical ? "Hide technical details" : "Show technical details"}</button>
-      </div>
-      <div class="selection-summary"><b>${selectedCount}</b> ${selectedCount === 1 ? "Home Assistant entity" : "Home Assistant entities"} selected</div>
-      <div class="tree">${topLevel.map((node) => this._nodeHtml(node, 0)).join("") || '<div class="empty">No values were found in this example.</div>'}</div>
-      ${this._advancedRootHtml()}
-      ${this._missingMappings()}
-      ${this._editor.mode === "add" ? `<label class="check"><input data-key="use-sample" type="checkbox" ${this._editor.useSampleValues ? "checked" : ""}>Use the selected example values in my private working code</label>` : ""}
-    </div>`;
-  }
-
-  _missingMappings() {
-    const { existing, mappings } = this._editor;
-    const savedPaths = new Set(existing.map((field) => field.path));
-    const missing = [...existing, ...[...mappings.values()].filter((field) => !savedPaths.has(field.path))]
-      .filter((field) => !this._nodeMap().has(field.path));
-    if (!missing.length) return "";
-    return `<section class="mapping-list"><h3>Missing from this example</h3>
-      <p class="lead">Existing mappings are kept. Send another example if you want to check these fields.</p>
-      ${missing.map((field) => {
-        const kept = mappings.has(field.path);
-        const action = kept ? "remove-mapping" : "restore-mapping";
-        const label = kept ? (savedPaths.has(field.path) ? "Remove mapping" : "Deselect field") : "Keep mapping";
-        return `<div class="row"><span><b>${this._esc(field.name)}</b> <code>${this._esc(field.path || "$")}</code>${kept ? "" : " · Will be removed"}</span>
-          <button data-action="${action}" data-path="${this._esc(field.path)}">${label}</button></div>`;
-      }).join("")}
-    </section>`;
-  }
-
-  _measurementControls(field) {
-    const path = this._esc(field.path);
-    const presets = this._data?.presets || {};
-    const preset = presets[field.preset];
-    return `<label>Measurement preset
-      <select data-path="${path}" data-field="preset">
-        <option value="">Generic sensor</option>
-        ${Object.entries(presets).map(([key, item]) => `<option value="${this._esc(key)}" ${field.preset === key ? "selected" : ""}>${this._esc(item.label)}</option>`).join("")}
-      </select>
-      <small>${field.preset === "energy_increasing" ? "Use only for an increasing meter. Home Assistant treats a decrease as a reset." : "Choose a preset to enable long-term statistics for this measurement."}</small>
-    </label>
-    <label>Unit of measurement
-      ${preset
-        ? `<select data-path="${path}" data-field="unit">${preset.units.map((unit) => `<option ${unit === field.unit ? "selected" : ""}>${this._esc(unit)}</option>`).join("")}</select>`
-        : `<input data-path="${path}" data-field="unit" value="${this._esc(field.unit || "")}" placeholder="Optional, e.g. °C, %, W">`}
-      <small>Use the unit sent in your JSON.</small>
-    </label>`;
+    return this._mappingView().selection();
   }
 
   _entitiesStep() {
-    const editor = this._editor;
-    return `<div class="mapping-step">
-      <p class="lead">Rename entities, edit known numeric units, or remove mappings. To discover fields or check a new format, provide an example.</p>
-      <div><button data-action="discover">Discover fields</button></div>
-      ${editor.existing.map((old) => {
-        const path = this._esc(old.path);
-        const field = editor.mappings.get(old.path);
-        if (!field) return `<div class="info-box"><b>${this._esc(old.name)} will be removed</b><div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
-        const numeric = old.platform === "sensor" && !old.store_in_attribute && (old.exampleKind === "number" || old.unit);
-        return `<section class="tree-node">
-          <div class="entity-heading"><b>${this._esc(field.name)}</b><small>${this._esc(field.path || "$")} · ${this._entityType(field)}</small></div>
-          <div class="mapping-editor">
-            <label>Home Assistant entity name<input data-path="${path}" data-field="name" value="${this._esc(field.name)}"></label>
-            ${numeric ? this._measurementControls(field) : ""}
-            <div><button data-action="remove-mapping" data-path="${path}">Remove mapping</button></div>
-          </div>
-        </section>`;
-      }).join("") || '<p class="lead">No entities mapped yet.</p>'}
-    </div>`;
-  }
-
-  _entityType(field) {
-    return field.platform === "binary_sensor" ? "Binary sensor" : field.store_in_attribute ? "Sensor with attribute storage" : "Sensor";
+    return this._mappingView().entities();
   }
 
   _reviewStep() {
+    return this._mappingView().review();
+  }
+
+  async _expandPreview(path) {
     const editor = this._editor;
-    const rows = [...new Set([...editor.existing.map((field) => field.path), ...editor.mappings.keys()])].map((path) => {
-      const before = editor.existing.find((field) => field.path === path);
-      const after = editor.mappings.get(path);
-      const field = after || before;
-      const typeChanged = before && after && this._typeChanged(after, before);
-      const details = [];
-      const presetLabel = (item) => this._data?.presets?.[item?.preset]?.label || "Generic sensor";
-      if (before && after && before.preset !== after.preset) details.push(`Preset from ${presetLabel(before)} to ${presetLabel(after)}`);
-      if (before && after && before.name !== after.name) details.push(`Name from ${before.name} to ${after.name}`);
-      if (before && after && before.unit !== after.unit) details.push(`Unit from ${before.unit || "none"} to ${after.unit || "none"}`);
-      if (typeChanged) details.push(`Type from ${this._entityType(before)} to ${this._entityType(after)}`);
-      if (before && !after) details.push("The mapped entity will be removed from Home Assistant.");
-      if (typeChanged && before.platform !== after.platform) details.push("A different entity ID will be created.");
-      const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
-      const warning = editor.reviewBack === "mappings" && after && this._exampleProblem(after, this._nodeMap().get(path));
-      return `<li><b>${action}</b><div><strong>${this._esc(field.name)}</strong><small><code>${this._esc(path || "$")}</code> · ${this._entityType(field)}${field.preset ? ` · ${this._esc(presetLabel(field))}` : ""}${field.unit ? ` · ${this._esc(field.unit)}` : ""}</small>
-        ${details.map((detail) => `<small>${this._esc(detail)}</small>`).join("")}
-        ${warning ? `<small class="problem">${this._esc(warning)}</small>` : ""}</div></li>`;
-    });
-    return `<div class="mapping-step"><p class="lead">Review what Home Assistant will add, keep, change or remove before saving.</p>
-      <ul class="review-list">${rows.join("")}</ul></div>`;
+    const id = editor.draftId;
+    if (editor.expandedPreview?.path === path) {
+      editor.expandedPreview = null;
+    } else {
+      try {
+        const result = await this._ws("source/draft/value", { draft_id: id, path });
+        if (this._editor !== editor || editor.draftId !== id) return;
+        editor.expandedPreview = { path, value: result.value };
+      } catch (error) {
+        if (this._editor !== editor || editor.draftId !== id) return;
+        this._error = this._err(error);
+      }
+    }
+    this._render();
   }
 
   _builderPayload(builder) {
@@ -1473,12 +1365,12 @@ class HttpDataBridgePanel extends HTMLElement {
   _builderValueControlHtml(builder, row, index) {
     return row.type === "boolean"
       ? `<select aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value"><option value="true" ${row.value === "true" ? "selected" : ""}>Yes</option><option value="false" ${row.value === "false" ? "selected" : ""}>No</option></select>`
-      : `<input aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value" ${row.type === "number" ? 'type="number" step="any"' : ""} value="${this._esc(row.value)}" placeholder="${row.type === "number" ? "e.g. 21.5" : "e.g. running"}">`;
+      : `<input aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value" ${row.type === "number" ? 'type="number" step="any"' : ""} value="${escapeHtml(row.value)}" placeholder="${row.type === "number" ? "e.g. 21.5" : "e.g. running"}">`;
   }
 
   _builderRowHtml(builder, row, index) {
     return `<div class="builder-row">
-      <input aria-label="Incoming key ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="name" value="${this._esc(row.name)}" placeholder="e.g. temperature">
+      <input aria-label="Incoming key ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="name" value="${escapeHtml(row.name)}" placeholder="e.g. temperature">
       <select aria-label="Value type ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="type">
         <option value="text" ${row.type === "text" ? "selected" : ""}>Text</option>
         <option value="number" ${row.type === "number" ? "selected" : ""}>Number</option>
@@ -1497,10 +1389,10 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _builderHtml(builder, { collapsible = false, title = "Build an example request", setupOnly = false } = {}) {
     const generated = builder.generatedJson
-      ? `<div class="request-preview"><small>JSON request preview</small><pre>${this._esc(builder.generatedJson)}</pre></div>
+      ? `<div class="request-preview"><small>JSON request preview</small><pre>${escapeHtml(builder.generatedJson)}</pre></div>
         <h4>Ready-to-use code</h4>
         ${this._codeTabs(builder)}
-        <div class="code-box"><pre>${this._esc(this._builderCode(builder, "WEBHOOK_URL").code)}</pre></div>
+        <div class="code-box"><pre>${escapeHtml(this._builderCode(builder, "WEBHOOK_URL").code)}</pre></div>
         ${this._copyButtons(builder)}`
       : "";
     const generateButton = setupOnly ? "" : `<button class="primary" data-action="builder-generate" data-builder="${builder.id}">${builder.generatedJson ? "Generate again" : "Generate"}</button>`;
@@ -1508,7 +1400,7 @@ class HttpDataBridgePanel extends HTMLElement {
       ? `<div class="builder-labels"><span>Name</span><span>Type</span><span>Example value</span><span></span></div>
         ${this._builderRowsHtml(builder)}
         <div class="builder-actions"><button class="secondary add-value" data-action="builder-add" data-builder="${builder.id}">+ Add value</button>${generateButton}</div>`
-      : `<label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${this._esc(builder.json)}</textarea></label>
+      : `<label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${escapeHtml(builder.json)}</textarea></label>
         <div class="builder-actions">${generateButton}</div>`;
     const content = `<div class="builder-content" data-builder-shell="${builder.id}">
       <p>Use the incoming keys and sample values your app sends. Direct JSON edits and simple values are kept separately. Quote large identifiers as strings.</p>
@@ -1517,15 +1409,15 @@ class HttpDataBridgePanel extends HTMLElement {
         <button data-action="builder-mode" data-builder="${builder.id}" data-mode="json" class="${builder.mode === "json" ? "active" : ""}">Edit JSON directly</button>
       </div>
       ${editor}
-      <div class="inline-error" role="alert" data-builder-error ${builder.generationError ? "" : "hidden"}>${this._esc(builder.generationError)}</div>
+      <div class="inline-error" role="alert" data-builder-error ${builder.generationError ? "" : "hidden"}>${escapeHtml(builder.generationError)}</div>
       <div class="builder-actions"><button class="${setupOnly ? "primary" : "secondary"}" data-action="builder-use" data-builder="${builder.id}">Use these fields</button></div>
       <div data-builder-output>${generated}</div>
     </div>`;
 
-    if (!collapsible) return `<section class="builder"><h3>${this._esc(title)}</h3>${content}</section>`;
+    if (!collapsible) return `<section class="builder"><h3>${escapeHtml(title)}</h3>${content}</section>`;
     return `<section class="builder ${builder.open ? "open" : ""}">
       <button class="builder-toggle" data-action="builder-toggle" data-builder="${builder.id}">
-        <span><b>${this._esc(title)}</b><small>Build a test payload, then generate ready-to-copy PowerShell, cURL, JavaScript, or PHP code.</small></span><span>${builder.open ? "▴" : "▾"}</span>
+        <span><b>${escapeHtml(title)}</b><small>Build a test payload, then generate ready-to-copy PowerShell, cURL, JavaScript, or PHP code.</small></span><span>${builder.open ? "▴" : "▾"}</span>
       </button>
       ${builder.open ? content : ""}
     </section>`;
@@ -1559,9 +1451,9 @@ class HttpDataBridgePanel extends HTMLElement {
       review: () => ["Review mapping changes", this._reviewStep()],
     })[step]();
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${title}</h2>${step === "settings" ? "" : `<small>${this._esc(this._editor.name)}</small>`}</div><button data-action="editor-cancel" ${this._busy ? "disabled" : ""}>Close</button></div>
-      ${this._error ? `<div class="error" role="alert">${this._esc(this._error)}</div>` : ""}
-      <div class="modal-body">${this._editor.revisionConflict ? `<p><button data-action="review-latest" ${this._busy ? "disabled" : ""}>Review against latest</button></p>` : ""}${body}</div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${title}</h2>${step === "settings" ? "" : `<small>${escapeHtml(this._editor.name)}</small>`}</div><button data-action="editor-cancel" ${this._busy ? "disabled" : ""}>Close</button></div>
+      ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
+      <div class="modal-body"><div data-draft-status>${this._draftStatus()}</div>${this._editor.revisionConflict ? `<p><button data-action="review-latest" ${this._busy ? "disabled" : ""}>Review against latest</button></p>` : ""}${body}</div>
       ${this._editorFooter()}
     </section></div>`;
   }
@@ -1578,7 +1470,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (shareable) actions.unshift(["builder-copy", "Copy shareable code"]);
     return `<div class="actions">${actions.map(([action, label]) => {
       const key = `${action}:${builder.id}`;
-      return `<button data-action="${action}" data-builder="${builder.id}" data-feedback="${key}" data-label="${label}">${this._esc(this._feedbackText(key, label))}</button>`;
+      return `<button data-action="${action}" data-builder="${builder.id}" data-feedback="${key}" data-label="${label}">${escapeHtml(this._feedbackText(key, label))}</button>`;
     }).join("")}</div>`;
   }
 
@@ -1596,17 +1488,36 @@ class HttpDataBridgePanel extends HTMLElement {
     builder.json = realValues ? saved.sample_json : syntheticJson;
     builder.generatedJson = builder.json;
     this._sender = {
-      sourceId: source.source_id, name: source.name, example,
+      sourceId: source.source_id, name: source.name, revision: source.revision, example,
       saved: !!saved.created, realValues, syntheticJson, sampleWarning: saved.sample_warning, builder,
     };
   }
 
   _builderEdited(builder) {
     if (builder !== this._sender?.builder) return this._invalidateBuilder(builder);
+    builder.manualJson = true;
     const parsed = this._builderPayload(builder);
     builder.generatedJson = parsed.json ?? null;
     builder.generationError = parsed.error;
     this._updateSenderCode();
+  }
+
+  _senderBlocked() {
+    if (!this._sender) return false;
+    const source = this._source(this._sender.sourceId);
+    return !!this._refreshError || !source || source.revision !== this._sender.revision;
+  }
+
+  _senderNotice(source) {
+    if (this._refreshError) return `<div class="error" role="alert">Could not refresh this source. ${escapeHtml(this._refreshError)} <button data-action="refresh">Retry</button></div>`;
+    if (!source) return '<div class="error" role="alert">Source removed. Save a copy of your JSON before closing.</div>';
+    if (source.revision !== this._sender.revision) {
+      const fields = source.fields.map((field) => `<li>${escapeHtml(field.name)} · <code>${escapeHtml(field.path || "$")}</code></li>`);
+      return `<div class="notice" role="alert"><b>Source changed · ${escapeHtml(source.name)}</b>
+        <p>Review the latest mappings before copying code. Your current JSON will remain available.</p>
+        <ul>${fields.join("")}</ul><button data-action="sender-review">Review updated mappings</button></div>`;
+    }
+    return source.cloud_fallback ? '<div class="notice">Cloud is unavailable. Check that the sender can reach the displayed Home Assistant URL.</div>' : "";
   }
 
   _updateSenderCode() {
@@ -1621,38 +1532,45 @@ class HttpDataBridgePanel extends HTMLElement {
     error.hidden = !builder.generationError;
     if (error.textContent !== builder.generationError) error.textContent = builder.generationError;
     const source = this._source(this._sender.sourceId);
-    this.shadowRoot.querySelector('[data-action="builder-copy-url"]').disabled = !builder.generatedJson || !source?.endpoint_ready;
+    const blocked = this._senderBlocked();
+    this.shadowRoot.querySelector('[data-action="builder-copy"]').disabled = blocked;
+    this.shadowRoot.querySelector('[data-action="builder-copy-url"]').disabled = blocked || !builder.generatedJson || !source?.endpoint_ready || !this._senderUrl(source);
+    preview.parentElement.hidden = blocked || !builder.generatedJson;
   }
 
   _senderModal() {
     if (!this._sender) return "";
     const { builder, example, realValues, name, saved, sampleWarning } = this._sender;
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Connect your sender</h2><small>${this._esc(name)}${saved ? " · Source saved" : ""}</small></div><button data-action="sender-close">Close</button></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Connect your sender</h2><small>${escapeHtml(name)}${saved ? " · Source saved" : ""}</small></div><button data-action="sender-close">Close</button></div>
       <div class="modal-body">
         <div class="form">
+          <div data-sender-notice></div>
           <div>
             <label for="sender-url">Permanent webhook URL</label> <small data-sender-kind></small>
-            <div class="url"><input id="sender-url" readonly><button data-action="copy" data-id="${this._esc(this._sender.sourceId)}" data-feedback="source-copy:${this._esc(this._sender.sourceId)}" data-label="Copy URL">Copy URL</button></div>
-            <small>Keep this URL private. Where your sender can reach it depends on your network.</small>
+            <div class="url"><input id="sender-url" readonly><button data-action="copy" data-id="${escapeHtml(this._sender.sourceId)}" data-feedback="source-copy:${escapeHtml(this._sender.sourceId)}" data-label="Copy URL">Copy URL</button></div>
+            <small>Keep this URL private. Check that your sender can reach this host. Local-only senders need a local address.</small>
           </div>
           <div data-sender-observation role="status"></div>
           <section class="sender-example">
             <h3>Sender code</h3>
             <p class="lead">${realValues ? "This example uses the setup values you chose to include." : "This example uses synthetic values based on your mappings."} Edit the JSON if your sender needs different values.</p>
-            ${sampleWarning ? `<p class="problem">${this._esc(sampleWarning)}</p>` : ""}
+            ${sampleWarning ? `<p class="problem">${escapeHtml(sampleWarning)}</p>` : ""}
             ${example.inferred ? '<p class="problem">Some shapes or types in the synthetic example were inferred. Check numeric keys, arrays, and value types against your sender.</p>' : ""}
             ${example.illustrative ? '<p class="problem">Whole-group examples are illustrative. Fill in any other fields your app sends.</p>' : ""}
             ${example.omitted ? '<p class="problem">Some paths could not fit in the synthetic example because of a large array position or size.</p>' : ""}
-            ${example.conflicts?.length ? `<p class="problem">No single example can match all these shapes. The synthetic example omits conflicting paths: ${example.conflicts.map((path) => `<code>${this._esc(path || "$")}</code>`).join(", ")}.</p>` : ""}
+            ${example.conflicts?.length ? `<p class="problem">No single example can match all these shapes. The synthetic example omits conflicting paths: ${example.conflicts.map((path) => `<code>${escapeHtml(path || "$")}</code>`).join(", ")}.</p>` : ""}
             ${this._codeTabs(builder)}
             <div class="code-box"><pre data-sender-code></pre></div>
             <div class="inline-error" data-sender-error role="alert" hidden></div>
             ${this._copyButtons(builder, true)}
             <small>Shareable code always uses synthetic data and WEBHOOK_URL. Copy with URL uses the working JSON and the private endpoint.</small>
             <details class="advanced" data-sender-edit><summary>Edit example JSON</summary>
-              <label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${this._esc(builder.json)}</textarea></label>
+              <label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${escapeHtml(builder.json)}</textarea></label>
             </details>
+            <button data-action="sender-copy-draft" data-feedback="sender-draft" data-label="Copy working JSON">Copy working JSON</button>
+            ${this._sender.previousJson == null ? "" : `<details class="advanced"><summary>Previous working JSON</summary><pre>${escapeHtml(this._sender.previousJson)}</pre>
+              <button data-action="sender-restore">Swap with working JSON</button></details>`}
           </section>
         </div>
       </div>
@@ -1688,17 +1606,17 @@ class HttpDataBridgePanel extends HTMLElement {
     };
     const rows = preview.outcomes?.map((result, index) => {
       const field = preview.source.fields[index];
-      return `<li><b>${this._esc(field.name)}</b> · ${labels[result.action]}
-        <small>${this._esc(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason)}` : ""}</small></li>`;
+      return `<li><b>${escapeHtml(field.name)}</b> · ${labels[result.action]}
+        <small>${escapeHtml(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason)}` : ""}</small></li>`;
     }).join("");
     return `<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${this._esc(preview.source.name)}</small></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${escapeHtml(preview.source.name)}</small></div>
         <button data-action="preview-close">Close</button></div>
       <div class="modal-body">
         <p>Paste a complete JSON snapshot. Missing fields would become unavailable. This check leaves live readings and timestamps unchanged.</p>
-        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">${this._esc(preview.raw)}</textarea></label>
+        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">${escapeHtml(preview.raw)}</textarea></label>
         <button data-action="preview-run" class="primary" ${preview.loading ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
-        <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${this._esc(preview.error)}</p>` : ""}
+        <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${escapeHtml(preview.error)}</p>` : ""}
           ${rows ? `<h3>Expected changes</h3><ul>${rows}</ul>` : ""}</div>
       </div>
     </section></div>`;
@@ -1708,8 +1626,8 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._delete) return "";
     return `<div class="overlay"><section class="modal small" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><h2 id="dialog-title" tabindex="-1">Delete source?</h2></div>
-      ${this._error ? `<div class="error" role="alert">${this._esc(this._error)}</div>` : ""}
-      <div class="modal-body"><p>This will remove <b>${this._esc(this._delete.name)}</b>, its webhook, and its HTTP Data Bridge entities. This cannot be undone.</p></div>
+      ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
+      <div class="modal-body"><p>This will remove <b>${escapeHtml(this._delete.name)}</b>, its webhook, and its HTTP Data Bridge entities. This cannot be undone.</p></div>
       <div class="modal-footer"><button data-action="delete-cancel" data-initial>Cancel</button><button class="danger" data-action="delete-go" ${this._busy ? "disabled" : ""}>${this._busy ? "Deleting…" : "Delete source"}</button></div>
     </section></div>`;
   }
@@ -1718,11 +1636,11 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._view) return "";
     let body = "";
     if (this._view.loading) body = `<p>Loading…</p>`;
-    else if (this._view.error) body = `<div class="error">${this._esc(this._view.error)}</div>`;
+    else if (this._view.error) body = `<div class="error">${escapeHtml(this._view.error)}</div>`;
     else if (!this._view.available) body = `<p>This value is currently unavailable.</p>`;
-    else body = `<pre class="value-view">${this._esc(this._view.valueJson ?? JSON.stringify(this._view.value, null, 2))}</pre>`;
+    else body = `<pre class="value-view">${escapeHtml(this._view.valueJson ?? JSON.stringify(this._view.value, null, 2))}</pre>`;
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${this._esc(this._view.title)}</h2><small>${this._esc(this._view.source)} · ${this._esc(this._view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${escapeHtml(this._view.title)}</h2><small>${escapeHtml(this._view.source)} · ${escapeHtml(this._view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
       <div class="modal-body">${body}</div>
     </section></div>`;
   }
@@ -1781,7 +1699,8 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._sender) return;
     const source = this._source(this._sender.sourceId);
     const url = this.shadowRoot.querySelector("#sender-url");
-    const ready = source?.endpoint_ready;
+    const ready = source?.endpoint_ready && !this._senderBlocked();
+    this._replaceRegion(this.shadowRoot.querySelector("[data-sender-notice]"), this._senderNotice(source));
     const value = ready ? this._senderUrl(source) : "";
     if (url.value !== value) url.value = value;
     url.placeholder = ready ? "" : "Endpoint unavailable";
@@ -1817,13 +1736,17 @@ class HttpDataBridgePanel extends HTMLElement {
       : `<div class="card empty"><h2>No push sources yet</h2><p>Add a source to turn incoming JSON into Home Assistant entities.</p><button class="primary" data-action="add">Add source</button></div>`;
     this._replaceRegion(page, `
         <div class="page-head">
-          <div><h1>HTTP Data Bridge</h1><small>Turn incoming JSON into native Home Assistant entities.</small></div>
+          <div class="page-title">
+            <ha-menu-button><button data-action="menu" aria-label="Toggle sidebar">☰</button></ha-menu-button>
+            <div><h1>HTTP Data Bridge</h1><small>Turn incoming JSON into native Home Assistant entities.</small></div>
+          </div>
           <div class="actions"><button data-action="refresh">${this._loading ? "Refreshing…" : "Refresh"}</button><button data-action="settings">HA settings</button><button class="primary" data-action="add">Add source</button></div>
         </div>
         ${this.constructor.needsReload ? '<p class="notice" role="status">HTTP Data Bridge was updated. Finish any edits, then <button data-action="reload-panel">Reload page</button>.</p>' : ""}
-        ${this._notice ? `<p class="notice" role="status">${this._esc(this._notice)}</p>` : ""}
-        ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${this._esc(this._refreshError)}</div>` : ""}
+        ${this._notice ? `<p class="notice" role="status">${escapeHtml(this._notice)}</p>` : ""}
+        ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${escapeHtml(this._refreshError)}</div>` : ""}
         ${cards}`);
+    this._setMenuContext();
     page.inert = !!dialogKey;
     if (background && sameDialog) {
       this._renderSenderLive();

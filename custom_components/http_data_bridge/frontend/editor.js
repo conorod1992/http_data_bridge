@@ -48,12 +48,19 @@ export function newEditor(source, step, builder) {
     method: source ? "paste" : "build",
     sample: '{\n  "temperature": 21.4,\n  "online": true\n}',
     draftId: null,
+    expiresAt: null,
+    expired: false,
+    captureId: null,
+    captureExpiresAt: null,
+    retryDelay: 1800,
     captureUrl: null,
     captureKind: "",
     captureRejection: "",
     captureExpired: false,
     useSampleValues: false,
     nodes: [],
+    visibleCounts: new Map(),
+    search: "",
     existing,
     mappings: new Map(existing.map((field) => [field.path, { ...field }])),
     builder,
@@ -66,4 +73,64 @@ export function changeBuilderMode(builder, mode) {
     if (!parsed.error) builder.json = parsed.json;
   }
   builder.mode = mode === "json" ? "json" : "fields";
+}
+
+
+export function acceptSample(editor, result) {
+  editor.draftId = result.draft_id;
+  editor.expiresAt = result.expires_at;
+  editor.expired = false;
+  editor.nodes = result.nodes;
+  editor.visibleCounts = new Map();
+  editor.search = "";
+  editor.expandedPreview = null;
+  editor.step = "mappings";
+}
+
+export function visibleMappings(editor) {
+  const saved = new Set(editor.existing.map((mapping) => mapping.path));
+  return [
+    ...editor.existing,
+    ...[...editor.mappings.values()].filter((item) => !saved.has(item.path)),
+  ];
+}
+
+export function backStep(editor) {
+  if (editor.step === "review") return editor.reviewBack;
+  if (editor.step === "mappings") {
+    if (editor.method === "paste") return "sample";
+    if (editor.method === "build") return "build";
+  }
+  if (editor.step === "discover") return "entities";
+  return editor.mode === "edit" ? "discover" : "settings";
+}
+
+export function draftTimeLeft(expiresAt, now = Date.now()) {
+  if (!expiresAt) return null;
+  return Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000));
+}
+
+
+export function typeChanged(mapping, old) {
+  return mapping.platform !== old.platform || mapping.store_in_attribute !== old.store_in_attribute;
+}
+
+export function technicalType(node) {
+  return ({
+    object: "JSON object",
+    array: "JSON array",
+    boolean: "Boolean",
+    number: "Number",
+    string: "Text",
+    null: "Null",
+  })[node?.kind] || node?.kind || "Value";
+}
+
+export function exampleProblem(mapping, node) {
+  if (!node) return "Missing from this example";
+  if (mapping.platform === "binary_sensor" && !node.is_boolean) return "Incompatible example. This entity needs true or false.";
+  if (node.requires_attribute && !mapping.store_in_attribute) return "Incompatible example. This value needs attribute storage.";
+  if (mapping.unit && !node.is_number) return "Incompatible example. A sensor with a unit needs a number.";
+  if (mapping.exampleKind && mapping.exampleKind !== node.kind) return `Example type changed to ${technicalType(node)}.`;
+  return "";
 }

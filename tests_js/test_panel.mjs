@@ -49,13 +49,13 @@ panel._editor = {
 };
 
 const byPath = new Map(panel._editor.nodes.map((node) => [node.path, node]));
-assert.equal(panel._friendlyName(byPath.get("")), "Entire request");
-assert.equal(panel._friendlyName(byPath.get("/details")), "Details");
-assert.equal(panel._friendlyPreview(byPath.get("/details")), "Group containing 1 value");
-assert.equal(panel._friendlyPreview(byPath.get("/items")), "List containing 1 item");
-assert.equal(panel._friendlyName(byPath.get("/items/0")), "Item 1");
-assert.equal(panel._friendlyPreview(byPath.get("/online")), "Yes");
-assert.deepEqual(panel._children("/details").map((node) => node.path), ["/details/room"]);
+assert.equal(panel._mappingView()._friendlyName(byPath.get("")), "Entire request");
+assert.equal(panel._mappingView()._friendlyName(byPath.get("/details")), "Details");
+assert.equal(panel._mappingView()._friendlyPreview(byPath.get("/details")), "Group containing 1 value");
+assert.equal(panel._mappingView()._friendlyPreview(byPath.get("/items")), "List containing 1 item");
+assert.equal(panel._mappingView()._friendlyName(byPath.get("/items/0")), "Item 1");
+assert.equal(panel._mappingView()._friendlyPreview(byPath.get("/online")), "Yes");
+assert.deepEqual(panel._mappingView()._children("/details").map((node) => node.path), ["/details/room"]);
 
 const mappingHtml = panel._mappingsStep();
 assert.match(mappingHtml, /Choose what you want in Home Assistant/);
