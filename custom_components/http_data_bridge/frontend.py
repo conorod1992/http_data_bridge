@@ -47,12 +47,13 @@ from .frontend_management import (
 from .helpers import (
     IntegerOutOfRange,
     JsonValue,
+    converted_value,
     mapping_value_is_available,
     parse_json,
     pointer_to_label,
     source_revision,
 )
-from .presets import PRESETS
+from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS
 from .webhooks import async_resolve_webhook_url, cloud_connected
 
 _BACKEND_REGISTERED = "frontend_backend_registered"
@@ -222,12 +223,14 @@ async def _source_snapshot(
         attribute_backed = bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False))
         field_available = bool(
             runtime
-            and runtime.available
+            and runtime.field_fresh(path)
             and active
             and value_present
             and mapping_value_is_available(field, runtime.values[path])
         )
         value = runtime.values[path] if runtime and field_available and not attribute_backed else None
+        if value is not None:
+            value = converted_value(field, value)
         fields.append(
             {
                 "name": str(field[FIELD_NAME]),
@@ -237,6 +240,7 @@ async def _source_snapshot(
                 "path_label": pointer_to_label(path),
                 "platform": str(field[FIELD_PLATFORM]),
                 "unit": str(field.get(FIELD_UNIT, "")),
+                "conversion": field.get("conversion", ""),
                 "preset": str(field.get(FIELD_PRESET, "")),
                 "example_kind": shapes[path][-1] if shapes.get(path) else None,
                 "attribute_backed": attribute_backed,
@@ -255,6 +259,9 @@ async def _source_snapshot(
         "name": subentry.title,
         "enabled": enabled,
         "local_only": local_only,
+        "partial": bool(subentry.data.get("partial")),
+        "changes_only": bool(subentry.data.get("changes_only")),
+        "overdue": runtime.overdue if runtime else None,
         "stale_after": stale_after,
         "status": status,
         "last_received": (
@@ -303,6 +310,8 @@ async def websocket_sources(
             "entry_id": entry.entry_id,
             "sources": sources,
             "pending_cleanup": cleanup_counts(hass),
+            "binary_classes": BINARY_CLASSES,
+            "conversions": CONVERSIONS,
             "presets": {
                 key: {"label": preset.label, "units": list(preset.units)}
                 for key, preset in PRESETS.items()
@@ -374,7 +383,7 @@ async def websocket_attribute_value(
         or entry.state is not ConfigEntryState.LOADED
         or not runtime.matches_subentry(subentry)
         or not _entity_status(hass, source_id, mapping)[2]
-        or not runtime.available
+        or not runtime.field_fresh(path)
         or path not in runtime.values
         or not mapping_value_is_available(mapping, runtime.values[path])
     ):
@@ -445,6 +454,10 @@ async def websocket_preview(
             action = "disabled"
         elif not entity_id:
             action = "unregistered"
+        elif problem == "retained":
+            action = "retain" if runtime.field_fresh(field[FIELD_PATH]) and mapping_value_is_available(
+                field, selected[field[FIELD_PATH]]
+            ) else "retain_unavailable"
         elif problem:
             action = "unavailable"
         elif selected[field[FIELD_PATH]] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):

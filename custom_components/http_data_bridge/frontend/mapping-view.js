@@ -12,11 +12,12 @@ export function escapeHtml(value) {
 }
 
 export class MappingView {
-  constructor(editor, expanded = new Set(), technical = false, presets = {}) {
+  constructor(editor, expanded = new Set(), technical = false, presets = {}, options = {}) {
     this._editor = editor;
     this._expanded = expanded;
     this._technical = technical;
     this._presets = presets;
+    this._options = options || {};
     this._index = treeIndex(editor.nodes);
   }
 
@@ -90,7 +91,7 @@ export class MappingView {
 
     const sensor = mapping.platform === "sensor";
     const requiredAttribute = !!node.requires_attribute;
-    const canHaveUnit = sensor && !mapping.store_in_attribute && (node.is_number || !!mapping.unit);
+    const canHaveUnit = sensor && !mapping.store_in_attribute && (node.is_number || !!mapping.unit || mapping.conversion === "number");
     return `<div class="mapping-editor">
       <label>Home Assistant entity name
         <input data-path="${escapeHtml(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
@@ -98,11 +99,12 @@ export class MappingView {
       <label>Entity type
         <select data-path="${escapeHtml(node.path)}" data-field="platform">
           <option value="sensor" ${sensor ? "selected" : ""}>Sensor</option>
-          ${node.is_boolean || !sensor ? `<option value="binary_sensor" ${!sensor ? "selected" : ""}>Binary sensor</option>` : ""}
+          ${node.is_boolean || !sensor || node.kind === "null" || node.validConversions?.some(key => key !== "number") ? `<option value="binary_sensor" ${!sensor ? "selected" : ""}>Binary sensor</option>` : ""}
         </select>
         <small>${mapping.platform === "binary_sensor" ? "Binary sensors are designed for simple Yes/No or On/Off values." : "Sensors hold a value such as text, a number, or a timestamp."}</small>
       </label>
       ${sensor ? `<label class="check attribute-option"><input data-path="${escapeHtml(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute instead of the sensor state</b><small>Home Assistant sensor states are limited to 255 characters. Use this for long text or structured data.${requiredAttribute ? ` Required for this example (${escapeHtml(friendly)} cannot fit in a normal sensor state).` : ""}</small></span></label>` : ""}
+      ${this._formatControls(mapping, node)}
       ${canHaveUnit ? this._measurementControls(mapping) : ""}
       ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
       ${this._technical ? `<small>Technical path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
@@ -215,16 +217,40 @@ export class MappingView {
     </section>`;
   }
 
+  _formatControls(field, node) {
+    if (field.store_in_attribute) return "";
+    const path = escapeHtml(field.path);
+    const binary = field.platform === "binary_sensor";
+    const choices = Object.entries(this._options.conversions || {}).filter(([key]) =>
+      binary === (key !== "number") && (!node || node.validConversions?.includes(key) || key === field.conversion)
+    );
+    const options = (pairs, selected) => pairs.map(([key, label]) =>
+      `<option value="${escapeHtml(key)}" ${key === selected ? "selected" : ""}>${escapeHtml(label)}</option>`
+    ).join("");
+    const conversion = choices.length ? `<label>Input conversion<select data-path="${path}" data-field="conversion">
+      <option value="">Strict JSON types</option>${options(choices, field.conversion)}</select></label>` : "";
+    if (binary) return conversion + `<label>Binary sensor type<select data-field="preset" data-path="${path}">
+      <option value="">Generic</option>${options((this._options.binary_classes || []).map(k => [k, k.charAt(0).toUpperCase()+k.slice(1)]), field.preset)}</select></label>`;
+    const timestamp = field.preset === "timestamp" || (!field.conversion && !field.unit &&
+      (node?.timestamp || (!node && field.exampleKind === "string")));
+    return conversion + (timestamp ? `<label>Time format<select data-field="preset" data-path="${path}">
+      <option value="">Plain text</option>${options([["timestamp", "ISO 8601 with time zone"]], field.preset)}</select></label>` : "");
+  }
+
   _measurementControls(field) {
     const path = escapeHtml(field.path);
     const presets = this._presets;
     const preset = presets[field.preset];
+    const suggestions = Object.entries(presets).filter(([key, item]) =>
+      (!field.unit || item.units.includes(field.unit)) && (field.name.toLowerCase().includes(key) ||
+        (field.unit && Object.values(presets).filter(p => p.units.includes(field.unit)).length === 1)));
+    const hint = !preset && suggestions.length === 1 ? `Suggested: ${escapeHtml(suggestions[0][1].label)}. ` : "";
     return `<label>Measurement preset
       <select data-path="${path}" data-field="preset">
         <option value="">Generic sensor</option>
         ${Object.entries(presets).map(([key, item]) => `<option value="${escapeHtml(key)}" ${field.preset === key ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
       </select>
-      <small>${field.preset === "energy_increasing" ? "Use only for an increasing meter. Home Assistant treats a decrease as a reset." : "Choose a preset to enable long-term statistics for this measurement."}</small>
+      <small>${hint}${field.preset === "energy_increasing" ? "Use only for an increasing meter. Home Assistant treats a decrease as a reset." : "Choose a preset to enable long-term statistics for this measurement."}</small>
     </label>
     <label>Unit of measurement
       ${preset
@@ -244,11 +270,12 @@ export class MappingView {
         const field = editor.mappings.get(old.path);
         if (!field) return `<div class="info-box"><b>${escapeHtml(old.name)} will be removed</b><div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
         const pending = !savedMappings(editor).has(old.path);
-        const numeric = field.platform === "sensor" && !field.store_in_attribute && (this._index.byPath.get(old.path)?.is_number || old.exampleKind === "number" || field.unit);
+        const numeric = field.platform === "sensor" && !field.store_in_attribute && (this._index.byPath.get(old.path)?.is_number || old.exampleKind === "number" || field.conversion === "number" || field.unit);
         return `<section class="tree-node">
           <div class="entity-heading"><b>${escapeHtml(field.name)}${pending ? " · Pending addition" : ""}</b><small>${escapeHtml(field.path || "$")} · ${this._entityType(field)}</small></div>
           <div class="mapping-editor">
             <label>Home Assistant entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
+            ${this._formatControls(field, this._index.byPath.get(old.path))}
             ${numeric ? this._measurementControls(field) : ""}
             <div><button data-action="remove-mapping" data-path="${path}">Remove mapping</button></div>
           </div>
@@ -270,7 +297,8 @@ export class MappingView {
       const field = after || before;
       const changedType = before && after && typeChanged(after, before);
       const details = [];
-      const presetLabel = (item) => this._presets?.[item?.preset]?.label || "Generic sensor";
+      const presetLabel = (item) => this._presets?.[item?.preset]?.label || item?.preset || "Generic sensor";
+      if (before && after && before.conversion !== after.conversion) details.push("Input conversion changed");
       if (before && after && before.preset !== after.preset) details.push(`Preset from ${presetLabel(before)} to ${presetLabel(after)}`);
       if (before && after && before.name !== after.name) details.push(`Name from ${before.name} to ${after.name}`);
       if (before && after && before.unit !== after.unit) details.push(`Unit from ${before.unit || "none"} to ${after.unit || "none"}`);
@@ -279,7 +307,7 @@ export class MappingView {
       if (changedType && before.platform !== after.platform) details.push("A different entity ID will be created.");
       const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
       const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleProblem(after, this._index.byPath.get(path));
-      return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapeHtml(path || "$")}</code> · ${this._entityType(field)}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
+      return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapeHtml(path || "$")}</code> · ${this._entityType(field)}${field.conversion ? ` · ${escapeHtml(this._options.conversions?.[field.conversion] || field.conversion)}` : ""}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
         ${details.map((detail) => `<small>${escapeHtml(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}</div></li>`;
     });

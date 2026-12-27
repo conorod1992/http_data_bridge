@@ -53,10 +53,10 @@ def _legacy_kind(field: dict[str, Any], has_children: bool) -> str:
     return "string"
 
 
-def _insert(root: list[Any], parts: list[str], kinds: list[str]) -> bool:
+def _insert(root: list[Any], parts: list[str], kinds: list[str], example: JsonValue = None) -> bool:
     """Merge a compatible path, allowing group and child mappings to overlap."""
     parent = root
-    for key, kind in zip(["0", *parts], kinds, strict=True):
+    for depth, (key, kind) in enumerate(zip(["0", *parts], kinds, strict=True)):
         if isinstance(parent, list):
             index = int(key)
             parent.extend([_EMPTY_SLOT] * max(0, index + 1 - len(parent)))
@@ -65,6 +65,8 @@ def _insert(root: list[Any], parts: list[str], kinds: list[str]) -> bool:
             current = parent.get(key, _EMPTY_SLOT)
         if current is _EMPTY_SLOT:
             current = {} if kind == "object" else [] if kind == "array" else _SYNTHETIC[kind]
+            if depth == len(parts) and example is not None:
+                current = example
             if isinstance(parent, list):
                 parent[index] = current
             else:
@@ -121,7 +123,12 @@ def sender_example(
             omitted = True
             continue
         remaining -= cost
-        if not _insert(root, parts, kinds):
+        example = {
+            "number": "21.4", "on_off": "ON", "true_false": "true", "zero_one": 1,
+        }.get(field.get("conversion"))
+        if field.get("preset") == "timestamp":
+            example = "2026-01-01T12:00:00Z"
+        if not _insert(root, parts, kinds, example):
             conflicts.append(path)
 
     return {

@@ -264,6 +264,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._editor) return;
     const key = target.dataset.key;
     if (key === "enabled" && target instanceof HTMLInputElement) this._editor.enabled = target.checked;
+    if (["partial", "changesOnly", "rotate"].includes(key)) this._editor[key] = target.checked;
     if (key === "local" && target instanceof HTMLInputElement) this._editor.localOnly = target.checked;
     if (key === "method") this._editor.method = target.value;
     if (key === "use-sample") this._editor.useSampleValues = target.checked;
@@ -290,15 +291,22 @@ class HttpDataBridgePanel extends HTMLElement {
 
     const mapping = this._editor.mappings.get(path);
     if (!mapping) return;
+    if (field === "conversion") {
+      mapping.conversion = target.value;
+      if (mapping.conversion && mapping.preset === "timestamp") mapping.preset = "";
+      this._render();
+    }
     if (field === "preset") {
       mapping.preset = target.value;
-      const preset = this._data?.presets?.[mapping.preset];
+      if (mapping.preset === "timestamp") Object.assign(mapping, { unit: "", conversion: "" });
+      const preset = mapping.platform === "sensor" && this._data?.presets?.[mapping.preset];
       if (preset && !preset.units.includes(mapping.unit)) mapping.unit = preset.units[0];
       this._render();
     }
     if (field === "unit") mapping.unit = target.value;
     if (field === "platform") {
       mapping.platform = target.value;
+      mapping.conversion = mapping.preset = "";
       if (mapping.platform === "binary_sensor") {
         mapping.store_in_attribute = false;
         mapping.unit = "";
@@ -308,7 +316,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (field === "store" && target instanceof HTMLInputElement) {
       mapping.store_in_attribute = target.checked;
-      if (mapping.store_in_attribute) Object.assign(mapping, { unit: "", preset: "" });
+      if (mapping.store_in_attribute) Object.assign(mapping, { unit: "", preset: "", conversion: "" });
       this._render();
     }
   }
@@ -785,7 +793,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._editor.mode === "add" && !this._editor.mappings.size) return "Choose at least one value to add to Home Assistant.";
     for (const mapping of this._editor.mappings.values()) {
       if (!mapping.name.trim()) return "Every selected value needs an entity name.";
-      if (mapping.preset && !this._data?.presets?.[mapping.preset]?.units.includes(mapping.unit)) {
+      if (mapping.platform === "sensor" && mapping.preset && mapping.preset !== "timestamp" && !this._data?.presets?.[mapping.preset]?.units.includes(mapping.unit)) {
         return `Choose an appropriate unit for ${mapping.name}.`;
       }
       const node = this._nodeMap().get(mapping.path);
@@ -820,6 +828,8 @@ class HttpDataBridgePanel extends HTMLElement {
         name: editor.name.trim(),
         enabled: !!editor.enabled,
         local_only: !!editor.localOnly,
+        partial: !!editor.partial, changes_only: !!editor.changesOnly,
+        ...(settingsOnly && editor.rotate ? {rotate:true} : {}),
         stale_after: editor.staleMode === "duration" ? Number(editor.staleDuration) : 0,
         replace_mappings: useDraft,
         fields: settingsOnly
@@ -829,6 +839,7 @@ class HttpDataBridgePanel extends HTMLElement {
               name: mapping.name.trim(),
               platform: mapping.platform,
               ...(mapping.store_in_attribute ? { store_in_attribute: true } : {}),
+              ...(mapping.conversion ? {conversion:mapping.conversion} : {}),
               ...(mapping.preset ? { preset: mapping.preset } : {}),
               ...(!mapping.store_in_attribute && mapping.unit.trim()
                 ? { unit: mapping.unit.trim() }
@@ -863,7 +874,8 @@ class HttpDataBridgePanel extends HTMLElement {
       };
       this._data = { ...this._data, sources: [...(this._data?.sources || []).filter((item) => item.source_id !== source.source_id), source] };
       this._notice = result.created ? "Source saved." : "Changes saved.";
-      if (result.created) this._openSender(source, result);
+      if (data.rotate) this._notice = "URL replaced. Update every sender with the new permanent address.";
+      if (result.created || data.rotate) this._openSender(source, result);
       this._render();
       await this._refreshAfterWrite();
     } catch (error) {
@@ -918,7 +930,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _sameMapping(a, b) {
     if (!a || !b) return a === b;
-    return a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !typeChanged(a, b);
+    return (a.conversion || "") === (b.conversion || "") && a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !typeChanged(a, b);
   }
 
   _restorePendingEdits(editor, source) {
@@ -958,6 +970,9 @@ class HttpDataBridgePanel extends HTMLElement {
     Object.assign(editor, {
       baseline: source, revision: current.revision, existing: current.existing, mappings: current.mappings,
       name: current.name, enabled: current.enabled, localOnly: current.localOnly,
+      partial: editor.partial !== !!editor.baseline?.partial ? editor.partial : current.partial,
+      changesOnly: editor.changesOnly !== !!editor.baseline?.changes_only ? editor.changesOnly : current.changesOnly,
+      rotate: false,
       staleMode: current.staleMode, staleDuration: current.staleDuration, revisionConflict: false,
     });
     return overlappingEdits;
@@ -1174,6 +1189,8 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _unmatched(reason) {
     return ({
+      retained: "Previous value kept. Its original timeout still applies.",
+      expected_timestamp: "Send an ISO 8601 timestamp with a time zone.",
       missing: "Field missing. Include this JSON path in the next request.",
       expected_boolean: "Send true or false without quotes.",
       expected_number: "Send a JSON number without quotes for this unit.",
@@ -1187,6 +1204,7 @@ class HttpDataBridgePanel extends HTMLElement {
   _observation(source, showEntities = false) {
     if (!source) return '<div class="observation"><b>Source deleted</b></div>';
     if (!source.endpoint_ready) {
+      if (source.integration_status === "setup_retry") return '<div class="observation problem">Setup delayed. Home Assistant will retry.</div>';
       if (source.integration_status === "disabled" || source.integration_status === "not_loaded") {
         return '<div class="observation"><b>' + this._status(source.status, source) +
           '</b><small>Check HTTP Data Bridge in Settings → Devices &amp; services.</small></div>';
@@ -1209,8 +1227,8 @@ class HttpDataBridgePanel extends HTMLElement {
       return reason ? [`<li><b>${escapeHtml(field.name)}</b> · ${this._unmatched(reason)}</li>`] : [];
     }) : [];
     return `<div class="observation ${request.result === "partial" ? "problem" : "received"}">
-      <b>${request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
-      <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings</small>
+      <b>${request.retained && request.retained + request.applied === request.total ? "Valid partial update received" : request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
+      <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings${request.retained ? ` · Kept ${request.retained}` : ""}</small>
       ${problems.length ? `<ul>${problems.join("")}</ul>` : ""}
     </div>`;
   }
@@ -1245,7 +1263,7 @@ class HttpDataBridgePanel extends HTMLElement {
           ? `<span class="muted">${field.disabled ? "Disabled in Home Assistant" : "Unavailable"}</span>`
           : field.attribute_backed
             ? `<button data-action="view" data-id="${escapeHtml(source.source_id)}" data-path="${escapeHtml(field.path)}">View value</button>`
-            : escapeHtml(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
+            : field.value === null ? "Unknown" : escapeHtml(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
         const type = field.attribute_backed
           ? "Sensor · value stored in attribute"
           : field.platform === "binary_sensor"
@@ -1265,6 +1283,8 @@ class HttpDataBridgePanel extends HTMLElement {
           <small>${this._endpointLabel(this._endpointKind(source))}</small>
         </div>
         <div class="actions">
+          ${source.partial ? "<small>Partial updates</small>" : ""}
+          ${source.overdue ? "<small>Update overdue</small>" : ""}
           <span class="status ${escapeHtml(source.status)}">${escapeHtml(this._status(source.status, source))}</span>
           <button data-action="entities" data-id="${escapeHtml(source.source_id)}">Edit entities</button>
           <button data-action="edit" data-id="${escapeHtml(source.source_id)}">Source settings</button>
@@ -1305,6 +1325,11 @@ class HttpDataBridgePanel extends HTMLElement {
         <input data-key="stale" type="number" min="1" step="1" value="${escapeHtml(editor.staleDuration)}" ${editor.durationError ? 'aria-invalid="true" aria-describedby="duration-error"' : ""}>
         ${editor.durationError ? `<small id="duration-error" class="problem" role="alert">${escapeHtml(editor.durationError)}</small>` : ""}
       </label>`}
+      <label class="check"><input data-key="partial" type="checkbox" ${editor.partial ? "checked" : ""}>Keep missing fields until their own timeout</label>
+      <small>Leave off for complete snapshots. Explicit null means unknown.</small>
+      <label class="check"><input data-key="changesOnly" type="checkbox" ${editor.changesOnly ? "checked" : ""}>Timestamp attribute sensors only when values change</label>
+      <small>Reduces duplicate history. Last received still tracks every accepted request.</small>
+      ${editor.sourceId ? `<label class="check"><input data-key="rotate" type="checkbox" ${editor.rotate ? "checked" : ""}>Regenerate webhook URL on save</label><small>Retires the current URL. You must update every sender.</small>` : ""}
       <label class="check"><input data-key="enabled" type="checkbox" ${editor.enabled ? "checked" : ""}>Enable source</label>
       <label class="check"><input data-key="local" type="checkbox" ${editor.localOnly ? "checked" : ""}>Only allow local network requests</label>
       ${editor.mode === "add" ? this._sampleMethods() : ""}
@@ -1359,7 +1384,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _mappingView() {
-    return new MappingView(this._editor, this._expanded, this._technical, this._data?.presets);
+    return new MappingView(this._editor, this._expanded, this._technical, this._data?.presets, this._data);
   }
 
   _mappingsStep() {
@@ -1658,6 +1683,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const preview = this._preview;
     if (!preview) return "";
     const labels = {
+      retain: "Would keep previous value", retain_unavailable: "Would stay unavailable",
       update: "Would update", unknown: "Would become unknown",
       unavailable: "Would become unavailable", disabled: "Disabled in Home Assistant",
       unregistered: "Entity is not registered", source_disabled: "Source is disabled",
@@ -1671,7 +1697,7 @@ class HttpDataBridgePanel extends HTMLElement {
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${escapeHtml(preview.source.name)}</small></div>
         <button data-action="preview-close">Close</button></div>
       <div class="modal-body">
-        <p>Paste a complete JSON snapshot. Missing fields would become unavailable. This check leaves live readings and timestamps unchanged.</p>
+        <p>${preview.source.partial ? "Paste an update. Omitted values keep their original timeout." : "Paste a complete JSON snapshot. Missing fields would become unavailable."} This check leaves live readings and timestamps unchanged.</p>
         <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">${escapeHtml(preview.raw)}</textarea></label>
         <button data-action="preview-run" class="primary" ${preview.loading ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
         <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${escapeHtml(preview.error)}</p>` : ""}

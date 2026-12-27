@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import math
@@ -292,10 +293,48 @@ def normalise_sensor_value(value: JsonValue) -> str | int | float | None:
     return None
 
 
+def converted_value(field: dict[str, Any], value: JsonValue) -> JsonValue:
+    """Convert only explicitly selected formats. Keep raw values in storage."""
+    mode = field.get("conversion")
+    if mode == "number" and isinstance(value, str):
+        try:
+            number = parse_json(value)
+        except (ValueError, RecursionError):
+            return value
+        if type(number) in (float, int):
+            return number
+    if mode == "zero_one" and isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if mode in ("on_off", "true_false") and isinstance(value, str):
+        yes, no = mode.split("_")
+        if value.casefold() in (yes, no):
+            return value.casefold() == yes
+    return value
+
+
+def timestamp_value(value: JsonValue) -> datetime | None:
+    """Require a timezone so that the local date cannot silently shift."""
+    if isinstance(value, str) and "T" in value:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo:
+                return parsed.astimezone(UTC)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
 def mapping_value_problem(field: dict[str, Any], value: JsonValue) -> str | None:
     """Return a fixed diagnostic code when the entity cannot represent a value."""
     platform = str(field.get(FIELD_PLATFORM, ""))
 
+    if value is None:
+        return None
+    value = converted_value(field, value)
+    if field.get("preset") == "timestamp":
+        return None if timestamp_value(value) else "expected_timestamp"
+    if field.get("conversion") == "number" and (not isinstance(value, (int, float)) or isinstance(value, bool)):
+        return "expected_number"
     if platform == PLATFORM_BINARY_SENSOR:
         return None if isinstance(value, bool) else "expected_boolean"
 

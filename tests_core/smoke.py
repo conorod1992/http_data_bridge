@@ -219,6 +219,7 @@ async def check_history(hass, work, session, base, call):
     added = await call(
         "source/save",
         name="Archive",
+        changes_only=True,
         enabled=True,
         local_only=True,
         stale_after=0,
@@ -237,7 +238,7 @@ async def check_history(hass, work, session, base, call):
     url = base + urlsplit(added["webhook_url"]).path
     sid = added["source_id"]
     entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, sid + ":/details")
-    for i in [1, 2]:
+    for i in [1, 1, 2]:
         marker = {"note": "REVIEW_ATTRIBUTE_VALUE", "readings": [1, 2, i]}
         async with session.post(
             url, json={"details": marker, "irrelevant": "UNMAPPED_DATA"}
@@ -245,7 +246,7 @@ async def check_history(hass, work, session, base, call):
             assert response.status == 200 and (await response.json())["ok"]
         await hass.async_block_till_done()
         assert hass.states.get(entity_id).attributes["value"] == marker
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.05)
     listing = next(s for s in (await call("sources"))["sources"] if s["source_id"] == sid)
     assert listing["fields"][0]["value"] is None
     assert (await call("attribute_value", source_id=sid, path="/details"))["value"] == marker
@@ -276,7 +277,7 @@ async def check_history(hass, work, session, base, call):
         "value recorded",
         attr_recorded,
     )
-    assert len(updated) >= 2 and not attr_recorded and "REVIEW_ATTRIBUTE_VALUE" not in repr(rows)
+    assert len(updated) == 2 and not attr_recorded and "REVIEW_ATTRIBUTE_VALUE" not in repr(rows)
     await call("source/delete", source_id=sid, revision=listing["revision"])
     await hass.async_block_till_done()
 

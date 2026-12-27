@@ -67,7 +67,7 @@ from .helpers import (
     suggested_names,
     validate_stale_after,
 )
-from .presets import PRESETS, apply_preset
+from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS, apply_conversion, apply_preset
 from .senders import sender_examples
 from .webhooks import (
     PayloadValidationError,
@@ -132,6 +132,12 @@ def _parse_sample(raw: str) -> JsonValue:
 def _selectable_fields(sample: JsonValue) -> dict[str, JsonValue]:
     """Return every selectable JSON node, including root and containers."""
     return dict(iter_json_nodes(sample))
+
+
+def _choices(items: dict[str, str]) -> selector.SelectSelector:
+    return selector.SelectSelector(selector.SelectSelectorConfig(options=[
+        selector.SelectOptionDict(value=key, label=label) for key, label in items.items()
+    ]))
 
 
 def _requires_attribute_storage(value: JsonValue) -> bool:
@@ -212,6 +218,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Initialize flow state."""
         self._source_name = "Push source"
         self._source_id = ""
+        self._options = {}
+        self._rotate = False
         self._stale_after = DEFAULT_STALE_AFTER
         self._local_only = False
         self._enabled = True
@@ -259,6 +267,10 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
             if not errors:
                 self._source_name = source_name
+                self._options = {
+                    key: user_input.get(key, self._original_data.get(key, False))
+                    for key in ("partial", "changes_only")
+                }
                 self._stale_after = stale_after
                 self._local_only = bool(user_input[CONF_LOCAL_ONLY])
                 self._enabled = bool(user_input[CONF_ENABLED])
@@ -307,11 +319,19 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
             if not errors:
                 self._source_name = source_name
+                self._options = {
+                    key: user_input.get(key, self._original_data.get(key, False))
+                    for key in ("partial", "changes_only")
+                }
                 self._stale_after = stale_after
                 self._local_only = bool(user_input[CONF_LOCAL_ONLY])
                 self._enabled = bool(user_input[CONF_ENABLED])
 
                 method = str(user_input[CONF_SAMPLE_METHOD])
+                self._rotate = bool(user_input.get("rotate"))
+                if self._rotate:
+                    self._webhook_id = webhook.async_generate_id()
+                    self._cloudhook_url = None
                 if method == SAMPLE_METHOD_KEEP:
                     return await self.async_step_confirm_existing()
                 if method == SAMPLE_METHOD_LIVE:
@@ -354,6 +374,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     CONF_STALE_AFTER,
                     default=values.get(CONF_STALE_AFTER, DEFAULT_STALE_AFTER),
                 ): _STALE_SELECTOR,
+                vol.Optional("partial", default=values.get("partial", False)): selector.BooleanSelector(),
+                vol.Optional("changes_only", default=values.get("changes_only", False)): selector.BooleanSelector(),
+                **({vol.Optional("rotate", default=False): selector.BooleanSelector()} if reconfigure else {}),
                 vol.Required(
                     CONF_LOCAL_ONLY,
                     default=values.get(CONF_LOCAL_ONLY, False),
@@ -500,8 +523,15 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
             if not entity_name:
                 errors[FIELD_NAME] = "empty_name"
-            if platform == PLATFORM_BINARY_SENSOR and not is_boolean:
-                errors[FIELD_PLATFORM] = "binary_requires_boolean"
+            if platform == PLATFORM_BINARY_SENSOR:
+                candidate = {FIELD_PLATFORM: platform}
+                try:
+                    apply_conversion(candidate, user_input.get("conversion", ""))
+                    apply_preset(candidate, user_input.get("binary_class", ""))
+                    if mapping_value_problem(candidate, sample):
+                        errors[FIELD_PLATFORM] = "binary_requires_boolean"
+                except ValueError:
+                    errors[FIELD_PLATFORM] = "binary_requires_boolean"
 
             if not errors:
                 field: dict[str, Any] = {
@@ -513,13 +543,14 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     self._pending_field = field
                     return await self.async_step_configure_sensor()
 
+                field.update(candidate)
                 self._field_configs.append(field)
                 return await self._advance_field()
 
         platform_options = [
             selector.SelectOptionDict(value=PLATFORM_SENSOR, label="Sensor")
         ]
-        if is_boolean:
+        if not isinstance(sample, (list, dict)):
             platform_options.insert(
                 0,
                 selector.SelectOptionDict(
@@ -548,6 +579,14 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 selector.SelectSelectorConfig(options=platform_options)
             ),
         }
+
+        if not isinstance(sample, (list, dict)):
+            schema[vol.Optional("conversion", default=(user_input or {}).get("conversion", ""))] = _choices(
+                {"": "Strict boolean", **{k: v for k, v in CONVERSIONS.items() if k != "number"}}
+            )
+            schema[vol.Optional("binary_class", default=(user_input or {}).get("binary_class", ""))] = _choices(
+                {"": "Generic", **{key: key.capitalize() for key in BINARY_CLASSES}}
+            )
 
         type_guidance = (
             "Binary sensor is recommended for JSON true/false and represents an "
@@ -597,9 +636,10 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     field[FIELD_UNIT] = unit
                 try:
                     apply_preset(field, str(user_input.get(FIELD_PRESET, "")))
+                    apply_conversion(field, user_input.get("conversion", ""))
                 except ValueError:
                     errors[FIELD_PRESET] = "invalid_preset"
-                if field.get(FIELD_PRESET) and mapping_value_problem(field, sample):
+                if mapping_value_problem(field, sample):
                     errors[FIELD_PRESET] = "invalid_preset"
                 if not errors:
                     self._field_configs.append(field)
@@ -616,8 +656,14 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 ),
             ): selector.BooleanSelector(),
         }
-        if is_number:
+        if isinstance(sample, str) and not requires_attribute:
+            schema[vol.Optional("conversion", default=(user_input or {}).get("conversion", ""))] = _choices(
+                {"": "Strict", "number": CONVERSIONS["number"]}
+            )
+        if is_number or isinstance(sample, str) and not requires_attribute:
             options = [selector.SelectOptionDict(value="", label="Generic sensor")]
+            if isinstance(sample, str):
+                options.append(selector.SelectOptionDict(value="timestamp", label="ISO 8601 timestamp"))
             options.extend(
                 selector.SelectOptionDict(
                     value=key, label=f"{preset.label} ({', '.join(preset.units)})"
@@ -702,9 +748,11 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     def _mapping_review(self) -> str:
         def details(field: dict[str, Any]) -> str:
             preset = PRESETS.get(field.get(FIELD_PRESET))
-            label = preset.label if preset else (
+            label = preset.label if preset else field.get(FIELD_PRESET) or (
                 "Attribute" if field.get(FIELD_STORE_IN_ATTRIBUTE) else field[FIELD_PLATFORM]
             )
+            if conversion := field.get("conversion"):
+                label += f" · {CONVERSIONS[conversion]}"
             unit = f" · {field[FIELD_UNIT]}" if field.get(FIELD_UNIT) else ""
             return f" · `{field[FIELD_PATH] or '$'}` · {label}{unit}"
 
@@ -834,6 +882,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         fields, shapes = self._mappings_for_save()
         data: dict[str, Any] = {
+            **self._options,
             CONF_SOURCE_NAME: self._source_name,
             CONF_SOURCE_ID: self._source_id,
             CONF_WEBHOOK_ID: self._webhook_id,
@@ -848,7 +897,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         if subentry is not None:
             # Keep current Cloud metadata through the commit. The runtime
             # decides whether to reuse the URL or clean it up after the reload.
-            if cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL):
+            if not self._rotate and (cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL)):
                 data[CONF_CLOUDHOOK_URL] = cloudhook_url
             self._committed = True
             return self.async_update_and_abort(

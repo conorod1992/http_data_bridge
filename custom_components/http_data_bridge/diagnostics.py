@@ -53,6 +53,10 @@ async def async_get_config_entry_diagnostics(
         reason = (runtime.last_request or {}).get("reason") if runtime else None
         sources.append(
             {
+                "partial": bool(subentry.data.get("partial")),
+                "changes_only": bool(subentry.data.get("changes_only")),
+                "overdue": runtime.overdue if runtime else None,
+                "conversions": sum(bool(field.get("conversion")) for field in subentry.data.get(CONF_FIELDS, [])),
                 "enabled": bool(subentry.data.get(CONF_ENABLED, True)),
                 "local_only": bool(subentry.data.get(CONF_LOCAL_ONLY, False)),
                 "registered": bool(runtime and runtime.webhook_registered),

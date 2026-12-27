@@ -637,3 +637,37 @@ async def test_late_cloud_start_and_bounded_timeout_while_local_source_runs(
         await hass.async_block_till_done()
         assert remote.data[CONF_CLOUDHOOK_URL] == "https://hooks.example/restored"
         assert entry.runtime_data.sources[original.subentry_id] is runtime
+
+
+async def test_rotation_keeps_new_cloud_url_while_old_cleanup_retries(
+    hass, entry_factory, hass_ws_client
+):
+    from custom_components.http_data_bridge.cleanup import pending_cleanup
+
+    cloud = _fake_cloud(cloudhook_url="https://hooks.example/new")
+    cloud.async_delete_cloudhook.side_effect = TimeoutError()
+    hass.config.components.add("cloud")
+    entry = entry_factory(extra_source_data={CONF_CLOUDHOOK_URL: "https://hooks.example/old"})
+    with patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        old = entry.runtime_data.sources["test-source-subentry"].webhook_id
+        ws = await hass_ws_client(hass)
+        await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+        source = (await ws.receive_json())["result"]["sources"][0]
+        await ws.send_json_auto_id({
+            "type": f"{DOMAIN}/source/save", "source_id": source["source_id"],
+            "revision": source["revision"], "name": source["name"], "enabled": True,
+            "local_only": False, "stale_after": 0, "replace_mappings": False, "rotate": True,
+        })
+        assert (await ws.receive_json())["success"]
+        await hass.async_block_till_done()
+        runtime = entry.runtime_data.sources["test-source-subentry"]
+        assert runtime.webhook_id != old
+        assert runtime.subentry.data[CONF_CLOUDHOOK_URL] == "https://hooks.example/new"
+        cloud.async_delete_cloudhook.assert_awaited_once_with(hass, old)
+        queue = pending_cleanup(hass)
+        assert queue.counts["cloudhooks"] == 1
+        cloud.async_delete_cloudhook.side_effect = None
+        await queue.async_run()
+        assert queue.counts["cloudhooks"] == 0
+        cloud.async_delete_cloudhook.assert_awaited_with(hass, old)

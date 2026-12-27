@@ -338,6 +338,9 @@ class HttpDataBridgeRuntime:
         self.title = subentry.title
         self.source_id = str(subentry.data[CONF_SOURCE_ID])
         self.values: dict[str, JsonValue] = {}
+        self.started_at = dt_util.utcnow()
+        self.field_times: dict[str, datetime] = {}
+        self.changed_at: dict[str, datetime] = {}
         self.last_received: datetime | None = None
         self.last_request: dict[str, Any] | None = None
         self.webhook_registered = False
@@ -393,10 +396,29 @@ class HttpDataBridgeRuntime:
         age = (dt_util.utcnow() - self.last_received).total_seconds()
         return age < stale_after
 
+    def field_fresh(self, path: str) -> bool:
+        """Retaining a value must never renew its freshness."""
+        if not self.available or path not in self.values:
+            return False
+        at = self.field_times.get(path, self.last_received)
+        return not self.stale_after or (dt_util.utcnow() - at).total_seconds() < self.stale_after
+
+    @property
+    def overdue(self) -> bool | None:
+        """Allow one full grace period before the first receipt."""
+        if not self.enabled or not self.stale_after:
+            return None
+        if self.last_received:
+            return not self.available
+        if (dt_util.utcnow() - self.started_at).total_seconds() >= self.stale_after:
+            return True
+        return None
+
     async def async_load(self) -> None:
         """Load the last selected values from storage."""
         stored = await self._store.async_load()
         if not isinstance(stored, dict):
+            self._schedule_stale_timer()
             return
 
         configured_paths = {
@@ -417,6 +439,14 @@ class HttpDataBridgeRuntime:
             if parsed is not None:
                 self.last_received = dt_util.as_utc(parsed)
 
+        # Old stores contain one timestamp for the whole snapshot.
+        if self.last_received:
+            for path in self.values:
+                for key, times in (("field_times", self.field_times), ("changed_at", self.changed_at)):
+                    raw = stored.get(key, {}).get(path)
+                    at = dt_util.parse_datetime(raw) if isinstance(raw, str) else None
+                    times[path] = dt_util.as_utc(at) if at else self.last_received
+
         if isinstance(stored_values, dict) and set(stored_values) != set(self.values):
             self._schedule_checkpoint()
 
@@ -434,7 +464,11 @@ class HttpDataBridgeRuntime:
             try:
                 value = get_by_pointer(payload, path)
             except KeyError:
-                unmatched[str(index)] = "missing"
+                if self.config.get("partial") and path in self.values:
+                    new_values[path] = self.values[path]
+                    unmatched[str(index)] = "retained"
+                else:
+                    unmatched[str(index)] = "missing"
                 continue
 
             if problem := mapping_value_problem(field, value):
@@ -457,13 +491,29 @@ class HttpDataBridgeRuntime:
         ):
             return False
         fields = self.config.get(CONF_FIELDS, [])
-        self.values, unmatched = self.evaluate_payload(payload)
-        self.last_received = dt_util.utcnow()
+        values, unmatched = self.evaluate_payload(payload)
+        now = dt_util.utcnow()
+        retained = {
+            fields[int(i)][FIELD_PATH] for i, reason in unmatched.items() if reason == "retained"
+        }
+        self.field_times = {
+            path: self.field_times.get(path, self.last_received or now) if path in retained else now
+            for path in values
+        }
+        self.changed_at = {
+            path: self.changed_at.get(path, now)
+            if path in self.values and type(self.values[path]) is type(value)
+            and self.values[path] == value else now
+            for path, value in values.items()
+        }
+        self.values = values
+        self.last_received = now
         self.last_request = {
             "at": self.last_received.isoformat(),
             "result": "partial" if unmatched else "applied",
             "applied": len(fields) - len(unmatched),
             "total": len(fields),
+            "retained": len(retained),
             "unmatched": unmatched,
         }
         self._schedule_checkpoint()
@@ -497,6 +547,8 @@ class HttpDataBridgeRuntime:
         """Return the minimal data persisted for this source."""
         return {
             "values": self.values,
+            "field_times": {path: at.isoformat() for path, at in self.field_times.items()},
+            "changed_at": {path: at.isoformat() for path, at in self.changed_at.items()},
             "last_received": (
                 self.last_received.isoformat() if self.last_received is not None else None
             ),
@@ -552,12 +604,16 @@ class HttpDataBridgeRuntime:
             self._cancel_stale_timer()
             self._cancel_stale_timer = None
 
-        if self.last_received is None or self.stale_after <= 0:
+        if not self.enabled or self.stale_after <= 0 or self._retired:
             return
 
-        age = (dt_util.utcnow() - self.last_received).total_seconds()
-        remaining = self.stale_after - age
-        if remaining <= 0:
+        now = dt_util.utcnow()
+        times = {self.last_received or self.started_at}
+        # Retained values can still have earlier deadlines after partial mode is turned off.
+        times.update(self.field_times.values())
+        delays = (self.stale_after - (now - at).total_seconds() for at in times)
+        remaining = min((delay for delay in delays if delay > 0), default=None)
+        if remaining is None:
             return
 
         self._cancel_stale_timer = async_call_later(
