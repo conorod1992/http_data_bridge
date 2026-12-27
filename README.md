@@ -67,6 +67,8 @@ For a large message, use `--data-binary @payload.json` with a UTF-8 file. The pa
 | HTTP 413 | The payload exceeds the size limit. |
 | HTTP 503 with `source_changed` | The source changed while receiving data. Once it is ready, retry with the **current** complete snapshot. |
 
+The permanent reply also reports `matched`, `total` and `result` (applied, partial or no_matches). Zero matches still accepts the snapshot. Disabled sources have no registered handler and Home Assistant may return an empty 200. Always check the JSON confirmation.
+
 The bridge accepts up to **256 KiB (262,144 bytes)** inclusive and up to **128 levels** below the root. Use finite JSON numbers. Integer literals must be between `-9223372036854775808` and `18446744073709551615` inclusive anywhere in the document, including nested and unselected fields. Quote identifiers such as `"9007199254740993"` to preserve digits across senders and clients. An invalid document leaves the previous snapshot intact.
 
 ### Check a snapshot before sending it

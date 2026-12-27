@@ -268,6 +268,7 @@ async def _source_snapshot(
             enabled and not local_only and not cloudhook_url
             and (subentry.data.get(CONF_CLOUDHOOK_URL) or cloud_connected(hass))
         ),
+        "integration_status": "disabled" if entry.disabled_by else entry.state.value,
         "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered),
         "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
         "example": sender_example(configured_fields, shapes),

@@ -182,4 +182,9 @@ async def async_handle_payload_request(runtime: Any, request: Request) -> Respon
 
     if not await runtime.async_accept_payload(payload):
         return json_response({"ok": False, "error": "source_changed"}, status=503)
-    return json_response({"ok": True})
+    outcome = runtime.last_request
+    matched, total = outcome["applied"], outcome["total"]
+    return json_response({
+        "ok": True, "matched": matched, "total": total,
+        "result": "no_matches" if not matched else outcome["result"],
+    })

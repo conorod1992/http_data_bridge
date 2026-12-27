@@ -48,6 +48,17 @@ def _snapshot(path):
     return json.loads(path.read_text(encoding="utf-8"))["data"]["values"]
 
 
+async def test_clock_rollback_reschedules_expiry(hass, entry_factory):
+    _, runtime = await _start(hass, entry_factory, stale_after=60)
+    await runtime.async_accept_payload({"temperature": 42})
+    runtime._cancel_stale_timer()
+    with patch.object(data, "async_call_later") as later:
+        runtime._async_stale(runtime.last_received)
+        assert later.call_count == 1
+        assert 0 < later.call_args.args[1] <= 60
+        assert later.call_args.args[2] == runtime._async_stale
+
+
 async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_client):
     """Pause a rename mid-swap. Another source must still ingest and publish."""
     entry, original = await _start(hass, entry_factory)
@@ -87,7 +98,7 @@ async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_c
             assert response.status == 503
             assert (await response.json())["error"] == "source_changed"
             response = await client.post("/api/webhook/second", json={"temperature": 24})
-            assert await response.json() == {"ok": True}
+            assert (await response.json())["ok"] is True
             entity_id = registry.async_get_entity_id("sensor", DOMAIN, "b:/temperature")
             assert hass.states.get(entity_id).state == "24"
         finally:

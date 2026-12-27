@@ -79,7 +79,7 @@ jobs:
   live-core:
     name: Core, Recorder and browsers (2026.12.3)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -91,7 +91,16 @@ jobs:
         run: |
           python -m pip install -r tests_core/requirements.txt
           python -m pip check
-          python -m playwright install --with-deps --only-shell chromium firefox webkit
+      - name: Install browser dependencies with bounded retries
+        timeout-minutes: 18
+        run: |
+          for attempt in 1 2 3; do
+            if timeout 320s python -m playwright install --with-deps --only-shell chromium firefox webkit; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
       - name: Exercise loopback HTTP, WebSocket, dashboard and history
         run: python tests_core/smoke.py --history --browser --shell
 

@@ -570,4 +570,8 @@ class HttpDataBridgeRuntime:
     def _async_stale(self, _now: datetime) -> None:
         """Notify entities when the source becomes stale."""
         self._cancel_stale_timer = None
+        if self._retired:
+            return
+        # The monotonic callback can fire before the wall-clock deadline.
+        self._schedule_stale_timer()
         self._notify_listeners()

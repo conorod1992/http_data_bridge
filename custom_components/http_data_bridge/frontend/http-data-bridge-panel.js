@@ -5,6 +5,10 @@ import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
 import { panelStyles } from "./styles.js";
 import { bridgeRequest, endpointUrl } from "./transport.js";
 
+// The HA custom-panel wrapper can rebuild its child after a hidden tab
+// resumes. Keep only a short-lived, same-document session for the same admin.
+let suspended;
+
 class HttpDataBridgePanel extends HTMLElement {
   static moduleUrl = import.meta.url;
 
@@ -44,7 +48,7 @@ class HttpDataBridgePanel extends HTMLElement {
   set hass(value) {
     this._hass = value;
     this._setMenuContext();
-    if (!this._data && !this._loading) void this._load();
+    if (!this._data && !this._loading && !this._refreshError) void this._load();
   }
 
   set narrow(value) {
@@ -69,7 +73,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._timer ??= setInterval(() => {
       if (document.visibilityState === "visible") {
         this._updateDraftTime();
-        void this._load(true);
+        if (!this._retryAt || Date.now() >= this._retryAt) void this._load(true);
       }
     }, 4000);
   }
@@ -81,7 +85,19 @@ class HttpDataBridgePanel extends HTMLElement {
     this._stopCapture();
     for (const timer of this._feedbackTimers.values()) clearTimeout(timer);
     this._feedbackTimers.clear();
-    if (this._editor) void this._closeEditor();
+    if (this._editor && document.hidden && this._hass?.user?.id && !this._busy) {
+      clearTimeout(suspended?.timer);
+      const editor = this._editor;
+      this._editor = null;
+      editor.polling = null;
+      editor.renewing = false;
+      suspended = {
+        editor, user: this._hass.user.id, entry: this._data?.entry_id,
+        timer: setTimeout(() => { suspended = null; }, 15 * 60 * 1000),
+      };
+    } else if (this._editor) {
+      void this._closeEditor();
+    }
   }
 
   async _ws(type, data = {}) {
@@ -98,7 +114,20 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!silent) this._render();
     try {
       await this._fetchSources();
+      this._retryAt = this._retryDelay = 0;
+      if (suspended && !this._editor && this.isConnected && this._data) {
+        const { editor, user, entry, timer } = suspended;
+        clearTimeout(timer);
+        suspended = null;
+        if (user === this._hass.user?.id && entry && entry === this._data.entry_id) {
+          this._editor = editor;
+          if (editor.captureId) void this._pollCapture();
+          else this._updateDraftTime();
+        }
+      }
     } catch (error) {
+      this._retryDelay = Math.min(60000, (this._retryDelay || 2000) * 2);
+      this._retryAt = Date.now() + this._retryDelay;
       this._refreshError = this._err(error);
     } finally {
       this._loading = false;
@@ -1158,6 +1187,10 @@ class HttpDataBridgePanel extends HTMLElement {
   _observation(source, showEntities = false) {
     if (!source) return '<div class="observation"><b>Source deleted</b></div>';
     if (!source.endpoint_ready) {
+      if (source.integration_status === "disabled" || source.integration_status === "not_loaded") {
+        return '<div class="observation"><b>' + this._status(source.status, source) +
+          '</b><small>Check HTTP Data Bridge in Settings → Devices &amp; services.</small></div>';
+      }
       if (source.enabled && source.endpoint_failed) {
         return '<div class="observation problem"><b>Endpoint unavailable</b><small>Check HTTP Data Bridge in Home Assistant Settings for the setup error.</small></div>';
       }
@@ -1182,7 +1215,11 @@ class HttpDataBridgePanel extends HTMLElement {
     </div>`;
   }
 
-  _status(status) {
+  _status(status, source) {
+    if (source?.integration_status === "disabled") return "Integration disabled";
+    if (source?.integration_status === "not_loaded") return "Integration unloaded";
+    if (source?.endpoint_failed) return "Setup failed";
+    if (source?.integration_status === "setup_retry") return "Setup retry pending";
     return ({
       available: "Active",
       stale: "Update overdue",
@@ -1228,7 +1265,7 @@ class HttpDataBridgePanel extends HTMLElement {
           <small>${this._endpointLabel(this._endpointKind(source))}</small>
         </div>
         <div class="actions">
-          <span class="status ${escapeHtml(source.status)}">${escapeHtml(this._status(source.status))}</span>
+          <span class="status ${escapeHtml(source.status)}">${escapeHtml(this._status(source.status, source))}</span>
           <button data-action="entities" data-id="${escapeHtml(source.source_id)}">Edit entities</button>
           <button data-action="edit" data-id="${escapeHtml(source.source_id)}">Source settings</button>
           <button class="dangerText" data-action="delete" data-id="${escapeHtml(source.source_id)}">Delete</button>
@@ -1766,7 +1803,7 @@ class HttpDataBridgePanel extends HTMLElement {
         ${this.constructor.needsReload ? '<p class="notice" role="status">HTTP Data Bridge was updated. Finish any edits, then <button data-action="reload-panel">Reload page</button>.</p>' : ""}
         ${this._notice ? `<p class="notice" role="status">${escapeHtml(this._notice)}</p>` : ""}
         ${this._cleanupNotice()}
-        ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${escapeHtml(this._refreshError)}</div>` : ""}
+        ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${escapeHtml(this._refreshError)} Retrying automatically. <button data-action="refresh">Retry now</button></div>` : ""}
         ${cards}`);
     this._setMenuContext();
     page.inert = !!dialogKey;

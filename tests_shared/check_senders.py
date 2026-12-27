@@ -119,6 +119,8 @@ def main():
                             proc.stderr,
                         )
                         assert case[mode] or proc.stderr.strip(), label
+                        if path == "/unmatched" and not capture:
+                            assert b"No mappings matched" in proc.stdout + proc.stderr
                         count += 1
         finally:
             server.shutdown()

@@ -163,7 +163,7 @@ async def execute(work):
             )
             path = urlsplit(source["webhook_url"]).path
             async with session.post(base + path, json={"temperature": 18.2, "online": True}) as r:
-                assert await r.json() == {"ok": True}
+                assert (await r.json())["ok"] is True
                 assert r.status == 200
             entity_id = er.async_get(hass).async_get_entity_id(
                 "sensor", DOMAIN, source["source_id"] + ":/temperature"

@@ -490,7 +490,7 @@ async def test_cloud_timeout_and_reconnect_keep_local_handler(
         runtime = entry.runtime_data.sources[original.subentry_id]
         assert CONF_CLOUDHOOK_URL not in remote.data
         response = await client.post("/api/webhook/test-http-data-bridge-webhook", json={"online": True})
-        assert await response.json() == {"ok": True}
+        assert (await response.json())["ok"] is True
         reconnect = cloud.async_listen_connection_change.call_args.args[1]
         await reconnect(None)
         await hass.async_block_till_done()
@@ -626,7 +626,7 @@ async def test_late_cloud_start_and_bounded_timeout_while_local_source_runs(
         await asyncio.wait_for(started.wait(), 5)
         for temp in range(10):
             response = await client.post("/api/webhook/test-http-data-bridge-webhook", json={"temperature": temp})
-            assert response.status == 200 and await response.json() == {"ok": True}
+            assert response.status == 200 and (await response.json())["ok"] is True
             assert runtime.values == {"/temperature": temp}
         await asyncio.wait_for(cancelled.wait(), 5)
         assert CONF_CLOUDHOOK_URL not in remote.data
