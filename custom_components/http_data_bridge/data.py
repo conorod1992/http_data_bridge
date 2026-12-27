@@ -61,6 +61,17 @@ _LOGGER = logging.getLogger(__name__)
 UpdateListener = Callable[[], None]
 
 
+def _snapshot_time(raw: Any) -> datetime | None:
+    """Read one persisted timestamp without failing unrelated sources."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = dt_util.parse_datetime(raw)
+        return dt_util.as_utc(parsed) if parsed is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 class HttpDataBridgeManager:
     """Own all push sources belonging to one parent config entry."""
 
@@ -544,39 +555,38 @@ class HttpDataBridgeRuntime:
             self._schedule_stale_timer()
             return
 
-        configured_paths = {
-            str(field[FIELD_PATH]) for field in self.config.get(CONF_FIELDS, [])
-        }
-
-        units = stored.get("units")
-        invalidated = set(self.config.get(CONF_LEGACY_INVALIDATED, ()))
+        self.last_received = _snapshot_time(stored.get("last_received"))
         stored_values = stored.get("values")
-        if isinstance(stored_values, dict):
-            self.values = {
-                str(path): value
-                for path, value in stored_values.items()
-                if path in configured_paths and (
-                    path not in invalidated if units is None
-                    else units.get(path) == self.units[path]
-                )
-            }
+        if isinstance(stored_values, dict) and self.last_received is not None:
+            units = stored.get("units")
+            invalidated = set(self.config.get(CONF_LEGACY_INVALIDATED, ()))
+            field_times = stored.get("field_times")
+            changes = stored.get("changed_at")
+            for path, value in stored_values.items():
+                if path not in self.units:
+                    continue
+                if "units" not in stored:
+                    if path in invalidated:
+                        continue
+                elif not isinstance(units, dict) or path not in units or units[path] != self.units[path]:
+                    continue
 
-        raw_last_received = stored.get("last_received")
-        if isinstance(raw_last_received, str):
-            parsed = dt_util.parse_datetime(raw_last_received)
-            if parsed is not None:
-                self.last_received = dt_util.as_utc(parsed)
+                # Only legacy snapshots lack per-field receipt times. Never
+                # renew a damaged field's freshness from another field's POST.
+                received = self.last_received
+                if "field_times" in stored or "units" in stored:
+                    if not isinstance(field_times, dict):
+                        continue
+                    received = _snapshot_time(field_times.get(path))
+                    if received is None:
+                        continue
+                changed = _snapshot_time(changes.get(path)) if isinstance(changes, dict) else None
+                self.values[path] = value
+                self.field_times[path] = received
+                self.changed_at[path] = changed or received
 
-        # Old stores contain one timestamp for the whole snapshot.
-        if self.last_received:
-            for path in self.values:
-                for key, times in (("field_times", self.field_times), ("changed_at", self.changed_at)):
-                    raw = stored.get(key, {}).get(path)
-                    at = dt_util.parse_datetime(raw) if isinstance(raw, str) else None
-                    times[path] = dt_util.as_utc(at) if at else self.last_received
-
-        if isinstance(stored_values, dict) and set(stored_values) != set(self.values):
-            self._schedule_checkpoint()
+            if stored_values.keys() != self.values.keys():
+                self._schedule_checkpoint()
 
         self._schedule_stale_timer()
 

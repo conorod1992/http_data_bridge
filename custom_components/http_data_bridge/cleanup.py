@@ -8,6 +8,7 @@ import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from .const import (
@@ -57,20 +58,32 @@ class PendingCleanup:
     async def async_run(self, *, hook: str | None = None, source: str | None = None) -> None:
         """Register new work before I/O, or retry just the outstanding work."""
         async with self._lock:
-            if not self._loaded:
-                previous = await self._store.async_load() or {}
-                self._hooks.update(previous.get("cloudhooks", []))
-                self._sources.update(previous.get("stores", []))
-                self._loaded = True
+            # Queue first. A failed read must neither lose a new deletion nor
+            # overwrite earlier cleanup work we have not been able to load.
             if hook:
                 self._hooks.add(hook)
             if source:
                 self._sources.add(source)
+            # Persist any jobs queued during a previous outage after merging.
+            buffered = not self._loaded and bool(self._hooks or self._sources)
+            if not self._loaded:
+                try:
+                    previous = await self._store.async_load()
+                except (OSError, HomeAssistantError):
+                    _LOGGER.warning("Bridge cleanup queue unavailable, retrying later")
+                    return
+                if isinstance(previous, dict):
+                    for key, target in (("cloudhooks", self._hooks), ("stores", self._sources)):
+                        items = previous.get(key)
+                        if isinstance(items, list):
+                            target.update(item for item in items if isinstance(item, str) and item)
+                self._loaded = True
             if not self._hooks and not self._sources:
                 return
 
-            if source or hook:
+            if buffered or source or hook:
                 await self._save()
+            if source or hook:
                 sources = {source} if source else set()
                 hooks = {hook} if hook else set()
             else:

@@ -694,3 +694,47 @@ async def test_rotation_keeps_new_cloud_url_while_old_cleanup_retries(
         await queue.async_run()
         assert queue.counts["cloudhooks"] == 0
         cloud.async_delete_cloudhook.assert_awaited_with(hass, old)
+
+
+async def test_cleanup_read_failure_preserves_old_and_new_jobs(hass, hass_storage):
+    from custom_components.http_data_bridge.cleanup import pending_cleanup
+
+    queue = pending_cleanup(hass)
+    key = queue._store.key
+    hass_storage[key] = {"version": 1, "key": key, "data": {"cloudhooks": ["old"], "stores": []}}
+    with patch.object(Store, "async_load", side_effect=OSError("temporary read failure")):
+        await queue.async_run(hook="new", source="removed")
+    assert queue.counts == {"cloudhooks": 1, "stores": 1}
+    assert hass_storage[key]["data"]["cloudhooks"] == ["old"]
+    await queue.async_run()
+    assert hass_storage[key]["data"] == {"cloudhooks": ["new", "old"], "stores": []}
+    cloud = _fake_cloud()
+    hass.config.components.add("cloud")
+    with patch(
+        "custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud
+    ):
+        await queue.async_run()
+    cloud.async_delete_cloudhook.assert_has_awaits(
+        [call(hass, "old"), call(hass, "new")], any_order=True
+    )
+    assert queue.counts == {"cloudhooks": 0, "stores": 0}
+
+
+async def test_periodic_cleanup_recovers_after_startup_read_error(hass, hass_storage):
+    """Retry even when all pending work is on disk and the in-memory count is zero."""
+    from custom_components.http_data_bridge import maintenance
+    from custom_components.http_data_bridge.cleanup import pending_cleanup
+
+    queue = pending_cleanup(hass)
+    key = queue._store.key
+    orphan = f"{DOMAIN}.orphan"
+    hass_storage[orphan] = {"version": 1, "key": orphan, "data": {}}
+    hass_storage[key] = {"version": 1, "key": key, "data": {"stores": ["orphan"]}}
+    with patch.object(maintenance, "async_track_time_interval") as timer:
+        maintenance.async_watch_sources(hass)
+    with patch.object(Store, "async_load", side_effect=OSError("temporary read failure")):
+        await queue.async_run()
+    assert orphan in hass_storage and not any(queue.counts.values())
+    await timer.call_args.args[1](None)
+    assert orphan not in hass_storage
+    assert hass_storage[key]["data"] == {"cloudhooks": [], "stores": []}

@@ -186,3 +186,52 @@ async def test_disabled_source_is_unavailable_even_with_restored_data(
     runtime.values = {"/temperature": 21.4}
     runtime.last_received = dt_util.utcnow()
     assert runtime.available is False
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"last_received": None}, {}),
+        ({"last_received": "2026-02-31T12:00:00Z"}, {}),
+        ({"units": []}, {}),
+        ({"units": {"/temperature": "°C", "/online": None}}, {}),
+        (
+            {
+                "units": {"/temperature": "°C"},
+                "field_times": {
+                    "/temperature": "2026-01-02T03:04:05Z",
+                    "/online": "2026-01-02T03:04:05Z",
+                },
+            },
+            {"/temperature": 21},
+        ),
+        ({"field_times": []}, {}),
+        (
+            {"field_times": {"/temperature": "2026-01-02T03:04:05Z", "/online": "invalid"}},
+            {"/temperature": 21},
+        ),
+        ({"changed_at": None}, {"/temperature": 21, "/online": True}),
+    ],
+)
+async def test_damaged_snapshot_cannot_refresh_an_undated_reading(
+    hass,
+    entry_factory,
+    metadata,
+    expected,
+):
+    entry = entry_factory(local_only=True, extra_source_data={"partial": True})
+    runtime = HttpDataBridgeRuntime(hass, entry, entry.subentries["test-source-subentry"])
+    stored = {
+        "values": {"/temperature": 21, "/online": True},
+        "last_received": dt_util.utcnow().isoformat(),
+        **metadata,
+    }
+    with patch.object(type(runtime._store), "async_load", return_value=stored):
+        await runtime.async_load()
+    try:
+        assert await runtime.async_accept_payload({})
+        assert runtime.values == expected
+        assert runtime.field_fresh("/online") == ("/online" in expected)
+        assert set(runtime.changed_at) == set(expected)
+    finally:
+        await runtime.async_shutdown()
