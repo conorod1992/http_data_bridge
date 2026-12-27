@@ -189,3 +189,28 @@ async def test_preview_normalizes_values_and_keeps_stale_distinct(
     await runtime.async_accept_payload({"typo": 20})
     result = (await _source(ws))["last_request"]
     assert result["result"] == "no_matches" and result["retained"] == 4
+
+
+async def test_preview_compares_published_scalar_state(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(
+        local_only=True,
+        fields=[
+            {"path": "/value", "name": "Status", "platform": "sensor"},
+            {"path": "/code", "name": "Code", "platform": "sensor"},
+        ],
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data.sources["test-source-subentry"]
+    await runtime.async_accept_payload({"value": True, "code": 42})
+    ws = await hass_ws_client(hass)
+    source = await _source(ws)
+    preview = await _call(
+        ws,
+        "source/preview",
+        source_id=source["source_id"],
+        revision=source["revision"],
+        sample_payload='{"value":"on","code":"42"}',
+    )
+    assert [row["action"] for row in preview["result"]["outcomes"]] == ["unchanged", "unchanged"]
+    assert runtime.values == {"/value": True, "/code": 42}

@@ -150,11 +150,11 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 ## Reconfiguring
 
 - **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID.
-- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. Update the sender to use the new unit. Other mappings retain their readings.
+- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.
 
-Live discovery uses a separate temporary webhook. Renaming a source, rotating its URL or editing another mapping keeps unchanged entities live. A source waiting for its first message keeps its timeout deadline across edits while enabled. Native Home Assistant reconfiguration also supports settings and discovery.
+Live discovery uses a separate temporary webhook. Renaming a source, rotating its URL or editing another mapping keeps unchanged entities live. Changing a binary sensor class or input conversion preserves the entity and only changes its state if the resulting reading changes. Edits carry the latest compatible readings forward in memory, even if a disk checkpoint failed. A restart can only restore the last successful checkpoint. A source waiting for its first message keeps its timeout deadline across edits while enabled. Native Home Assistant reconfiguration also supports settings and discovery.
 
 ### Replace a private URL
 
@@ -164,7 +164,7 @@ In **Source settings**, select **Regenerate webhook URL on save** and save. This
 
 Keep **Only allow local network requests** enabled for local senders. Use a host and port the sender can reach. If Home Assistant supplies only a path such as `/api/webhook/…`, the panel uses the browser address to complete it. A remote browser address may be unsuitable for a local device. Configure the internal Home Assistant URL or use your reachable local base address with that same path.
 
-On startup, the bridge registers webhooks before checking Cloud endpoints and retrying cleanup. A save response can contain a provisional URL. WebSocket clients should refresh `http_data_bridge/sources` and wait for `endpoint_ready` before copying the URL.
+On startup, the bridge registers webhooks before checking Cloud endpoints and retrying cleanup. Cloud reconciliation runs independently of unrelated local edits. Failed endpoint handovers retry automatically after 10 seconds. A save response can contain a provisional URL. WebSocket clients should refresh `http_data_bridge/sources` and wait for `endpoint_ready` before copying the URL.
 
 With local-only disabled, the bridge uses a Nabu Casa cloudhook when Home Assistant Cloud is connected with an active subscription. It reuses the stored cloudhook when available. If Cloud is unavailable or times out, the bridge offers the regular Home Assistant webhook, preferring the configured external address. Check reachability before switching a sender. It retries Cloud reconciliation on reconnection and periodically. Recheck **Connect your sender** after recovery.
 

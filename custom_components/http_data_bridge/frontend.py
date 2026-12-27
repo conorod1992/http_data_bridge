@@ -49,6 +49,7 @@ from .helpers import (
     JsonValue,
     converted_value,
     mapping_value_is_available,
+    normalise_sensor_value,
     parse_json,
     pointer_to_label,
     same_json,
@@ -294,7 +295,14 @@ def _same_reading(field: dict[str, Any], old: JsonValue, new: JsonValue) -> bool
     """Compare the values the mapping presents, including equivalent time zones."""
     if field.get(FIELD_PRESET) == "timestamp":
         return timestamp_value(old) == timestamp_value(new)
-    return same_json(converted_value(field, old), converted_value(field, new))
+    if field.get(FIELD_STORE_IN_ATTRIBUTE):
+        return same_json(old, new)
+    # HA publishes scalar states as strings. Keep JSON null distinct from text.
+    def state(value: JsonValue) -> str | None:
+        scalar = normalise_sensor_value(converted_value(field, value))
+        return None if scalar is None else str(scalar)
+
+    return state(old) == state(new)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/sources"})

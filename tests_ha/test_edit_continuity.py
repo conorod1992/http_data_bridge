@@ -6,7 +6,7 @@ from types import MappingProxyType
 from unittest.mock import patch
 
 from test_cloudhooks import _fake_cloud
-from test_flexible_sources import SUB, _call, _first
+from test_flexible_sources import SUB, URL, _call, _first
 
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.helpers import entity_registry as er
@@ -133,6 +133,22 @@ async def test_settings_and_sibling_edits_do_not_trigger_automation(
     )["success"]
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).attributes["friendly_name"] == "Renamed Connected"
+    field = {"path": "/online", "platform": "binary_sensor", "name": "Connected"}
+    for options in (
+        {"preset": "door"},
+        {"preset": "door", "conversion": "on_off"},
+        {"conversion": "on_off"},
+    ):
+        assert (await _save(ws, await _first(ws), fields=[field | options]))["success"]
+        await hass.async_block_till_done()
+        state = hass.states.get(entity_id)
+        assert state.state == "on"
+        assert state.attributes.get("device_class") == options.get("preset")
+        assert er.async_get(hass).async_get(entity_id).original_device_class == options.get(
+            "preset"
+        )
+    await entry.runtime_data.sources[SUB].async_accept_payload({"online": "ON"})
+    assert hass.states.get(entity_id).state == "on"
     count = len(fired)
     await entry.runtime_data.sources[SUB].async_accept_payload({"online": False})
     await entry.runtime_data.sources[SUB].async_accept_payload({"online": True})
@@ -219,3 +235,115 @@ async def test_power_unit_edit_never_scales_old_watts(hass, entry_factory, hass_
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)
     assert state.state == "unavailable"
+
+
+async def test_unit_edit_before_first_legacy_load(
+    hass, entry_factory, hass_ws_client, hass_storage
+):
+    """Edit an unloaded v1.3.0 source twice and retain only the compatible path."""
+    assert await async_setup_component(hass, "http_data_bridge", {})
+    entry = entry_factory(local_only=True)
+    key = "http_data_bridge.test-source-id"
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "values": {"/temperature": 20, "/online": True},
+            "last_received": dt_util.utcnow().isoformat(),
+        },
+    }
+    ws = await hass_ws_client(hass)
+    field = {"path": "/temperature", "platform": "sensor", "name": "Temperature", "unit": "°F"}
+    assert (await _save(ws, await _first(ws), fields=[field]))["success"]
+    assert (await _save(ws, await _first(ws), name="Office"))["success"]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data.sources[SUB]
+    assert runtime.values == {"/online": True}
+    await runtime.async_accept_payload({"temperature": 68})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": 68}
+
+
+async def test_edit_local_during_remote_reconciliation(
+    hass, entry_factory, hass_ws_client, hass_client
+):
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    remote = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                **runtime.config,
+                "source_id": "remote",
+                "source_name": "Remote",
+                "webhook_id": "remote-hook",
+                "local_only": False,
+            }
+        ),
+        subentry_type="source",
+        title="Remote",
+        unique_id=None,
+    )
+    assert hass.config_entries.async_add_subentry(entry, remote)
+    await hass.async_block_till_done()
+    cloud = _fake_cloud()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        started.set()
+        await release.wait()
+        raise TimeoutError()
+
+    cloud.async_get_or_create_cloudhook.side_effect = hold
+    hass.config.components.add("cloud")
+    client = await hass_client()
+    with patch(
+        "custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud
+    ):
+        task = asyncio.create_task(entry.runtime_data.async_sync(reconcile_cloud=True))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert (await _save(ws, source, name="Renamed"))["success"]
+            async with asyncio.timeout(3):
+                while entry.runtime_data.sources[SUB] is runtime:
+                    await asyncio.sleep(0.01)
+            response = await client.post(URL, json={"temperature": 2})
+            assert response.status == 200 and (await response.json())["matched"] == 1
+            assert not release.is_set()
+        finally:
+            release.set()
+            await task
+        await hass.async_block_till_done()
+
+
+async def test_failed_registration_is_fenced_and_retried(
+    hass, entry_factory, hass_ws_client, hass_client
+):
+    from custom_components.http_data_bridge import data
+
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    client = await hass_client()
+    await runtime.async_accept_payload({"temperature": 30})
+    register = data.webhook.async_register
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        if not calls:
+            calls.append(True)
+            raise RuntimeError("simulated transient registration failure")
+        return register(*args, **kwargs)
+
+    with (
+        patch.object(data.webhook, "async_register", fail_once),
+        patch.object(data, "async_call_later") as later,
+    ):
+        assert (await _save(ws, source, name="Renamed"))["success"]
+        await hass.async_block_till_done()
+        assert entry.runtime_data.sources[SUB] is runtime
+        assert (await client.post(URL, json={"temperature": 10})).status == 503
+        later.assert_called_once()
+        assert later.call_args.args[1] == 10
+        later.call_args.args[2](dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": 30}
+    assert (await _first(ws))["endpoint_ready"]
+    assert (await (await client.post(URL, json={"temperature": 31})).json())["ok"]

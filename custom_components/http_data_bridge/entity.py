@@ -8,7 +8,14 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 
-from .const import DOMAIN, FIELD_NAME, FIELD_PATH
+from .const import (
+    DOMAIN,
+    FIELD_NAME,
+    FIELD_PATH,
+    FIELD_PLATFORM,
+    FIELD_PRESET,
+    PLATFORM_BINARY_SENSOR,
+)
 from .data import HttpDataBridgeRuntime
 
 
@@ -58,7 +65,17 @@ class HttpDataBridgeEntity(Entity):
         if self._path in ("last_received", "update_overdue"):
             return True
         field = fields.get(self._path)
-        return field is not None and {**self._field, FIELD_NAME: field[FIELD_NAME]} == field
+        if field is None:
+            return False
+        # Class and input changes can be applied to a live binary sensor.
+        # Measurement metadata and storage changes need sensor setup again.
+        ignored = {FIELD_NAME, "conversion"}
+        if self._field.get(FIELD_PLATFORM) == PLATFORM_BINARY_SENSOR:
+            ignored.add(FIELD_PRESET)
+        return all(
+            field.get(key) == self._field.get(key)
+            for key in (field.keys() | self._field.keys()) - ignored
+        )
 
     def transfer(self, runtime: HttpDataBridgeRuntime, fields: dict[str, dict[str, Any]]) -> None:
         """Publish the new settings without resetting state or user overrides."""
@@ -66,8 +83,14 @@ class HttpDataBridgeEntity(Entity):
         if (field := fields.get(self._path)) and field != self._field:
             self._field = field
             self._attr_name = field[FIELD_NAME]
-            er.async_get(self.hass).async_update_entity(self.entity_id, original_name=self._attr_name)
+            self.apply_mapping()
+            er.async_get(self.hass).async_update_entity(
+                self.entity_id, original_name=self._attr_name, original_device_class=self.device_class
+            )
         self.async_write_ha_state()
+
+    def apply_mapping(self) -> None:
+        """Refresh platform-specific properties after an in-place edit."""
 
     def bind_runtime(self, runtime: HttpDataBridgeRuntime) -> None:
         """Switch listeners without removing this entity from HA's state machine."""
