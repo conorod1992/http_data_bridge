@@ -35,7 +35,12 @@ const rooms = [{ path: "/rooms" }, { path: "/rooms/0" }, { path: "/rooms/0/temp"
 assert.deepEqual(searchNodes(rooms, "rooms", new Set(["/rooms", "/rooms/0"])), [rooms[0]]);
 assert.deepEqual(searchNodes(rooms, "temp", new Set(["/rooms", "/rooms/0"])), [rooms[2]]);
 const expires = "2026-03-04T10:15:00Z";
+Object.assign(editor, {expired:true, renewing:true, renewError:"Could not extend", retryRenewalAt:Date.now()+30000});
 acceptSample(editor, { draft_id: "draft", expires_at: expires, nodes });
+assert.equal(editor.expired, false);
+assert.equal(editor.renewError, "");
+assert.equal(editor.renewing, false);
+assert.equal(editor.retryRenewalAt, 0);
 editor.mappings.set("/key_3999", { path: "/key_3999", name: "Extra" });
 for (const method of ["paste", "build", "live"]) {
   editor.method = method;

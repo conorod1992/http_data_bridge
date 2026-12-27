@@ -87,7 +87,7 @@ On a source card choose **Preview an update**, paste your proposed JSON and choo
 
 ### Live setup and drafts
 
-Choose **Send a test from your app** for a temporary URL. Correct a rejected request and try again. The first valid POST supplies the sample. A second valid POST while that capture is still registered gets HTTP 409. Once the setup endpoint closes, use the permanent URL. Copying a URL or snippet sends nothing.
+Choose **Send a test from your app** for a temporary URL. Correct a rejected request and try again. The first valid POST supplies the sample. Choosing **Use these fields** in the setup URL’s request builder closes the temporary webhook and uses your example directly. **Back** returns to the builder. A second valid POST while that capture is still registered gets HTTP 409. Once the setup endpoint closes, use the permanent URL. Copying a URL or snippet sends nothing.
 
 Panel setup URLs and draft samples have a 15-minute timer. An editor suspended in a hidden tab can resume in the same page for the same administrator. Explicit cancellation, leaving the page or a full reload ends that browser session. Choose **Keep editing** to extend an active draft. Use **Start a new setup URL** for an expired capture or **Replace sample** to restore an expired example. Review your selections again. Switching between simple fields and JSON preserves manual edits separately while the dialog is open.
 

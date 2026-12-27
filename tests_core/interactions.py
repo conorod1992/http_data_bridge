@@ -79,9 +79,41 @@ async def check_editor(page, item, session, base, call):
     await click("builder-use")
     await page.locator('input[data-path="/speed"][data-field="selected"]:checked').wait_for()
     assert await page.locator('[data-field="unit"][data-path="/speed"]').input_value() == "kW"
+    assert "Could not extend" not in await page.locator("[data-draft-status]").inner_text()
     await click("review")
     await click("save")
     await item.get_by_text("Speed", exact=True).wait_for()
+
+    # Using the builder during live setup should discard the unused webhook.
+    await discover("live")
+    await page.locator("#capture-url").wait_for()
+    temporary = await page.evaluate("panel._editor.captureId")
+    assert temporary
+    await click("builder-toggle")
+    await page.locator('[data-mode="json"]').click()
+    nested = '{"door":{"open":true}}'
+    await page.locator("[data-builder-json]").fill(nested)
+    await click("builder-use")
+    await page.locator('[data-key="search"]').wait_for()
+    status = await page.evaluate(
+        """draft_id => hdbCall({type:"http_data_bridge/source/capture/status", draft_id})""",
+        temporary,
+    )
+    assert not status["success"] and status["error"]["code"] == "not_found"
+    await click("back")
+    assert await page.locator("[data-builder-json]").input_value() == nested
+    await click("builder-use")
+    # Replace the converted ON/OFF mapping with an attribute-backed object.
+    whole = page.locator('[data-action="select-whole"][data-path="/door"]')
+    assert "Use entire group" in await whole.inner_text()
+    await whole.click()
+    assert "Remove whole group" in await whole.inner_text()
+    await click("review")
+    await click("save")
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+    updated = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    door = next(field for field in updated["fields"] if field["path"] == "/door")
+    assert door["attribute_backed"] and not door["conversion"] and not door["preset"]
 
     await discover("live")
     capture = await page.locator("#capture-url").input_value()

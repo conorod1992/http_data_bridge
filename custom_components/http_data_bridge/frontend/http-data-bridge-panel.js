@@ -527,14 +527,14 @@ class HttpDataBridgePanel extends HTMLElement {
       const path = button.dataset.path ?? "";
       const node = this._nodeMap().get(path);
       if (!node) return;
-      if (this._editor.mappings.has(path)) {
+      const existing = this._editor.mappings.get(path);
+      if (existing?.store_in_attribute) {
         this._editor.mappings.delete(path);
       } else {
-        const mapping = this._defaultMap(node);
-        mapping.platform = "sensor";
-        mapping.store_in_attribute = true;
-        mapping.unit = "";
-        mapping.preset = "";
+        const mapping = existing || this._defaultMap(node);
+        Object.assign(mapping, {
+          platform: "sensor", store_in_attribute: true, unit: "", preset: "", conversion: "",
+        });
         this._editor.mappings.set(path, mapping);
         this._expandAncestors(path);
       }
@@ -672,11 +672,20 @@ class HttpDataBridgePanel extends HTMLElement {
     this._render();
     try {
       const result = await this._ws("source/prepare_sample", { sample_payload: sample });
+      if (this._editor === editor && editor.captureId) {
+        // "Use these fields" chose the builder instead of the temporary URL.
+        // Release only the unused capture, keeping the prepared draft editable.
+        void this._cancelCapture();
+        editor.method = "build";
+      }
       this._acceptSample(editor, result);
     } catch (error) {
       this._error = this._err(error);
     } finally {
       this._busy = false;
+      if (this._editor === editor && editor.captureId && !editor.captureExpired) {
+        this._startCapturePoll();
+      }
       this._render();
     }
   }
@@ -754,7 +763,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (manual) this._flash("capture-check", "Checking…", 5000);
     try {
       const result = await this._ws("source/capture/status", { draft_id: draftId });
-      if (this._editor !== editor || editor.captureId !== draftId) return;
+      if (this._editor !== editor || editor.captureId !== draftId || this._busy) return;
       editor.retryDelay = 1800;
       if (result.captured) {
         this._feedback.delete("capture-check");
@@ -772,7 +781,7 @@ class HttpDataBridgePanel extends HTMLElement {
         if (status) this._replaceRegion(status, this._captureStatus());
       }
     } catch (error) {
-      if (this._editor !== editor || editor.captureId !== draftId) return;
+      if (this._editor !== editor || editor.captureId !== draftId || this._busy) return;
       this._feedback.delete("capture-check");
       editor.captureExpired = error?.code === "not_found";
       editor.retryDelay = Math.min(15000, editor.retryDelay * 2);
@@ -1059,7 +1068,7 @@ class HttpDataBridgePanel extends HTMLElement {
       editor.renewError = "Could not extend the session. Try again.";
       this._render();
     } finally {
-      editor.renewing = false;
+      if (this._editor === editor && editor.draftId === id) editor.renewing = false;
     }
   }
 

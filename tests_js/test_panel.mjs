@@ -417,7 +417,6 @@ assert.match(offline._observation({enabled:true, integration_status:"not_loaded"
 await import(panelPath + "?new-backend");
 assert.equal(customElements.get("http-data-bridge-panel"), Panel);
 assert.equal(Panel.needsReload, true);
-console.log("HTTP Data Bridge panel helper tests passed");
 
 const conflict = new Panel();
 conflict._editor = conflict._newEditor(source, "settings");
@@ -445,3 +444,66 @@ for (const state of ["unknown", "unavailable"]) {
   assert.ok(observation.includes('"' + state + '"'));
   assert.match(observation, /attribute storage/);
 }
+
+function liveEditor() {
+  const view = new Panel();
+  view._render = () => {};
+  view._editor = view._newEditor(null, "capture");
+  Object.assign(view._editor, {captureId: "temporary", method: "live", captureUrl: "https://example.test/temp"});
+  Object.assign(view._editor.builder, {capture: true, url: view._editor.captureUrl});
+  return view;
+}
+
+const manual = liveEditor();
+const discarded = [];
+manual._ws = async (type, data) => {
+  if (type === "source/prepare_sample") return {draft_id: "manual", nodes: []};
+  assert.equal(type, "source/draft/cancel");
+  discarded.push(data.draft_id);
+};
+await manual._prepareSample('{"temp":21}');
+assert.deepEqual(discarded, ["temporary"], "a manual example should retire its unused setup URL");
+assert.equal(manual._editor.draftId, "manual");
+assert.equal(manual._editor.captureUrl, null);
+await manual._back();
+assert.equal(manual._editor.step, "build");
+
+const racing = liveEditor();
+let resolveCheck, rejectSample;
+racing._ws = type => {
+  if (type === "source/capture/status") return new Promise(resolve => { resolveCheck = resolve; });
+  if (type === "source/prepare_sample") return new Promise((_, reject) => { rejectSample = reject; });
+  assert.fail(type);
+};
+const check = racing._pollCapture();
+const prepare = racing._prepareSample('{"temp":21}');
+resolveCheck({captured: true, nodes: []});
+await check;
+assert.equal(racing._editor.step, "capture", "a pending poll cannot displace a manual selection");
+rejectSample(new Error("Connection interrupted"));
+await prepare;
+assert.ok(racing._captureTimer, "a failed manual example must resume polling");
+racing._stopCapture();
+racing._ws = async () => ({captured: true, nodes: []});
+await racing._pollCapture();
+assert.equal(racing._editor.draftId, "temporary", "a successful capture should keep its own draft");
+
+const remap = new Panel();
+remap._render = () => {};
+remap._editor = remap._newEditor({
+  ...source, fields: [{path:"/door", name:"Door", platform:"binary_sensor", conversion:"on_off", preset:"door"}],
+}, "mappings");
+remap._editor.nodes = [{path:"/door", kind:"object"}];
+const whole = new Element();
+whole.closest = () => whole;
+whole.dataset = {action:"select-whole", path:"/door"};
+remap._editor.mappings.get("/door").name = "Entrance";
+assert.match(remap._mappingsStep(), /Use entire group as one sensor/);
+await remap._click({target: whole});
+assert.match(remap._mappingsStep(), /Remove whole group sensor/);
+const group = remap._editor.mappings.get("/door");
+assert.equal(group.name, "Entrance");
+assert.equal(group.store_in_attribute, true);
+assert.equal(group.conversion, "", "whole-group storage cannot use the previous scalar conversion");
+assert.equal(group.preset, "");
+console.log("HTTP Data Bridge panel helper tests passed");

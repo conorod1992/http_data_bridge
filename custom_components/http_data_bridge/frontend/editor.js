@@ -84,6 +84,9 @@ export function acceptSample(editor, result) {
   editor.draftId = result.draft_id;
   editor.expiresAt = result.expires_at;
   editor.expired = false;
+  editor.renewError = "";
+  editor.renewing = false;
+  editor.retryRenewalAt = 0;
   editor.nodes = result.nodes;
   editor.visibleCounts = new Map();
   editor.search = "";
