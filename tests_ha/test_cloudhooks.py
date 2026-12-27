@@ -144,6 +144,7 @@ async def test_manager_retries_and_clears_deferred_cloudhook_cleanup(
     ) as delete_cloudhook:
         first = HttpDataBridgeManager(hass, entry)
         await first.async_setup()
+        await first.async_sync(reconcile_cloud=True)
         assert cleanup_counts(hass)["cloudhooks"] == 1
         assert (
             entry.subentries["test-source-subentry"].data[CONF_CLOUDHOOK_URL]
@@ -153,6 +154,7 @@ async def test_manager_retries_and_clears_deferred_cloudhook_cleanup(
 
         second = HttpDataBridgeManager(hass, entry)
         await second.async_setup()
+        await second.async_sync(reconcile_cloud=True)
         assert cleanup_counts(hass)["cloudhooks"] == 0
         assert CONF_CLOUDHOOK_URL not in entry.subentries["test-source-subentry"].data
         await second.async_shutdown()
@@ -317,7 +319,7 @@ async def test_runtime_reconciles_cloud_creation_when_the_source_changes(
 async def test_source_deleted_during_another_sources_cloud_setup_is_cleaned(
     hass: HomeAssistant, hass_storage, entry_factory, setup_fails: bool,
 ) -> None:
-    """Clean up a deleted source even when setup never builds its runtime."""
+    """A failed background Cloud operation must not undo handler registration."""
     hass.config.components.add("cloud")
     entry = entry_factory()
     waiting_source = entry.subentries["test-source-subentry"]
@@ -360,12 +362,14 @@ async def test_source_deleted_during_another_sources_cloud_setup_is_cleaned(
         finally:
             resume.set()
             was_loaded = await setup
-        assert was_loaded is not setup_fails
+        assert was_loaded
         await hass.async_block_till_done()
 
         assert (store.key in hass_storage, cloud.async_delete_cloudhook.await_count) == (False, 1)
         cloud.async_delete_cloudhook.assert_awaited_once_with(hass, "REMOVED_WEBHOOK_PLACEHOLDER")
-        assert all(call.args[3] != "REMOVED_WEBHOOK_PLACEHOLDER" for call in register.call_args_list)
+        assert any(call.args[3] == "REMOVED_WEBHOOK_PLACEHOLDER" for call in register.call_args_list)
+        assert removed_source.subentry_id not in entry.runtime_data.sources
+        assert entry.runtime_data.sources[waiting_source.subentry_id].webhook_registered
 
         if not setup_fails:
             assert await hass.config_entries.async_reload(entry.entry_id)
@@ -402,21 +406,21 @@ async def test_setup_rollback_after_deleted_source_cleanup_error(
         removed.append((subentry, store.key))
 
     creating, resume = asyncio.Event(), asyncio.Event()
-    setup_error = RuntimeError("Source A setup failed")
+    setup_error = RuntimeError("Source A storage load failed")
     cloud = _fake_cloud()
     cloud.CloudNotAvailable = ConnectionError
 
-    async def create(_hass, _webhook_id):
+    async def fail_load(_runtime):
         creating.set()
         await resume.wait()
         raise setup_error
 
-    cloud.async_get_or_create_cloudhook.side_effect = create
     cleanup_error = asyncio.CancelledError("Rollback cancelled") if cancelled else OSError("Source B Cloud cleanup failed")
     cloud.async_delete_cloudhook.side_effect = [cleanup_error, None]
     with (
         patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud),
         patch("custom_components.http_data_bridge.data.webhook.async_register", wraps=webhook.async_register) as register,
+        patch("custom_components.http_data_bridge.data.HttpDataBridgeRuntime.async_load", fail_load),
     ):
         manager = HttpDataBridgeManager(hass, entry)
         setup = asyncio.create_task(manager.async_setup())

@@ -186,7 +186,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up the parent entry and all configured push-source subentries."""
-    await pending_cleanup(hass).async_run()
     manager = HttpDataBridgeManager(hass, entry)
     entry.runtime_data = manager
     await manager.async_setup()
@@ -204,6 +203,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not manager.matches_configured_sources():
         # An edit during setup may have landed before the listener was attached.
         await manager.async_sync()
+    entry.async_create_task(hass, pending_cleanup(hass).async_run(), "retry bridge cleanup")
+    entry.async_create_task(hass, manager.async_sync(reconcile_cloud=True), "connect bridge Cloud endpoints")
     return True
 
 

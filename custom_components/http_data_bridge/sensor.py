@@ -8,13 +8,11 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import (
     ATTR_VALUE,
     CONF_FIELDS,
-    DOMAIN,
     FIELD_PLATFORM,
     FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
@@ -57,7 +55,7 @@ def _entities(runtime: HttpDataBridgeRuntime) -> list[SensorEntity]:
 class HttpDataBridgeSensor(HttpDataBridgeEntity, SensorEntity):
     """Represent one selected JSON value as a sensor."""
 
-    _unrecorded_attributes = frozenset({ATTR_VALUE})
+    _unrecorded_attributes = frozenset({ATTR_VALUE, "value_changed_at"})
 
     def __init__(
         self,
@@ -109,12 +107,17 @@ class HttpDataBridgeSensor(HttpDataBridgeEntity, SensorEntity):
         if not self._store_in_attribute:
             return None
         try:
-            return {ATTR_VALUE: self._value()}
+            # HA reuses equal attributes even when the state changes. Include
+            # the precise change time so nested True -> 1 is also published.
+            return {
+                ATTR_VALUE: self._value(),
+                "value_changed_at": self._runtime.changed_at[self._path].isoformat(),
+            }
         except KeyError:
             return None
 
 
-class HttpDataBridgeLastReceivedSensor(SensorEntity):
+class HttpDataBridgeLastReceivedSensor(HttpDataBridgeEntity, SensorEntity):
     """Diagnostic timestamp for the last accepted webhook payload."""
 
     _attr_has_entity_name = True
@@ -125,14 +128,7 @@ class HttpDataBridgeLastReceivedSensor(SensorEntity):
 
     def __init__(self, runtime: HttpDataBridgeRuntime) -> None:
         """Initialize diagnostic sensor."""
-        self._runtime = runtime
-        self._attr_unique_id = f"{runtime.source_id}:last_received"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, runtime.source_id)},
-            name=runtime.subentry.title,
-            manufacturer="HTTP Data Bridge",
-            model="Push source",
-        )
+        super().__init__(runtime, {"name": "Last received", "path": "last_received"})
 
     @property
     def native_value(self):
@@ -143,14 +139,3 @@ class HttpDataBridgeLastReceivedSensor(SensorEntity):
     def available(self) -> bool:
         """Timestamp is available once a payload exists and the source is enabled."""
         return self._runtime.enabled and self._runtime.last_received is not None
-
-    async def async_added_to_hass(self) -> None:
-        """Subscribe to runtime updates."""
-        self._runtime.track_entity(self)
-        self.async_on_remove(
-            self._runtime.async_add_listener(self._async_handle_runtime_update)
-        )
-
-    def _async_handle_runtime_update(self) -> None:
-        """Write changed state."""
-        self.async_write_ha_state()

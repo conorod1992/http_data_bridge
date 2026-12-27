@@ -62,10 +62,10 @@ async def test_manager_setup_rolls_back_earlier_sources_if_later_source_fails(
 
     manager = HttpDataBridgeManager(hass, entry)
     with patch(
-        "custom_components.http_data_bridge.data.async_resolve_webhook_url",
+        "custom_components.http_data_bridge.data.HttpDataBridgeRuntime.async_load",
         new_callable=AsyncMock,
         side_effect=[
-            ("/api/webhook/test-http-data-bridge-webhook", None, False),
+            None,
             RuntimeError("second source setup failed"),
         ],
     ), pytest.raises(RuntimeError, match="second source setup failed"):

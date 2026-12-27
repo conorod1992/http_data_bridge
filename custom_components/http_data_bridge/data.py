@@ -6,13 +6,14 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp.web import Request, Response
 
 from homeassistant.components import webhook
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import (
     AddConfigEntryEntitiesCallback,
@@ -21,7 +22,7 @@ from homeassistant.helpers.entity_platform import (
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .cleanup import async_cleanup_source, source_store
+from .cleanup import async_cleanup_cloudhook, async_cleanup_source, source_store
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -33,15 +34,19 @@ from .const import (
     DOMAIN,
     FIELD_PATH,
     FIELD_STORE_IN_ATTRIBUTE,
+    FIELD_UNIT,
     STORAGE_SAVE_DELAY,
     SUBENTRY_TYPE_SOURCE,
 )
-from .helpers import JsonValue, get_by_pointer, mapping_value_problem
+from .helpers import JsonValue, get_by_pointer, mapping_value_problem, same_json
 from .webhooks import (
     async_delete_cloudhook,
     async_handle_payload_request,
     async_resolve_webhook_url,
 )
+
+if TYPE_CHECKING:
+    from .entity import HttpDataBridgeEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,7 +77,7 @@ class HttpDataBridgeManager:
         async def add_source(runtime: HttpDataBridgeRuntime) -> None:
             if runtime.matches_subentry(
                 self.entry.subentries.get(runtime.subentry.subentry_id)
-            ) and (entities := build(runtime)):
+            ) and (entities := runtime.new_entities(build(runtime))):
                 # Wait until addition completes before processing a subsequent edit.
                 await platform.async_add_entities(
                     entities, config_subentry_id=runtime.subentry.subentry_id
@@ -89,12 +94,12 @@ class HttpDataBridgeManager:
             if self.closing:
                 return
 
+            changed = set()
             for key, old in tuple(self.sources.items()):
                 current = self.entry.subentries.get(key)
                 if old.matches_subentry(current):
-                    if reconcile_cloud:
-                        await self._async_reconcile_cloudhook(old.subentry)
                     continue
+                changed.add(key)
 
                 # Keep the old URL occupied by a handler that returns a retryable
                 # error until the replacement is ready. HA answers unknown URLs
@@ -102,13 +107,14 @@ class HttpDataBridgeManager:
                 old.retire()
                 try:
                     await old.async_shutdown()
-                    await old.async_remove_entities()
                     del self.sources[key]
                     if self.entry.subentries.get(key) is not old.subentry:
+                        await old.async_remove_entities()
                         self._unregister(old)
                         await self._async_cleanup_removed_source(old.subentry)
                     else:
                         await self._async_setup_source(old.subentry, replacing=old)
+                        await old.async_remove_entities(self.sources.get(key))
                         await self._async_add_source_entities(key)
                 finally:
                     self._unregister(old)
@@ -117,6 +123,16 @@ class HttpDataBridgeManager:
                 if key not in self.sources and source.subentry_type == SUBENTRY_TYPE_SOURCE:
                     await self._async_setup_source(source)
                     await self._async_add_source_entities(key)
+                    changed.add(key)
+
+            # Every handler is now live. Provider failures cannot roll back
+            # local setup or prevent subsequent sources from reconciling.
+            for key, runtime in tuple(self.sources.items()):
+                if reconcile_cloud or key in changed:
+                    try:
+                        await self._async_reconcile_cloudhook(runtime.subentry)
+                    except Exception:  # noqa: BLE001 - never log provider URLs
+                        _LOGGER.warning("Cloud endpoint reconciliation deferred")
 
     async def _async_add_source_entities(self, key: str) -> None:
         if runtime := self.sources.get(key):
@@ -124,7 +140,7 @@ class HttpDataBridgeManager:
                 await add_source(runtime)
 
     async def async_setup(self) -> None:
-        """Load source state, resolve cloudhooks, and register webhooks transactionally."""
+        """Load state and register all webhooks before starting Cloud work."""
         pending = {
             subentry.subentry_id: subentry
             for subentry in self.entry.subentries.values()
@@ -169,16 +185,17 @@ class HttpDataBridgeManager:
     async def _async_start_source(
         self, subentry: ConfigSubentry, replacing: HttpDataBridgeRuntime | None
     ) -> None:
-        cloudhook_deleted = await self._async_reconcile_cloudhook(subentry)
         subentry_id = subentry.subentry_id
         if self.entry.subentries.get(subentry_id) is not subentry:
-            await self._async_cleanup_removed_source(
-                subentry, cloudhook_deleted=cloudhook_deleted
-            )
+            await self._async_cleanup_removed_source(subentry)
             return
 
         runtime = HttpDataBridgeRuntime(self.hass, self.entry, subentry)
         self.sources[subentry_id] = runtime
+        if replacing is not None:
+            runtime.previous_units = replacing.units
+            if replacing.enabled and runtime.enabled:
+                runtime.started_at = replacing.started_at
         await runtime.async_load()
         current = self.entry.subentries.get(subentry_id)
         if current is not subentry:
@@ -226,8 +243,8 @@ class HttpDataBridgeManager:
             data[CONF_CLOUDHOOK_URL] = url
         self.hass.config_entries.async_update_subentry(self.entry, subentry, data=data)
 
-    async def _async_reconcile_cloudhook(self, subentry: ConfigSubentry) -> bool:
-        """Align the endpoint with committed settings and report any orphan hook removed."""
+    async def _async_reconcile_cloudhook(self, subentry: ConfigSubentry) -> None:
+        """Align the endpoint with committed settings."""
         webhook_id = str(subentry.data[CONF_WEBHOOK_ID])
         while self._same_webhook(subentry, webhook_id):
             data = dict(subentry.data)
@@ -238,12 +255,16 @@ class HttpDataBridgeManager:
                 # clear the dead URL even if another save made the source remote.
                 if previous_url and await async_delete_cloudhook(self.hass, webhook_id):
                     if self.entry.subentries.get(subentry.subentry_id) is not subentry:
-                        return True
+                        return
                     self._update_cloudhook_url(subentry, webhook_id, previous_url, None)
             elif data.get(CONF_ENABLED, True):
                 _, url, created = await async_resolve_webhook_url(self.hass, data)
                 if not self._same_webhook(subentry, webhook_id):
-                    return created and await async_delete_cloudhook(self.hass, webhook_id)
+                    # Removal is serialized by the manager lock. Rotation
+                    # may already have retired the ID before creation finished.
+                    if created and self.entry.subentries.get(subentry.subentry_id) is subentry:
+                        await async_cleanup_cloudhook(self.hass, webhook_id)
+                    return
                 if url:
                     self._update_cloudhook_url(subentry, webhook_id, previous_url, url)
 
@@ -251,7 +272,6 @@ class HttpDataBridgeManager:
                 break
             # The mode changed during Cloud I/O. Use the result as metadata for
             # the next pass so a deleted URL is never reused as if it were live.
-        return False
 
     def matches_configured_sources(self) -> bool:
         """Check for source edits made while parent setup was awaiting I/O."""
@@ -304,7 +324,7 @@ class HttpDataBridgeManager:
             await self._async_cleanup_removed_source(runtime.subentry)
 
     async def _async_cleanup_removed_source(
-        self, subentry: ConfigSubentry, *, cloudhook_deleted: bool = False
+        self, subentry: ConfigSubentry
     ) -> None:
         """Remove a deleted source's Cloud hook and storage, even without a runtime."""
         data = subentry.data
@@ -316,7 +336,7 @@ class HttpDataBridgeManager:
         ):
             return
 
-        await async_cleanup_source(self.hass, data, cloudhook_deleted=cloudhook_deleted)
+        await async_cleanup_source(self.hass, data)
 
 
 class HttpDataBridgeRuntime:
@@ -337,6 +357,11 @@ class HttpDataBridgeRuntime:
         self.config = subentry.data
         self.title = subentry.title
         self.source_id = str(subentry.data[CONF_SOURCE_ID])
+        self.units = {
+            field[FIELD_PATH]: field.get(FIELD_UNIT)
+            for field in self.config.get(CONF_FIELDS, [])
+        }
+        self.previous_units = self.units
         self.values: dict[str, JsonValue] = {}
         self.started_at = dt_util.utcnow()
         self.field_times: dict[str, datetime] = {}
@@ -346,7 +371,7 @@ class HttpDataBridgeRuntime:
         self.webhook_registered = False
         self._retired = False
         self._checkpoint_scheduled = False
-        self._entities: set[Entity] = set()
+        self._entities: set[HttpDataBridgeEntity] = set()
 
         self._listeners: set[UpdateListener] = set()
         self._cancel_stale_timer: Callable[[], None] | None = None
@@ -425,12 +450,15 @@ class HttpDataBridgeRuntime:
             str(field[FIELD_PATH]) for field in self.config.get(CONF_FIELDS, [])
         }
 
+        # Legacy snapshots have no unit metadata. During a live upgrade/edit
+        # the previous runtime still knows which input units its values used.
+        units = stored.get("units", self.previous_units)
         stored_values = stored.get("values")
         if isinstance(stored_values, dict):
             self.values = {
                 str(path): value
                 for path, value in stored_values.items()
-                if str(path) in configured_paths
+                if str(path) in configured_paths and units.get(path) == self.units[path]
             }
 
         raw_last_received = stored.get("last_received")
@@ -502,8 +530,7 @@ class HttpDataBridgeRuntime:
         }
         self.changed_at = {
             path: self.changed_at.get(path, now)
-            if path in self.values and type(self.values[path]) is type(value)
-            and self.values[path] == value else now
+            if path in self.values and same_json(self.values[path], value) else now
             for path, value in values.items()
         }
         self.values = values
@@ -547,6 +574,7 @@ class HttpDataBridgeRuntime:
         """Return the minimal data persisted for this source."""
         return {
             "values": self.values,
+            "units": {path: self.units[path] for path in self.values},
             "field_times": {path: at.isoformat() for path, at in self.field_times.items()},
             "changed_at": {path: at.isoformat() for path, at in self.changed_at.items()},
             "last_received": (
@@ -566,15 +594,37 @@ class HttpDataBridgeRuntime:
         return _remove
 
     @callback
-    def track_entity(self, entity: Entity) -> None:
-        """Remember only entities actually added by Home Assistant."""
+    def track_entity(self, entity: HttpDataBridgeEntity, listener: UpdateListener) -> Callable[[], None]:
+        """Keep entity ownership and its subscription together."""
         self._entities.add(entity)
-        entity.async_on_remove(lambda: self._entities.discard(entity))
+        unsubscribe = self.async_add_listener(listener)
 
-    async def async_remove_entities(self) -> None:
-        """Remove this source's live entities while preserving their registry IDs."""
+        @callback
+        def detach() -> None:
+            unsubscribe()
+            self._entities.discard(entity)
+
+        return detach
+
+    def new_entities(self, candidates: list[Entity]) -> list[Entity]:
+        """Exclude entities transferred from a previous runtime."""
+        active = {entity.unique_id for entity in self._entities}
+        return [entity for entity in candidates if entity.unique_id not in active]
+
+    async def async_remove_entities(self, replacement: HttpDataBridgeRuntime | None = None) -> None:
+        """Keep unchanged entities live across source edits, including diagnostics."""
+        fields = {}
+        if replacement is not None:
+            fields = {f[FIELD_PATH]: f for f in replacement.config.get(CONF_FIELDS, [])}
+            if self.title != replacement.title:
+                registry = dr.async_get(self.hass)
+                if device := registry.async_get_device(identifiers={(DOMAIN, self.source_id)}):
+                    registry.async_update_device(device.id, name=replacement.title)
         for entity in tuple(self._entities):
-            await entity.async_remove(force_remove=True)
+            if replacement is not None and entity.can_transfer(fields):
+                entity.transfer(replacement, fields)
+            else:
+                await entity.async_remove(force_remove=True)
 
     @callback
     def retire(self) -> None:

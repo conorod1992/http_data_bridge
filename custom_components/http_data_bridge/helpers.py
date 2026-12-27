@@ -293,6 +293,19 @@ def normalise_sensor_value(value: JsonValue) -> str | int | float | None:
     return None
 
 
+def same_json(left: JsonValue, right: JsonValue) -> bool:
+    """Compare JSON trees without equating booleans to numbers."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
 def converted_value(field: dict[str, Any], value: JsonValue) -> JsonValue:
     """Convert only explicitly selected formats. Keep raw values in storage."""
     mode = field.get("conversion")
