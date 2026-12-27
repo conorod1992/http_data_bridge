@@ -23,7 +23,7 @@ from homeassistant.helpers.entity_platform import (
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .cleanup import async_cleanup_cloudhook, async_cleanup_source, source_store
+from .cleanup import async_cleanup_cloudhook, async_cleanup_source, cleanup_hook_id, source_store
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
@@ -40,7 +40,13 @@ from .const import (
     STORAGE_SAVE_DELAY,
     SUBENTRY_TYPE_SOURCE,
 )
-from .helpers import JsonValue, get_by_pointer, mapping_value_problem, same_json
+from .helpers import (
+    JsonValue,
+    get_by_pointer,
+    mapping_value_problem,
+    reserved_state_warning,
+    same_json,
+)
 from .webhooks import (
     async_delete_cloudhook,
     async_handle_payload_request,
@@ -119,12 +125,12 @@ class HttpDataBridgeManager:
 
                 # Fence late bodies, but leave the handler returning 503 while
                 # draining disk writes. Never reload an older snapshot on edits.
-                old.retire()
                 try:
-                    await old.async_shutdown()
+                    await old.async_fence_and_flush()
                 except (OSError, HomeAssistantError):
                     _LOGGER.warning("Snapshot flush failed, keeping live readings")
                 if self.entry.subentries.get(key) is not old.subentry:
+                    old.retire()
                     self._unregister(old)
                     del self.sources[key]
                     await old.async_remove_entities()
@@ -136,6 +142,7 @@ class HttpDataBridgeManager:
                     _LOGGER.warning("Bridge handover deferred, retrying in 10 seconds")
                     self._schedule_retry()
                     continue
+                old.retire()
                 await old.async_remove_entities(self.sources[key])
                 await self._async_add_source_entities(key)
                 changed.add(key)
@@ -177,6 +184,7 @@ class HttpDataBridgeManager:
         if runtime := self.sources.get(key):
             for add_source in self._platforms:
                 await add_source(runtime)
+            runtime.entities_pending = False
 
     async def async_setup(self) -> None:
         """Load state and register all webhooks before starting Cloud work."""
@@ -258,6 +266,8 @@ class HttpDataBridgeManager:
             self._unregister(replacing)
             if replacing.last_received is not None:
                 runtime._schedule_checkpoint()
+        # Live edits publish the webhook before entity platform setup completes.
+        runtime.entities_pending = bool(self._platforms)
         self.sources[subentry_id] = runtime
 
     @callback
@@ -310,9 +320,12 @@ class HttpDataBridgeManager:
             elif data.get(CONF_ENABLED, True):
                 _, url, created = await async_resolve_webhook_url(self.hass, data)
                 if not self._same_webhook(subentry, webhook_id):
-                    # Removal waits on this source's Cloud lock. Rotation
-                    # may already have retired the ID before creation finished.
-                    if created and self.entry.subentries.get(subentry.subentry_id) is subentry:
+                    # Normal removal waits for this lock, but a switch to local
+                    # or rotation can leave the late result outside its scope.
+                    removed = self.entry.subentries.get(subentry.subentry_id) is not subentry
+                    if created and (
+                        not removed or cleanup_hook_id(self.hass, subentry.data) != webhook_id
+                    ):
                         await async_cleanup_cloudhook(self.hass, webhook_id)
                     return
                 if url:
@@ -420,9 +433,11 @@ class HttpDataBridgeRuntime:
         self.changed_at: dict[str, datetime] = {}
         self.last_received: datetime | None = None
         self.last_request: dict[str, Any] | None = None
+        self.entities_pending = False
         self.webhook_registered = False
         self.cloud_lock = asyncio.Lock()
         self.cloud_pending = self.enabled and not self.local_only
+        self._fenced = False
         self._retired = False
         self._checkpoint_scheduled = False
         self._entities: set[HttpDataBridgeEntity] = set()
@@ -433,7 +448,7 @@ class HttpDataBridgeRuntime:
 
     def matches_subentry(self, subentry: ConfigSubentry | None) -> bool:
         """Check whether the runtime reflects the current non-Cloud settings."""
-        if self._retired or subentry is not self.subentry or self.title != subentry.title:
+        if self._fenced or subentry is not self.subentry or self.title != subentry.title:
             return False
         keys = (self.config.keys() | subentry.data.keys()) - {CONF_CLOUDHOOK_URL}
         return all(self.config.get(key) == subentry.data.get(key) for key in keys)
@@ -619,6 +634,14 @@ class HttpDataBridgeRuntime:
             "retained": len(retained),
             "unmatched": unmatched,
         }
+        warnings = {
+            str(i): warning
+            for i, field in enumerate(fields)
+            if str(i) not in unmatched
+            and (warning := reserved_state_warning(field, values[field[FIELD_PATH]]))
+        }
+        if warnings:
+            self.last_request["warnings"] = warnings
         self._schedule_checkpoint()
         self._schedule_stale_timer()
         self._notify_listeners()
@@ -626,7 +649,7 @@ class HttpDataBridgeRuntime:
 
     def _schedule_checkpoint(self) -> None:
         """Save the latest snapshot within one interval of the first dirty write."""
-        if self._checkpoint_scheduled or self._retired:
+        if self._checkpoint_scheduled or self._fenced:
             return
         self._checkpoint_scheduled = True
         self._store.async_delay_save(self._checkpoint_payload, STORAGE_SAVE_DELAY)
@@ -638,7 +661,7 @@ class HttpDataBridgeRuntime:
 
     def record_rejection(self, reason: str) -> None:
         """Record only the timing and fixed validation reason of a rejection."""
-        if self._retired:
+        if self._fenced:
             return
         self.last_request = {
             "at": dt_util.utcnow().isoformat(),
@@ -706,14 +729,20 @@ class HttpDataBridgeRuntime:
     @callback
     def retire(self) -> None:
         """Fence outstanding requests before yielding to a writer or cleanup."""
+        self._fenced = True
         self._retired = True
         if self._cancel_stale_timer is not None:
             self._cancel_stale_timer()
             self._cancel_stale_timer = None
 
     async def async_shutdown(self) -> None:
-        """Flush through the same Store lock as an in-progress delayed write."""
+        """Stop all timers and drain the store."""
         self.retire()
+        await self.async_fence_and_flush()
+
+    async def async_fence_and_flush(self) -> None:
+        """Block writes but keep expiring live entities until handover succeeds."""
+        self._fenced = True
         if self.last_received is not None or self.values or self._checkpoint_scheduled:
             await self._store.async_save(self._storage_payload())
             self._checkpoint_scheduled = False

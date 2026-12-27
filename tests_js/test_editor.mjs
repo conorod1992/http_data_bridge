@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import {
-  acceptSample, backStep, changeBuilderMode, draftTimeLeft,
+  acceptSample, exampleProblem, exampleWarning, backStep, changeBuilderMode, draftTimeLeft,
   newBuilder, newEditor, savedMappings, visibleMappings,
 } from "../custom_components/http_data_bridge/frontend/editor.js";
 import {
   searchNodes, showMore, treeIndex, visibleGroup,
 } from "../custom_components/http_data_bridge/frontend/mapping-tree.js";
 import { endpointUrl } from "../custom_components/http_data_bridge/frontend/transport.js";
+
+const reserved = {kind: "string", reserved_state: true};
+assert.equal(exampleProblem({platform: "sensor"}, reserved), "");
+assert.match(exampleWarning({platform: "sensor"}, reserved), /attribute storage/);
+assert.equal(exampleWarning({platform: "sensor", store_in_attribute: true}, reserved), "");
 
 const builder = newBuilder(1);
 builder.rows = [{ name: "temp", type: "number", value: "17" }];

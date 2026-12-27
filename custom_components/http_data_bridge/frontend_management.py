@@ -56,6 +56,7 @@ from .helpers import (
     mapping_value_problem,
     parse_json,
     pointer_to_label,
+    reserved_state_warning,
     sample_display,
     source_revision,
     suggested_names,
@@ -188,6 +189,7 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 "is_boolean": is_boolean,
                 **({"validConversions": formats} if formats else {}),
                 **({"timestamp": True} if timestamp_value(value) else {}),
+                **({"reserved_state": True} if reserved_state_warning({FIELD_PLATFORM: PLATFORM_SENSOR}, value) else {}),
                 "is_number": is_number,
                 "requires_attribute": _requires_attribute_storage(value),
             }

@@ -52,6 +52,7 @@ from .helpers import (
     normalise_sensor_value,
     parse_json,
     pointer_to_label,
+    reserved_state_warning,
     same_json,
     source_revision,
     timestamp_value,
@@ -283,6 +284,7 @@ async def _source_snapshot(
             and (subentry.data.get(CONF_CLOUDHOOK_URL) or cloud_connected(hass))
         ),
         "integration_status": "disabled" if entry.disabled_by else entry.state.value,
+        "preview_ready": runtime is not None and not runtime.entities_pending,
         "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered and not pending),
         "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
         "example": sender_example(configured_fields, shapes),
@@ -294,7 +296,11 @@ async def _source_snapshot(
 def _same_reading(field: dict[str, Any], old: JsonValue, new: JsonValue) -> bool:
     """Compare the values the mapping presents, including equivalent time zones."""
     if field.get(FIELD_PRESET) == "timestamp":
-        return timestamp_value(old) == timestamp_value(new)
+        # HA publishes timestamp states at whole-second precision.
+        before, after = timestamp_value(old), timestamp_value(new)
+        if before is None or after is None:
+            return before is after
+        return before.replace(microsecond=0) == after.replace(microsecond=0)
     if field.get(FIELD_STORE_IN_ATTRIBUTE):
         return same_json(old, new)
     # HA publishes scalar states as strings. Keep JSON null distinct from text.
@@ -441,15 +447,16 @@ async def websocket_preview(
     if entry is None or entry.state is not ConfigEntryState.LOADED or manager is None:
         connection.send_error(msg["id"], "unloaded", "Load HTTP Data Bridge to preview a snapshot")
         return
-    runtime = next(
-        (item for item in manager.sources.values() if item.source_id == msg["source_id"]), None
+    source = next(
+        (item for item in entry.subentries.values() if item.data.get(CONF_SOURCE_ID) == msg["source_id"]),
+        None,
     )
-    if (
-        runtime is None
-        or not runtime.matches_subentry(entry.subentries.get(runtime.subentry.subentry_id))
-        or msg["revision"] != source_revision(runtime.title, runtime.config)
-    ):
+    if source is None or msg["revision"] != source_revision(source.title, source.data):
         connection.send_error(msg["id"], "source_changed", "Source changed. Reopen the preview.")
+        return
+    runtime = manager.sources.get(source.subentry_id)
+    if runtime is None or runtime.entities_pending or not runtime.matches_subentry(source):
+        connection.send_error(msg["id"], "source_loading", "Applying source settings. Try again shortly.")
         return
     raw = msg["sample_payload"]
     try:
@@ -482,6 +489,9 @@ async def websocket_preview(
             ) else "retain_unavailable"
         elif problem:
             action = "unavailable"
+        elif warning := reserved_state_warning(field, selected[path]):
+            action = "unknown" if warning == "reserved_unknown" else "unavailable"
+            problem = warning
         elif (
             active and runtime.field_fresh(path)
             and mapping_value_is_available(field, runtime.values[path])

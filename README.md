@@ -81,7 +81,7 @@ Each field keeps its receive time across reloads. Older snapshots use the origin
 
 ### Check a snapshot before sending it
 
-On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. A repeated compatible reading refreshes its receive time, while a retained field keeps its deadline. A stale reading becomes fresh again when explicitly sent. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
+On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. A repeated compatible reading refreshes its receive time, while a retained field keeps its deadline. A stale reading becomes fresh again when explicitly sent. Preview becomes available once Home Assistant has applied your saved settings. Timestamp comparisons use the whole seconds Home Assistant publishes, while the bridge keeps the full incoming timestamp. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
 
 ![Preview showing that Temperature would update while the missing Online field would become unavailable](docs/verification/snapshot-preview.png)
 
@@ -105,6 +105,8 @@ The panel shows objects as **groups** and arrays as **lists**. Select individual
 | Object, array, entire structured request or text over 255 characters | Sensor with **Store value in an attribute**. |
 
 A normal sensor that later receives a group, list or overlong state becomes unavailable. A numeric sensor with a unit needs a number or a configured conversion. The **Matched** count describes compatibility with the mappings. A repeated value may leave the Home Assistant state unchanged. A disabled entity can match a mapping and still be disabled in Home Assistant.
+
+Home Assistant reserves the exact state strings `"unknown"` and `"unavailable"`. A text sensor still accepts them, but Home Assistant treats them as special states. Choose **Store value in an attribute** to keep them as ordinary text. The editor, preview and request feedback warn about these strings. For affected requests, the webhook reply includes a `warnings` object keyed by zero-based mapping index, such as `{"0":"reserved_unavailable"}`. JSON `null` remains a normal unknown reading.
 
 ### Input conversion
 

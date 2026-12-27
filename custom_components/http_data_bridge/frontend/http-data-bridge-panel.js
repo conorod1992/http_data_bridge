@@ -866,6 +866,7 @@ class HttpDataBridgePanel extends HTMLElement {
         webhook_url: result.webhook_url,
         url_provisional: result.url_provisional,
         example: result.example,
+        preview_ready: false,
         endpoint_ready: false,
         status: data.enabled ? "unloaded" : "disabled",
         last_request: null,
@@ -1193,6 +1194,9 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _unmatched(reason, field) {
+    if (reason === "reserved_unknown" || reason === "reserved_unavailable") {
+      return `Home Assistant treats "${reason.slice(9)}" as a special state. Use attribute storage to preserve the literal text.`;
+    }
     if (reason === "expected_boolean") {
       const examples = { on_off: '"ON" or "OFF"', true_false: '"true" or "false"', zero_one: "integer 1 or 0" };
       const example = examples[field?.conversion];
@@ -1236,13 +1240,13 @@ class HttpDataBridgePanel extends HTMLElement {
     if (request.result === "rejected") {
       return `<div class="observation problem"><b>Request received but rejected</b><small>Received at ${time} · ${this._rejection(request.reason)}</small></div>`;
     }
-    const problems = showEntities ? source.fields.flatMap((field, index) => {
-      const reason = request.unmatched?.[index];
+    const problems = showEntities || request.warnings ? source.fields.flatMap((field, index) => {
+      const reason = request.warnings?.[index] || (showEntities && request.unmatched?.[index]);
       return reason ? [`<li><b>${escapeHtml(field.name)}</b> · ${this._unmatched(reason, field)}</li>`] : [];
     }) : [];
     const noMatches = request.applied === 0;
     const retainedOnly = request.retained && request.retained + request.applied === request.total;
-    const warning = noMatches || (request.result === "partial" && !retainedOnly);
+    const warning = request.warnings || noMatches || (request.result === "partial" && !retainedOnly);
     return `<div class="observation ${warning ? "problem" : "received"}">
       <b>${noMatches ? "No configured fields matched this request" : retainedOnly ? "Valid partial update received" : request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
       <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings${request.retained ? ` · Kept ${request.retained}` : ""}</small>
@@ -1318,7 +1322,7 @@ class HttpDataBridgePanel extends HTMLElement {
       ${source.cloud_fallback ? '<p class="warning">Cloud is unavailable. The displayed Home Assistant URL must be reachable from the sender. Cloud will retry automatically.</p>' : ""}
       <div class="row secondary-row">
         <button data-action="sender" data-id="${escapeHtml(source.source_id)}">Connect your sender</button>
-        <button data-action="preview" data-id="${escapeHtml(source.source_id)}">Preview an update</button>
+        <button data-action="preview" data-id="${escapeHtml(source.source_id)}" ${this._busy || source.preview_ready === false ? "disabled" : ""}>Preview an update</button>
       </div>
       <div class="table"><table>
         <thead><tr><th>Entity</th><th>Type</th><th>Current</th></tr></thead>

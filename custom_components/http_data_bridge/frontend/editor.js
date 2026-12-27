@@ -141,6 +141,14 @@ export function technicalType(node) {
   })[node?.kind] || node?.kind || "Value";
 }
 
+export function exampleWarning(mapping, node) {
+  const problem = exampleProblem(mapping, node);
+  if (problem) return problem;
+  return node?.reserved_state && !mapping.store_in_attribute
+    ? "Home Assistant reserves this state. Use attribute storage to preserve the literal text."
+    : "";
+}
+
 export function exampleProblem(mapping, node) {
   if (!node) return "Missing from this example";
   if (node.kind === "null") return "";

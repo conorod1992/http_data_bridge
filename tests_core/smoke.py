@@ -14,6 +14,7 @@ import shutil
 import socket
 import sys
 import tempfile
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -439,7 +440,7 @@ async def check_browser(hass, session, base, rpc, call):
                 await item.locator('[data-action="entities"]').click()
                 await click("discover")
                 await click("next")
-                await page.locator('[data-key="sample"]').fill('{"temp":23,"extra":7}')
+                await page.locator('[data-key="sample"]').fill('{"temp":23,"extra":"unknown"}')
                 await click("analyze")
                 await page.locator('input[data-field="selected"][data-path="/extra"]').check()
                 for _ in range(3):
@@ -447,14 +448,36 @@ async def check_browser(hass, session, base, rpc, call):
                 visible = await page.locator(".entity-heading").all_inner_texts()
                 await click("review")
                 reviewed = await page.locator(".review-list").inner_text()
-                await click("save")
-                await page.locator('[role="dialog"]').wait_for(state="hidden")
+                assert "attribute storage" in reviewed
+                # Hold the real handover open after the save response. The
+                # current revision is valid, but cannot be previewed yet.
+                entry = hass.config_entries.async_entries(DOMAIN)[0]
+                runtime = entry.runtime_data.sources[source["subentry_id"]]
+                flush = runtime.async_fence_and_flush
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def hold_flush(flush=flush, started=started, release=release):
+                    started.set()
+                    await release.wait()
+                    await flush()
+
+                with patch.object(runtime, "async_fence_and_flush", hold_flush):
+                    try:
+                        await click("save")
+                        await asyncio.wait_for(started.wait(), 5)
+                        await page.locator('[role="dialog"]').wait_for(state="hidden")
+                        await page.wait_for_function("() => !panel._busy")
+                        assert await item.locator('[data-action="preview"]').is_disabled()
+                    finally:
+                        release.set()
+                await hass.async_block_till_done()
+                # Let normal polling enable preview without reopening the panel.
                 assert any("Extra" in line for line in visible) and "Extra" in reviewed
                 assert panel_value == "9007199254740993" and "°C" in review
                 assert await item.get_by_text("Extra", exact=True).count()
                 record("Pending addition visible after Back and saved")
                 await item.locator('[data-action="preview"]').click()
-                await page.locator('[data-key="preview"]').fill('{"temp":23,"online":"no"}')
+                await page.locator('[data-key="preview"]').fill('{"temp":23,"online":"no","extra":"unavailable"}')
                 await click("preview-run")
                 await (
                     page.locator("[data-preview-result]").filter(has_text="Would update").wait_for()
@@ -462,6 +485,7 @@ async def check_browser(hass, session, base, rpc, call):
                 feedback = await page.locator("[data-preview-result]").inner_text()
                 assert "Would become unavailable" in feedback and "missing" in feedback.lower()
                 assert "true or false" in feedback
+                assert '"unavailable"' in feedback and "attribute storage" in feedback
                 assert hass.states.get(id_entity).state == "9007199254740993"
                 await click("preview-close")
                 from interactions import check_editor, check_sender, check_stale_delete

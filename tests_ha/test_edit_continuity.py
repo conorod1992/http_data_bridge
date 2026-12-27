@@ -347,3 +347,117 @@ async def test_failed_registration_is_fenced_and_retried(
     assert entry.runtime_data.sources[SUB].values == {"/temperature": 30}
     assert (await _first(ws))["endpoint_ready"]
     assert (await (await client.post(URL, json={"temperature": 31})).json())["ok"]
+
+
+async def test_failed_edit_keeps_expiry_live(hass, entry_factory, hass_ws_client):
+    from custom_components.http_data_bridge import data
+
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client, stale_after=60)
+    await runtime.async_accept_payload({"online": True})
+    entity = source["fields"][1]["entity_id"]
+    register = data.webhook.async_register
+
+    def fail_edit(*args, **kwargs):
+        if args[2] == "Edited":
+            raise RuntimeError("registration failed")
+        return register(*args, **kwargs)
+
+    with patch.object(data.webhook, "async_register", fail_edit):
+        assert (await _save(ws, source, name="Edited"))["success"]
+        await hass.async_block_till_done()
+        assert runtime._cancel_stale_timer is not None
+        assert hass.states.get(entity).state == "on"
+        expired = runtime.last_received + timedelta(seconds=61)
+        with patch.object(dt_util, "utcnow", return_value=expired):
+            runtime._cancel_stale_timer()
+            runtime._async_stale(expired)
+            assert hass.states.get(entity).state == "unavailable"
+    await entry.runtime_data.async_sync()
+    assert entry.runtime_data.sources[SUB] is not runtime
+    assert runtime._retired and runtime._cancel_stale_timer is None
+
+
+async def test_preview_during_handover(hass, entry_factory, hass_ws_client):
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    started, release = asyncio.Event(), asyncio.Event()
+    adding, finish = asyncio.Event(), asyncio.Event()
+    flush = runtime.async_fence_and_flush
+    add = entry.runtime_data._async_add_source_entities
+
+    async def hold_add(key):
+        adding.set()
+        await finish.wait()
+        await add(key)
+
+    async def hold():
+        started.set()
+        await release.wait()
+        await flush()
+
+    async def preview(item):
+        return await _call(
+            ws,
+            "source/preview",
+            source_id=item["source_id"],
+            revision=item["revision"],
+            sample_payload='{"temperature":23}',
+        )
+
+    with (
+        patch.object(runtime, "async_fence_and_flush", hold),
+        patch.object(entry.runtime_data, "_async_add_source_entities", hold_add),
+    ):
+        try:
+            assert (await _save(ws, source, name="Edited"))["success"]
+            await asyncio.wait_for(started.wait(), 5)
+            latest = await _first(ws)
+            assert not latest["preview_ready"]
+            assert (await preview(source))["error"]["code"] == "source_changed"
+            assert (await preview(latest))["error"]["code"] == "source_loading"
+            release.set()
+            await asyncio.wait_for(adding.wait(), 5)
+            assert not (await _first(ws))["preview_ready"]
+            assert (await preview(latest))["error"]["code"] == "source_loading"
+        finally:
+            release.set()
+            finish.set()
+        await hass.async_block_till_done()
+    assert (await _first(ws))["preview_ready"]
+    assert (await preview(latest))["success"]
+
+
+async def test_local_switch_then_delete_during_creation(hass, entry_factory, hass_ws_client):
+    from custom_components.http_data_bridge.cleanup import cleanup_counts, pending_cleanup
+
+    _entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    cloud = _fake_cloud()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        started.set()
+        await release.wait()
+        return "https://example.invalid/created"
+
+    cloud.async_get_or_create_cloudhook.side_effect = hold
+    cloud.async_delete_cloudhook.side_effect = [TimeoutError(), None]
+    hass.config.components.add("cloud")
+    with patch(
+        "custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud
+    ):
+        try:
+            assert (await _save(ws, source, local_only=False))["success"]
+            await asyncio.wait_for(started.wait(), 5)
+            assert (await _save(ws, await _first(ws), local_only=True))["success"]
+            current = await _first(ws)
+            result = await _call(
+                ws, "source/delete", source_id=current["source_id"], revision=current["revision"]
+            )
+            assert result["success"]
+        finally:
+            release.set()
+        await hass.async_block_till_done()
+        cloud.async_delete_cloudhook.assert_awaited_once_with(hass, runtime.webhook_id)
+        assert cleanup_counts(hass)["cloudhooks"] == 1
+        await pending_cleanup(hass).async_run()
+        assert cleanup_counts(hass)["cloudhooks"] == 0
+        assert cloud.async_delete_cloudhook.await_count == 2

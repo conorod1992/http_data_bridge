@@ -131,14 +131,20 @@ async def async_cleanup_cloudhook(hass: HomeAssistant, webhook_id: str) -> None:
     await pending_cleanup(hass).async_run(hook=webhook_id)
 
 
-async def async_cleanup_source(
-    hass: HomeAssistant, data: Mapping[str, Any]
-) -> None:
-    """Remove a source even if the entry has no live runtime."""
-    hook = None
+def cleanup_hook_id(hass: HomeAssistant, data: Mapping[str, Any]) -> str | None:
+    """Identify the hook covered by normal source removal."""
     if (
         data.get(CONF_CLOUDHOOK_URL)
         or ("cloud" in hass.config.components and not data.get(CONF_LOCAL_ONLY, False))
     ):
-        hook = data.get(CONF_WEBHOOK_ID)
-    await pending_cleanup(hass).async_run(source=data.get(CONF_SOURCE_ID), hook=hook)
+        return data.get(CONF_WEBHOOK_ID)
+    return None
+
+
+async def async_cleanup_source(
+    hass: HomeAssistant, data: Mapping[str, Any]
+) -> None:
+    """Remove a source even if the entry has no live runtime."""
+    await pending_cleanup(hass).async_run(
+        source=data.get(CONF_SOURCE_ID), hook=cleanup_hook_id(hass, data)
+    )

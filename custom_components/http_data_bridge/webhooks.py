@@ -188,4 +188,5 @@ async def async_handle_payload_request(runtime: Any, request: Request) -> Respon
         "ok": True, "matched": matched, "total": total,
         "retained": outcome["retained"],
         "result": outcome["result"],
+        **({"warnings": outcome["warnings"]} if outcome.get("warnings") else {}),
     })

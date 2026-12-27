@@ -337,6 +337,18 @@ def timestamp_value(value: JsonValue) -> datetime | None:
     return None
 
 
+def reserved_state_warning(field: dict[str, Any], value: JsonValue) -> str | None:
+    """Warn without rejecting literal text accepted by existing scalar mappings."""
+    if (
+        field.get(FIELD_PLATFORM) == PLATFORM_SENSOR
+        and not field.get(FIELD_STORE_IN_ATTRIBUTE)
+        and isinstance(value, str)
+        and value in ("unknown", "unavailable")
+    ):
+        return f"reserved_{value}"
+    return None
+
+
 def mapping_value_problem(field: dict[str, Any], value: JsonValue) -> str | None:
     """Return a fixed diagnostic code when the entity cannot represent a value."""
     platform = str(field.get(FIELD_PLATFORM, ""))

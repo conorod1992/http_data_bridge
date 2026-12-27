@@ -436,3 +436,12 @@ for (const [conversion, example] of [["zero_one", "1 or 0"], ["on_off", '"ON"'],
   assert.ok(conflict._unmatched("expected_boolean", {conversion}).includes(example));
 }
 assert.match(conflict._unmatched("expected_number", {conversion:"number"}), /"21.4"/);
+
+for (const state of ["unknown", "unavailable"]) {
+  const observation = conflict._observation({
+    endpoint_ready: true, fields: [{name:"Status"}],
+    last_request: {at:new Date(), applied:1, total:1, result:"applied", warnings:{"0":"reserved_" + state}},
+  });
+  assert.ok(observation.includes('"' + state + '"'));
+  assert.match(observation, /attribute storage/);
+}

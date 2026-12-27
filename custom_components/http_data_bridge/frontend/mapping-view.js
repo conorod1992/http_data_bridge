@@ -1,5 +1,5 @@
 // Stateless HTML for mapping, discovery and review. User data is escaped here.
-import { exampleProblem, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
+import { exampleWarning, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
 import { parentPath, searchNodes, treeIndex, visibleGroup } from "./mapping-tree.js";
 
 export function escapeHtml(value) {
@@ -77,7 +77,7 @@ export class MappingView {
   _mappingEditor(node, mapping) {
     const structured = this._structured(node);
     const friendly = this._friendlyName(node);
-    const warning = exampleProblem(mapping, node);
+    const warning = exampleWarning(mapping, node);
     if (structured && mapping.store_in_attribute) {
       return `<div class="mapping-editor structured-editor">
         <label>Home Assistant entity name
@@ -306,7 +306,7 @@ export class MappingView {
       if (before && !after) details.push("The mapped entity will be removed from Home Assistant.");
       if (changedType && before.platform !== after.platform) details.push("A different entity ID will be created.");
       const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
-      const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleProblem(after, this._index.byPath.get(path));
+      const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleWarning(after, this._index.byPath.get(path));
       return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapeHtml(path || "$")}</code> · ${this._entityType(field)}${field.conversion ? ` · ${escapeHtml(this._options.conversions?.[field.conversion] || field.conversion)}` : ""}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
         ${details.map((detail) => `<small>${escapeHtml(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}</div></li>`;

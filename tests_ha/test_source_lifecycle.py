@@ -83,14 +83,14 @@ async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_c
     second = entry.runtime_data.sources[other.subentry_id]
     client = await hass_client()
     started, resume = asyncio.Event(), asyncio.Event()
-    real_shutdown = original.async_shutdown
+    real_shutdown = original.async_fence_and_flush
 
     async def hold_flush():
         started.set()
         await resume.wait()
         await real_shutdown()
 
-    with patch.object(original, "async_shutdown", hold_flush):
+    with patch.object(original, "async_fence_and_flush", hold_flush):
         try:
             hass.config_entries.async_update_subentry(entry, original.subentry, title="Renamed")
             await asyncio.wait_for(started.wait(), 5)
@@ -233,7 +233,7 @@ async def test_handover_drains_an_in_progress_disk_write(hass, entry_factory, mo
         else:
             hass.config_entries.async_update_subentry(entry, runtime.subentry, title="Renamed")
         async with asyncio.timeout(5):
-            while not runtime._retired:
+            while not runtime._fenced:
                 await asyncio.sleep(0.01)
         assert entry.runtime_data.sources.get(SUB) is runtime
     finally:
