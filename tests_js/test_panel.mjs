@@ -418,3 +418,21 @@ await import(panelPath + "?new-backend");
 assert.equal(customElements.get("http-data-bridge-panel"), Panel);
 assert.equal(Panel.needsReload, true);
 console.log("HTTP Data Bridge panel helper tests passed");
+
+const conflict = new Panel();
+conflict._editor = conflict._newEditor(source, "settings");
+conflict._editor.rotate = true;
+conflict._render = () => {};
+conflict._fetchSources = async () => { conflict._data = { sources: [current] }; };
+await conflict._reviewLatest();
+assert.equal(conflict._editor.rotate, false);
+assert.match(conflict._error, /URL regeneration was cleared/);
+assert.match(conflict._observation({
+  endpoint_ready: true,
+  last_request: { at: new Date(), applied: 0, retained: 2, total: 2, result: "no_matches" },
+}), /No configured fields matched/);
+assert.match(conflict._observation({enabled:true, url_provisional:true}), /Checking the Cloud URL/);
+for (const [conversion, example] of [["zero_one", "1 or 0"], ["on_off", '"ON"'], ["true_false", '"true"']]) {
+  assert.ok(conflict._unmatched("expected_boolean", {conversion}).includes(example));
+}
+assert.match(conflict._unmatched("expected_number", {conversion:"number"}), /"21.4"/);

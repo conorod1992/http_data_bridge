@@ -67,7 +67,7 @@ For a large message, use `--data-binary @payload.json` with a UTF-8 file. The pa
 | HTTP 413 | The payload exceeds the size limit. |
 | HTTP 503 with `source_changed` | The source changed while receiving data. Once it is ready, retry with the **current** complete snapshot. |
 
-A permanent reply such as `{"ok":true,"matched":1,"retained":1,"total":2,"result":"partial"}` reports how many mappings matched this request and how many omitted readings were kept. The result is `applied`, `partial` or `no_matches`. Counts describe mapping compatibility, including explicit nulls. Check the source card for actual entity availability. Zero matches still accepts the snapshot. Disabled sources have no registered handler and Home Assistant may return an empty 200. Always check the JSON confirmation.
+A permanent reply such as `{"ok":true,"matched":1,"retained":1,"total":2,"result":"partial"}` reports how many mappings matched this request and how many omitted readings were kept. The result is `applied`, `partial` or `no_matches`. Counts describe mapping compatibility, including explicit nulls. Check the source card for actual entity availability. Zero matches still accepts the snapshot. The panel warns **No configured fields matched this request** even when it retained every previous reading. Disabled sources have no registered handler and Home Assistant may return an empty 200. Always check the JSON confirmation.
 
 The bridge accepts up to **256 KiB (262,144 bytes)** inclusive and up to **128 levels** below the root. Use finite JSON numbers. Integer literals must be between `-9223372036854775808` and `18446744073709551615` inclusive anywhere in the document, including nested and unselected fields. Quote identifiers such as `"9007199254740993"` to preserve digits across senders and clients. An invalid document leaves the previous snapshot intact.
 
@@ -81,7 +81,7 @@ Each field keeps its receive time across reloads. Older snapshots use the origin
 
 ### Check a snapshot before sending it
 
-On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
+On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. A repeated compatible reading refreshes its receive time, while a retained field keeps its deadline. A stale reading becomes fresh again when explicitly sent. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
 
 ![Preview showing that Temperature would update while the missing Online field would become unavailable](docs/verification/snapshot-preview.png)
 
@@ -141,7 +141,7 @@ For this JSON you can map `/backup/progress` as a percentage and `/online` as a 
 {"backup":{"status":"running","progress":73},"online":true}
 ```
 
-An attribute-backed sensor uses the receive timestamp as its state. The selected JSON is available as `state_attr('sensor.backup', 'value')` in a Home Assistant template. **View value** fetches it on demand in the panel. Recorder keeps timestamp history and excludes the `value` attribute. The bridge stores the latest selected values for restart recovery. Selecting the entire request retains every field.
+An attribute-backed sensor uses the receive timestamp as its state. The selected JSON is available as `state_attr('sensor.backup', 'value')` in a Home Assistant template. **View value** fetches it on demand in the panel. The `value_changed_at` attribute identifies the last change, including nested JSON type changes such as `true` to `1`. Recorder keeps timestamp history and excludes both `value` and `value_changed_at`. The bridge stores the latest selected values for restart recovery. Selecting the entire request retains every field.
 
 Enable **Timestamp attribute sensors only when values change** to reduce history rows for repeated identical readings. This keeps the original change time even when a repeated reading renews its timeout. **Last received** remains precise. For high-frequency sources, consider excluding just the Last received entity from Recorder if its history is unnecessary.
 
@@ -150,19 +150,21 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 ## Reconfiguring
 
 - **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID.
-- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. This is different from omitting a field in a live snapshot, which makes the value unavailable.
+- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. Update the sender to use the new unit. Other mappings retain their readings.
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
-- If someone else saves first, use **Review against latest** to reconcile edits. Review the current source again before confirming a deletion.
+- If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.
 
-Live discovery uses a separate temporary webhook. Ordinary edits preserve the permanent webhook ID and leave unrelated sources running. Native Home Assistant reconfiguration also supports settings and discovery.
+Live discovery uses a separate temporary webhook. Renaming a source, rotating its URL or editing another mapping keeps unchanged entities live. A source waiting for its first message keeps its timeout deadline across edits while enabled. Native Home Assistant reconfiguration also supports settings and discovery.
 
 ### Replace a private URL
 
-In **Source settings**, select **Regenerate webhook URL on save** and save. This retires the old endpoint. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
+In **Source settings**, select **Regenerate webhook URL on save** and save. This retires the old endpoint. Wait for the Cloud URL check to finish. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
 
 ## Local and remote URLs
 
 Keep **Only allow local network requests** enabled for local senders. Use a host and port the sender can reach. If Home Assistant supplies only a path such as `/api/webhook/…`, the panel uses the browser address to complete it. A remote browser address may be unsuitable for a local device. Configure the internal Home Assistant URL or use your reachable local base address with that same path.
+
+On startup, the bridge registers webhooks before checking Cloud endpoints and retrying cleanup. A save response can contain a provisional URL. WebSocket clients should refresh `http_data_bridge/sources` and wait for `endpoint_ready` before copying the URL.
 
 With local-only disabled, the bridge uses a Nabu Casa cloudhook when Home Assistant Cloud is connected with an active subscription. It reuses the stored cloudhook when available. If Cloud is unavailable or times out, the bridge offers the regular Home Assistant webhook, preferring the configured external address. Check reachability before switching a sender. It retries Cloud reconciliation on reconnection and periodically. Recheck **Connect your sender** after recovery.
 

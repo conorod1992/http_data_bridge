@@ -864,6 +864,7 @@ class HttpDataBridgePanel extends HTMLElement {
         source_id: result.source_id,
         revision: result.revision,
         webhook_url: result.webhook_url,
+        url_provisional: result.url_provisional,
         example: result.example,
         endpoint_ready: false,
         status: data.enabled ? "unloaded" : "disabled",
@@ -987,11 +988,15 @@ class HttpDataBridgePanel extends HTMLElement {
       if (!source) {
         this._error = "This source was deleted. Your example is still available in this editor.";
       } else {
+        const rotationRequested = editor.rotate;
         const overlaps = this._restorePendingEdits(editor, source);
         this._primeMappings();
         this._error = overlaps
           ? "Loaded the current configuration and kept your other pending edits. Where both sessions edited the same setting or mapping, the saved version is shown. Review it before saving."
-          : "Loaded the current configuration and kept your pending edits. Review them before saving.";
+          : "Loaded the current configuration. Review your edits before saving.";
+        if (rotationRequested) {
+          this._error += " URL regeneration was cleared. Select Regenerate webhook URL on save again to replace the current URL.";
+        }
       }
     } catch (error) {
       this._error = this._err(error);
@@ -1187,7 +1192,15 @@ class HttpDataBridgePanel extends HTMLElement {
     return reason === "payload_too_large" ? "Send a JSON body smaller than 256 KiB." : "Check that the request body contains valid UTF-8 JSON.";
   }
 
-  _unmatched(reason) {
+  _unmatched(reason, field) {
+    if (reason === "expected_boolean") {
+      const examples = { on_off: '"ON" or "OFF"', true_false: '"true" or "false"', zero_one: "integer 1 or 0" };
+      const example = examples[field?.conversion];
+      if (example) return `Send ${example}, or a JSON boolean.`;
+    }
+    if (reason === "expected_number" && field?.conversion === "number") {
+      return 'Send numeric text such as "21.4" or a JSON number.';
+    }
     return ({
       retained: "Previous value kept. Its original timeout still applies.",
       expected_timestamp: "Send an ISO 8601 timestamp with a time zone.",
@@ -1204,6 +1217,7 @@ class HttpDataBridgePanel extends HTMLElement {
   _observation(source, showEntities = false) {
     if (!source) return '<div class="observation"><b>Source deleted</b></div>';
     if (!source.endpoint_ready) {
+      if (source.url_provisional && source.enabled) return '<div class="observation"><b>Checking the Cloud URL</b><small>Wait for the current address before updating your sender.</small></div>';
       if (source.integration_status === "setup_retry") return '<div class="observation problem">Setup delayed. Home Assistant will retry.</div>';
       if (source.integration_status === "disabled" || source.integration_status === "not_loaded") {
         return '<div class="observation"><b>' + this._status(source.status, source) +
@@ -1224,10 +1238,13 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     const problems = showEntities ? source.fields.flatMap((field, index) => {
       const reason = request.unmatched?.[index];
-      return reason ? [`<li><b>${escapeHtml(field.name)}</b> · ${this._unmatched(reason)}</li>`] : [];
+      return reason ? [`<li><b>${escapeHtml(field.name)}</b> · ${this._unmatched(reason, field)}</li>`] : [];
     }) : [];
-    return `<div class="observation ${request.result === "partial" ? "problem" : "received"}">
-      <b>${request.retained && request.retained + request.applied === request.total ? "Valid partial update received" : request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
+    const noMatches = request.applied === 0;
+    const retainedOnly = request.retained && request.retained + request.applied === request.total;
+    const warning = noMatches || (request.result === "partial" && !retainedOnly);
+    return `<div class="observation ${warning ? "problem" : "received"}">
+      <b>${noMatches ? "No configured fields matched this request" : retainedOnly ? "Valid partial update received" : request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
       <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings${request.retained ? ` · Kept ${request.retained}` : ""}</small>
       ${problems.length ? `<ul>${problems.join("")}</ul>` : ""}
     </div>`;
@@ -1271,8 +1288,9 @@ class HttpDataBridgePanel extends HTMLElement {
             : `Sensor${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}`;
         return `<tr>
           <td><b>${escapeHtml(field.name)}</b><small>${escapeHtml(field.path || "Entire request")}</small>${field.entity_id ? `<small>${field.disabled ? escapeHtml(field.entity_id) : `<button class="entity-link" data-action="entity-info" data-id="${escapeHtml(field.entity_id)}">${escapeHtml(field.entity_id)}</button>`}</small>` : ""}</td>
-          <td>${type}</td>
-          <td>${current}${source.last_request?.unmatched?.[index] ? `<small>${this._unmatched(source.last_request.unmatched[index])}</small>` : ""}</td>
+          <td>${type}${field.conversion ? `<small>${escapeHtml(this._data?.conversions?.[field.conversion] || field.conversion)}</small>` : ""}
+            ${field.preset ? `<small>${escapeHtml(this._data?.presets?.[field.preset]?.label || field.preset)}</small>` : ""}</td>
+          <td>${current}${source.last_request?.unmatched?.[index] ? `<small>${this._unmatched(source.last_request.unmatched[index], field)}</small>` : ""}</td>
         </tr>`;
       })
       .join("");
@@ -1684,6 +1702,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!preview) return "";
     const labels = {
       retain: "Would keep previous value", retain_unavailable: "Would stay unavailable",
+      unchanged: "Value unchanged · receipt time would refresh",
       update: "Would update", unknown: "Would become unknown",
       unavailable: "Would become unavailable", disabled: "Disabled in Home Assistant",
       unregistered: "Entity is not registered", source_disabled: "Source is disabled",
@@ -1691,7 +1710,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const rows = preview.outcomes?.map((result, index) => {
       const field = preview.source.fields[index];
       return `<li><b>${escapeHtml(field.name)}</b> · ${labels[result.action]}
-        <small>${escapeHtml(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason)}` : ""}</small></li>`;
+        <small>${escapeHtml(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason, field)}` : ""}</small></li>`;
     }).join("");
     return `<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${escapeHtml(preview.source.name)}</small></div>

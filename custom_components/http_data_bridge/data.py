@@ -129,10 +129,13 @@ class HttpDataBridgeManager:
             # local setup or prevent subsequent sources from reconciling.
             for key, runtime in tuple(self.sources.items()):
                 if reconcile_cloud or key in changed:
+                    runtime.cloud_pending = runtime.enabled and not runtime.local_only
                     try:
                         await self._async_reconcile_cloudhook(runtime.subentry)
                     except Exception:  # noqa: BLE001 - never log provider URLs
                         _LOGGER.warning("Cloud endpoint reconciliation deferred")
+                    finally:
+                        runtime.cloud_pending = False
 
     async def _async_add_source_entities(self, key: str) -> None:
         if runtime := self.sources.get(key):
@@ -369,6 +372,7 @@ class HttpDataBridgeRuntime:
         self.last_received: datetime | None = None
         self.last_request: dict[str, Any] | None = None
         self.webhook_registered = False
+        self.cloud_pending = self.enabled and not self.local_only
         self._retired = False
         self._checkpoint_scheduled = False
         self._entities: set[HttpDataBridgeEntity] = set()
@@ -535,10 +539,11 @@ class HttpDataBridgeRuntime:
         }
         self.values = values
         self.last_received = now
+        matched = len(fields) - len(unmatched)
         self.last_request = {
             "at": self.last_received.isoformat(),
-            "result": "partial" if unmatched else "applied",
-            "applied": len(fields) - len(unmatched),
+            "result": "no_matches" if not matched else "partial" if unmatched else "applied",
+            "applied": matched,
             "total": len(fields),
             "retained": len(retained),
             "unmatched": unmatched,
@@ -618,8 +623,9 @@ class HttpDataBridgeRuntime:
             fields = {f[FIELD_PATH]: f for f in replacement.config.get(CONF_FIELDS, [])}
             if self.title != replacement.title:
                 registry = dr.async_get(self.hass)
-                if device := registry.async_get_device(identifiers={(DOMAIN, self.source_id)}):
-                    registry.async_update_device(device.id, name=replacement.title)
+                for device in dr.async_entries_for_config_entry(registry, self.entry.entry_id):
+                    if (DOMAIN, self.source_id) in device.identifiers:
+                        registry.async_update_device(device.id, name=replacement.title)
         for entity in tuple(self._entities):
             if replacement is not None and entity.can_transfer(fields):
                 entity.transfer(replacement, fields)

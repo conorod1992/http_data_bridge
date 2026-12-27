@@ -671,6 +671,7 @@ async def websocket_source_save(
     url, _, _ = await async_resolve_webhook_url(hass, data, create_cloudhook=False)
     result = {
         "source_id": receipt.source_id, "webhook_url": url,
+        "url_provisional": not data.get(CONF_LOCAL_ONLY) and not data.get(CONF_CLOUDHOOK_URL),
         "created": not msg.get("source_id"), "revision": receipt.revision,
         "example": sender_example(data[CONF_FIELDS], data.get(CONF_FIELD_SHAPES, {})),
     }
@@ -850,6 +851,7 @@ async def _async_save(
             {
                 "source_id": source_id,
                 "webhook_url": webhook_url,
+                "url_provisional": not local_only and not data.get(CONF_CLOUDHOOK_URL),
                 "created": old_subentry is None,
                 "revision": revision,
                 "example": sender_example(fields, shapes),

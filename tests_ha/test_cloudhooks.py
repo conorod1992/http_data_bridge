@@ -649,6 +649,14 @@ async def test_rotation_keeps_new_cloud_url_while_old_cleanup_retries(
     from custom_components.http_data_bridge.cleanup import pending_cleanup
 
     cloud = _fake_cloud(cloudhook_url="https://hooks.example/new")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_create(*args):
+        started.set()
+        await release.wait()
+        return "https://hooks.example/new"
+
+    cloud.async_get_or_create_cloudhook.side_effect = delayed_create
     cloud.async_delete_cloudhook.side_effect = TimeoutError()
     hass.config.components.add("cloud")
     entry = entry_factory(extra_source_data={CONF_CLOUDHOOK_URL: "https://hooks.example/old"})
@@ -663,8 +671,19 @@ async def test_rotation_keeps_new_cloud_url_while_old_cleanup_retries(
             "revision": source["revision"], "name": source["name"], "enabled": True,
             "local_only": False, "stale_after": 0, "replace_mappings": False, "rotate": True,
         })
-        assert (await ws.receive_json())["success"]
+        try:
+            assert (await ws.receive_json())["result"]["url_provisional"]
+            await asyncio.wait_for(started.wait(), 5)
+            await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+            pending = (await ws.receive_json())["result"]["sources"][0]
+            assert pending["url_provisional"] and not pending["endpoint_ready"]
+        finally:
+            release.set()
         await hass.async_block_till_done()
+        await ws.send_json_auto_id({"type": f"{DOMAIN}/sources"})
+        ready = (await ws.receive_json())["result"]["sources"][0]
+        assert ready["endpoint_ready"] and not ready["url_provisional"]
+        assert ready["webhook_url"] == "https://hooks.example/new"
         runtime = entry.runtime_data.sources["test-source-subentry"]
         assert runtime.webhook_id != old
         assert runtime.subentry.data[CONF_CLOUDHOOK_URL] == "https://hooks.example/new"

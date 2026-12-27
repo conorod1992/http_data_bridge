@@ -238,14 +238,17 @@ async def check_history(hass, work, session, base, call):
     url = base + urlsplit(added["webhook_url"]).path
     sid = added["source_id"]
     entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, sid + ":/details")
-    for i in [1, 1, 2]:
+    for i in [True, True, 1]:
         marker = {"note": "REVIEW_ATTRIBUTE_VALUE", "readings": [1, 2, i]}
         async with session.post(
             url, json={"details": marker, "irrelevant": "UNMAPPED_DATA"}
         ) as response:
             assert response.status == 200 and (await response.json())["ok"]
         await hass.async_block_till_done()
-        assert hass.states.get(entity_id).attributes["value"] == marker
+        attributes = hass.states.get(entity_id).attributes
+        assert attributes["value"] == marker
+        assert type(attributes["value"]["readings"][-1]) is type(i)
+        assert attributes["value_changed_at"]
         await asyncio.sleep(1.05)
     listing = next(s for s in (await call("sources"))["sources"] if s["source_id"] == sid)
     assert listing["fields"][0]["value"] is None
@@ -268,7 +271,7 @@ async def check_history(hass, work, session, base, call):
 
     rows = await hass.async_add_executor_job(read_rows)
     updated = [row for row in rows if row[0] not in ("unknown", "unavailable", None)]
-    attr_recorded = any("value" in json.loads(row[1] or "{}") for row in rows)
+    attr_recorded = any({"value", "value_changed_at"}.intersection(json.loads(row[1] or "{}")) for row in rows)
     record(
         "Attribute accessed on demand, absent from regular listing. Recorder rows",
         len(rows),

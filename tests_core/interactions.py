@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 
 async def check_editor(page, item, session, base, call):
@@ -27,6 +28,15 @@ async def check_editor(page, item, session, base, call):
     assert current["partial"] and current["changes_only"]
     assert current["webhook_url"] != before["webhook_url"]
     assert current["source_id"] == before["source_id"]
+    await item.locator('[data-action="preview"]').click()
+    await page.locator('[data-key="preview"]').fill('{"order_id":9007199254740993}')
+    await click("preview-run")
+    await page.locator("[data-preview-result]").filter(has_text="Value unchanged").wait_for()
+    await click("preview-close")
+    url = base + urlsplit(current["webhook_url"]).path
+    async with session.post(url, json={"typo": 1}) as reply:
+        assert (await reply.json())["result"] == "no_matches"
+    await item.get_by_text("No configured fields matched this request").wait_for()
     await discover("paste")
     await page.locator('[data-key="sample"]').fill('{"humid":"48","door":"ON"}')
     await click("analyze")

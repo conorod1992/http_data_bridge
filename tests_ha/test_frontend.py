@@ -99,7 +99,7 @@ async def test_last_attempt_diagnostics_distinguish_rejected_zero_and_mapped_upd
         "ok": True, "matched": 0, "total": 2, "retained": 0, "result": "no_matches"
     }
     partial = (await snapshot())["last_request"]
-    assert partial["result"] == "partial"
+    assert partial["result"] == "no_matches"
     assert partial["applied"] == 0 and partial["total"] == 2
     assert partial["unmatched"] == {"0": "missing", "1": "expected_boolean"}
     for diagnostic in [rejected, partial]:

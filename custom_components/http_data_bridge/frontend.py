@@ -51,7 +51,9 @@ from .helpers import (
     mapping_value_is_available,
     parse_json,
     pointer_to_label,
+    same_json,
     source_revision,
+    timestamp_value,
 )
 from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS
 from .webhooks import async_resolve_webhook_url, cloud_connected
@@ -202,6 +204,9 @@ async def _source_snapshot(
         create_cloudhook=False,
     )
 
+    pending = bool(
+        runtime and runtime.cloud_pending and not cloudhook_url and cloud_connected(hass)
+    )
     if not enabled:
         status = "disabled"
     elif runtime is None or not runtime.webhook_registered:
@@ -271,17 +276,25 @@ async def _source_snapshot(
         ),
         "webhook_url": webhook_url,
         "uses_cloudhook": bool(cloudhook_url),
+        "url_provisional": pending,
         "cloud_fallback": bool(
-            enabled and not local_only and not cloudhook_url
+            not pending and enabled and not local_only and not cloudhook_url
             and (subentry.data.get(CONF_CLOUDHOOK_URL) or cloud_connected(hass))
         ),
         "integration_status": "disabled" if entry.disabled_by else entry.state.value,
-        "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered),
+        "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered and not pending),
         "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
         "example": sender_example(configured_fields, shapes),
         "last_request": runtime.last_request if runtime else None,
         "fields": fields,
     }
+
+
+def _same_reading(field: dict[str, Any], old: JsonValue, new: JsonValue) -> bool:
+    """Compare the values the mapping presents, including equivalent time zones."""
+    if field.get(FIELD_PRESET) == "timestamp":
+        return timestamp_value(old) == timestamp_value(new)
+    return same_json(converted_value(field, old), converted_value(field, new))
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/sources"})
@@ -447,7 +460,8 @@ async def websocket_preview(
     outcomes = []
     for index, field in enumerate(runtime.config[CONF_FIELDS]):
         problem = unmatched.get(str(index))
-        entity_id, disabled, _ = _entity_status(hass, runtime.source_id, field)
+        path = field[FIELD_PATH]
+        entity_id, disabled, active = _entity_status(hass, runtime.source_id, field)
         if not runtime.enabled:
             action = "source_disabled"
         elif disabled:
@@ -460,7 +474,13 @@ async def websocket_preview(
             ) else "retain_unavailable"
         elif problem:
             action = "unavailable"
-        elif selected[field[FIELD_PATH]] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):
+        elif (
+            active and runtime.field_fresh(path)
+            and mapping_value_is_available(field, runtime.values[path])
+            and _same_reading(field, runtime.values[path], selected[path])
+        ):
+            action = "unchanged"
+        elif selected[path] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):
             action = "unknown"
         else:
             action = "update"

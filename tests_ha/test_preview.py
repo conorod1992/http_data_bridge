@@ -137,3 +137,55 @@ async def test_preview_identifies_a_disabled_source(hass, entry_factory, hass_ws
         sample_payload='{"temperature": 42}',
     )
     assert {row["action"] for row in preview["result"]["outcomes"]} == {"source_disabled"}
+
+
+async def test_preview_normalizes_values_and_keeps_stale_distinct(
+    hass, entry_factory, hass_ws_client
+):
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    entry = entry_factory(
+        local_only=True,
+        stale_after=60,
+        extra_source_data={"partial": True},
+        fields=[
+            {"path": "/temp", "name": "Temp", "platform": "sensor", "conversion": "number"},
+            {"path": "/door", "name": "Door", "platform": "binary_sensor", "conversion": "on_off"},
+            {"path": "/time", "name": "Event", "platform": "sensor", "preset": "timestamp"},
+            {"path": "/json", "name": "JSON", "platform": "sensor", "store_in_attribute": True},
+        ],
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data.sources["test-source-subentry"]
+    await runtime.async_accept_payload(
+        {"temp": "19", "door": "ON", "time": "2026-01-02T03:04:05Z", "json": [False]}
+    )
+    ws = await hass_ws_client(hass)
+    source = await _source(ws)
+    before = runtime._storage_payload()
+
+    async def preview(payload):
+        response = await _call(
+            ws,
+            "source/preview",
+            source_id=source["source_id"],
+            revision=source["revision"],
+            sample_payload=json.dumps(payload),
+        )
+        return [r["action"] for r in response["result"]["outcomes"]]
+
+    assert await preview(
+        {"temp": 19, "door": True, "time": "2026-01-02T04:04:05+01:00", "json": [0]}
+    ) == ["unchanged", "unchanged", "unchanged", "update"]
+    assert await preview({"temp": None}) == ["unknown", "retain", "retain", "retain"]
+    with patch.object(
+        dt_util, "utcnow", return_value=runtime.last_received + timedelta(seconds=61)
+    ):
+        assert await preview({"temp": 19}) == ["update"] + ["retain_unavailable"] * 3
+    assert runtime._storage_payload() == before
+    await runtime.async_accept_payload({"typo": 20})
+    result = (await _source(ws))["last_request"]
+    assert result["result"] == "no_matches" and result["retained"] == 4

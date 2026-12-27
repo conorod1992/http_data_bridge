@@ -187,5 +187,5 @@ async def async_handle_payload_request(runtime: Any, request: Request) -> Respon
     return json_response({
         "ok": True, "matched": matched, "total": total,
         "retained": outcome["retained"],
-        "result": "no_matches" if not matched else outcome["result"],
+        "result": outcome["result"],
     })
