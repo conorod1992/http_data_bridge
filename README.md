@@ -4,7 +4,7 @@ Turn JSON sent by an application, script or device into Home Assistant sensors. 
 
 > **Version guide**
 >
-> This page describes the development branch. The guided sender, mapping review, snapshot preview, measurement presets and diagnostics described below are newer than [v1.1.2](https://github.com/conorod1992/http_data_bridge/tree/v1.1.2). For an installed release, check the instructions for [its tag](https://github.com/conorod1992/http_data_bridge/releases). The [release workflow](RELEASING.md) changes the manifest version at publication.
+> This page describes the development branch. Partial updates, URL regeneration, input conversions and the Update overdue diagnostic are new since [v1.2.0](https://github.com/conorod1992/http_data_bridge/tree/v1.2.0). The guided sender, mapping review, snapshot preview, measurement presets and diagnostics described below are newer than [v1.1.2](https://github.com/conorod1992/http_data_bridge/tree/v1.1.2). For an installed release, check the instructions for [its tag](https://github.com/conorod1992/http_data_bridge/releases). The [release workflow](RELEASING.md) changes the manifest version at publication.
 
 ## Installation
 
@@ -29,7 +29,7 @@ Restart Home Assistant. If you have an older copy of the sidebar panel open afte
 
 ## Sending data
 
-**Send a complete snapshot every time.** If the source above receives only `{"temperature":20.5}`, Temperature updates and Online becomes unavailable until the sender includes a boolean again. Use separate sources for data that arrives independently.
+**Sources expect a complete snapshot by default.** If the source above receives only `{"temperature":20.5}`, Temperature updates and Online becomes unavailable until the sender includes a boolean again. Use separate sources for data that arrives independently.
 
 Send a UTF-8 JSON body by HTTP `POST` to the permanent URL. This example uses Bash, curl and Python 3 to check the response. Set `WEBHOOK_URL` privately in your shell.
 
@@ -67,11 +67,21 @@ For a large message, use `--data-binary @payload.json` with a UTF-8 file. The pa
 | HTTP 413 | The payload exceeds the size limit. |
 | HTTP 503 with `source_changed` | The source changed while receiving data. Once it is ready, retry with the **current** complete snapshot. |
 
+A permanent reply such as `{"ok":true,"matched":1,"retained":1,"total":2,"result":"partial"}` reports how many mappings matched this request and how many omitted readings were kept. The result is `applied`, `partial` or `no_matches`. Counts describe mapping compatibility, including explicit nulls. Check the source card for actual entity availability. Zero matches still accepts the snapshot. Disabled sources have no registered handler and Home Assistant may return an empty 200. Always check the JSON confirmation.
+
 The bridge accepts up to **256 KiB (262,144 bytes)** inclusive and up to **128 levels** below the root. Use finite JSON numbers. Integer literals must be between `-9223372036854775808` and `18446744073709551615` inclusive anywhere in the document, including nested and unselected fields. Quote identifiers such as `"9007199254740993"` to preserve digits across senders and clients. An invalid document leaves the previous snapshot intact.
+
+### Partial updates and timeouts
+
+For senders that publish only changes, enable **Keep missing fields until their own timeout** in Source settings. For example, send `{"temperature":20,"online":true}` followed by `{"temperature":21}`. Temperature becomes 21. Online stays on until its own timeout. Sending `{"online":null}` explicitly changes Online to unknown. An incompatible value makes that field unavailable. A missing field without a previous value stays unavailable.
+
+Each field keeps its receive time across reloads. Older snapshots use the original source receive time. A timeout of zero keeps retained values indefinitely. Switching back to complete snapshots takes effect with the next POST.
+
+**Update overdue** is an optional diagnostic binary sensor. Enable it from the source device’s entity list. With a timeout set it starts unknown, turns on after one timeout without a first message and turns off on a valid request. After that it tracks silence since the last accepted message, including a partial or zero-match message. Check individual field availability for stale values. The diagnostic is unavailable when the source or timeout is disabled.
 
 ### Check a snapshot before sending it
 
-On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, become unknown or become unavailable. It also flags disabled and unregistered entities. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
+On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
 
 ![Preview showing that Temperature would update while the missing Online field would become unavailable](docs/verification/snapshot-preview.png)
 
@@ -79,7 +89,7 @@ On a source card choose **Preview an update**, paste your proposed JSON and choo
 
 Choose **Send a test from your app** for a temporary URL. Correct a rejected request and try again. The first valid POST supplies the sample. A second valid POST while that capture is still registered gets HTTP 409. Once the setup endpoint closes, use the permanent URL. Copying a URL or snippet sends nothing.
 
-Panel setup URLs and draft samples have a 15-minute timer. Choose **Keep editing** to extend an active draft. Use **Start a new setup URL** for an expired capture or **Replace sample** to restore an expired example. Review your selections again. Switching between simple fields and JSON preserves manual edits separately while the dialog is open.
+Panel setup URLs and draft samples have a 15-minute timer. An editor suspended in a hidden tab can resume in the same page for the same administrator. Explicit cancellation, leaving the page or a full reload ends that browser session. Choose **Keep editing** to extend an active draft. Use **Start a new setup URL** for an expired capture or **Replace sample** to restore an expired example. Review your selections again. Switching between simple fields and JSON preserves manual edits separately while the dialog is open.
 
 **Copy shareable code** uses synthetic values and `WEBHOOK_URL`. **Copy with URL** includes the private endpoint and working JSON. If you opt into setup values, the working example includes only the selected paths. A selected group or entire request includes all its contents. Check inferred types on older mappings and any warnings about incompatible sample shapes. When another administrator changes the source, choose **Review updated mappings** before copying. You can retrieve a manual edit under **Previous working JSON**.
 
@@ -90,11 +100,20 @@ The panel shows objects as **groups** and arrays as **lists**. Select individual
 | JSON value | Mapping |
 | --- | --- |
 | String or number | Sensor state or `value` attribute. A scalar body such as `7` appears as **Value**. |
-| `true` or `false` | Binary sensor, Sensor state or `value` attribute. A Binary sensor needs a real JSON boolean. |
-| `null` | A generic Sensor shows unknown. Attribute storage can keep the JSON null. |
+| `true` or `false` | Binary sensor, Sensor state or `value` attribute. Binary sensors default to JSON booleans. |
+| `null` | Scalar and binary sensors show unknown, including sensors with units. Attribute storage can keep the JSON null. |
 | Object, array, entire structured request or text over 255 characters | Sensor with **Store value in an attribute**. |
 
-A normal sensor that later receives a group, list or overlong state becomes unavailable. A numeric sensor with a unit needs a number. The **Matched** count describes compatibility with the mappings. A repeated value may leave the Home Assistant state unchanged. A disabled entity can match a mapping and still be disabled in Home Assistant.
+A normal sensor that later receives a group, list or overlong state becomes unavailable. A numeric sensor with a unit needs a number or a configured conversion. The **Matched** count describes compatibility with the mappings. A repeated value may leave the Home Assistant state unchanged. A disabled entity can match a mapping and still be disabled in Home Assistant.
+
+### Input conversion
+
+Strict JSON types remain the default. In the mapping editor choose an input conversion for a specific field. Native setup offers binary options at entity selection and numeric options at sensor storage.
+
+- **Numeric text** accepts a string containing a finite JSON number such as `"21.4"`. Keep IDs as ordinary text.
+- **ON / OFF** and **Text true / false** are case-insensitive. **Integer 1 / 0** accepts JSON integers. Each binary mode also accepts actual booleans.
+- **ISO 8601 timestamp** needs a time zone, for example `"2026-12-27T18:00:00Z"`. Leave the unit blank.
+- Binary device classes include connectivity, motion, occupancy, door, window, moisture, battery and problem. Choose a class whose on state matches your sender.
 
 ### Measurement presets
 
@@ -104,6 +123,12 @@ Generic sensors remain the default. For numeric states you can opt into a measur
 | --- | --- | --- |
 | Temperature | °C or °F | `measurement` |
 | Power | W or kW | `measurement` |
+| Humidity or battery | % | `measurement` |
+| Voltage, current or frequency | V or mV, A or mA, Hz | `measurement` |
+| Pressure | hPa, bar or Pa | `measurement` |
+| Illuminance | lx | `measurement` |
+| Carbon dioxide or PM2.5 | ppm or µg/m³ respectively | `measurement` |
+| Duration | s, min or h | `measurement` |
 | Energy counter that increases and may reset to zero | kWh | `total_increasing` |
 
 Choose the counter only for a non-negative, increasing meter. A decrease is treated as a reset. Use a generic sensor for a reading that can rise and fall, such as a net balance. The bridge never infers a counter from a field name or unit.
@@ -118,6 +143,8 @@ For this JSON you can map `/backup/progress` as a percentage and `/online` as a 
 
 An attribute-backed sensor uses the receive timestamp as its state. The selected JSON is available as `state_attr('sensor.backup', 'value')` in a Home Assistant template. **View value** fetches it on demand in the panel. Recorder keeps timestamp history and excludes the `value` attribute. The bridge stores the latest selected values for restart recovery. Selecting the entire request retains every field.
 
+Enable **Timestamp attribute sensors only when values change** to reduce history rows for repeated identical readings. This keeps the original change time even when a repeated reading renews its timeout. **Last received** remains precise. For high-frequency sources, consider excluding just the Last received entity from Recorder if its history is unnecessary.
+
 The bridge schedules a disk checkpoint 10 seconds after the first unsaved change, even if updates keep arriving. A clean unload flushes the latest snapshot. Abrupt power loss can lose changes since the last completed write. Detailed request outcomes are in memory. After a reload the card shows the restored values and waits for a new request to report mapping results.
 
 ## Reconfiguring
@@ -127,7 +154,11 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review the current source again before confirming a deletion.
 
-Live discovery uses a separate temporary webhook. Source edits preserve the permanent webhook ID and leave unrelated sources running. Native Home Assistant reconfiguration also supports settings and discovery.
+Live discovery uses a separate temporary webhook. Ordinary edits preserve the permanent webhook ID and leave unrelated sources running. Native Home Assistant reconfiguration also supports settings and discovery.
+
+### Replace a private URL
+
+In **Source settings**, select **Regenerate webhook URL on save** and save. This retires the old endpoint. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
 
 ## Local and remote URLs
 
@@ -156,7 +187,7 @@ Existing pre-v0.4 Sensor mappings continue using state storage unless you enable
 
 ## Scope and contributing
 
-This integration is for senders that can push JSON over HTTP. It creates mapped entities and a **Last received** timestamp per source. It does not poll REST APIs, handle form-encoded data, apply custom transformations, discover unmapped fields automatically, or add authentication beyond the private URL. Use a Home Assistant webhook automation when you only need a trigger. MQTT is also an option for installations that already have a broker.
+This integration is for senders that can push JSON over HTTP. It creates mapped entities and a **Last received** timestamp per source. It does not poll REST APIs, handle form-encoded data, evaluate arbitrary expressions, discover unmapped fields automatically, or add authentication beyond the private URL. Use a Home Assistant webhook automation when you only need a trigger. MQTT is also an option for installations that already have a broker.
 
 For local verification see [Running the bridge checks](tests_core/README.md). For versioning and publication see [Releasing HTTP Data Bridge](RELEASING.md).
 

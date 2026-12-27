@@ -39,7 +39,7 @@ class HttpDataBridgeEntity(Entity):
     @property
     def available(self) -> bool:
         """Return whether this selected value is fresh and present."""
-        return self._runtime.available and self._path in self._runtime.values
+        return self._runtime.field_fresh(self._path)
 
     def _value(self):
         """Return current selected value."""

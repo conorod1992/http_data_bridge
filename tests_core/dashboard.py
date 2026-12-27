@@ -174,6 +174,17 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await click("next")
             capture = await panel.locator("#capture-url").input_value()
             assert capture.startswith(base + "/api/webhook/")
+            # Exercise the actual HA wrapper's hidden-tab teardown and rebuild.
+            wrapper = page.locator("ha-panel-custom").first
+            await wrapper.evaluate("""el => {
+                const parent = el.parentNode;
+                Object.defineProperty(document, 'hidden', {value:true, configurable:true});
+                try { el.remove(); } finally { delete document.hidden; }
+                parent.appendChild(el);
+            }""")
+            await panel.locator("#capture-url").wait_for()
+            assert await panel.locator("#capture-url").input_value() == capture
+            record("Temporary URL survived panel recreation")
             res = await session.post(capture, data=b"bad")
             assert res.status == 400
             await click("capture-check")

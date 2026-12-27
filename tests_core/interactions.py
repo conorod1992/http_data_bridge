@@ -17,6 +17,29 @@ async def check_editor(page, item, session, base, call):
         await page.locator(f'input[value="{method}"]').check()
         await click("next")
 
+    before = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    await item.locator('[data-action="edit"]').click()
+    for key in ("partial", "changesOnly", "rotate"):
+        await page.locator(f'input[data-key="{key}"]').check()
+    await click("next")
+    await page.locator('[data-action="sender-close"]').click()
+    current = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    assert current["partial"] and current["changes_only"]
+    assert current["webhook_url"] != before["webhook_url"]
+    assert current["source_id"] == before["source_id"]
+    await discover("paste")
+    await page.locator('[data-key="sample"]').fill('{"humid":"48","door":"ON"}')
+    await click("analyze")
+    for path in ("/humid", "/door"):
+        await page.locator(f'input[data-field="selected"][data-path="{path}"]').check()
+    await page.locator('[data-field="conversion"][data-path="/humid"]').select_option("number")
+    await page.locator('[data-field="preset"][data-path="/humid"]').select_option("humidity")
+    await page.locator('[data-field="platform"][data-path="/door"]').select_option("binary_sensor")
+    await page.locator('[data-field="conversion"][data-path="/door"]').select_option("on_off")
+    await page.locator('[data-field="preset"][data-path="/door"]').select_option("door")
+    await click("review")
+    await click("save")
+    await item.get_by_text("Humid", exact=True).wait_for()
     await discover("build")
     await page.locator('[data-builder-field="name"]').fill("speed")
     await page.locator('[data-builder-field="type"]').select_option("number")
@@ -153,6 +176,7 @@ async def check_sender(page, item, call):
     await page.locator("[data-sender-edit] summary").click()
     raw = '{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
+    await page.wait_for_function("!panel._loading && !panel._busy")
     await page.evaluate("""async () => {
       const ws = panel._ws.bind(panel);
       panel._ws = async () => { throw new Error("Offline"); };

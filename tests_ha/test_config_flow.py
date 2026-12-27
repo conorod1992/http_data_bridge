@@ -764,3 +764,45 @@ async def test_native_examples_need_a_host_and_integral_timeout(hass, entry_fact
         code = placeholders[f"{key}_example"]
         assert "WEBHOOK_URL" in code and "/api/webhook/relative" not in code
     hass.config_entries.subentries.async_abort(flow)
+
+
+async def test_native_rotation_is_opt_in(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    source = parent.subentries["test-source-subentry"]
+    original = source.data[CONF_WEBHOOK_ID]
+    flow = await parent.start_subentry_reconfigure_flow(hass, source.subentry_id)
+    configure = hass.config_entries.subentries.async_configure
+    step = await configure(flow["flow_id"], user_input={
+        CONF_SOURCE_NAME: "Renamed", CONF_SAMPLE_METHOD: SAMPLE_METHOD_KEEP,
+        CONF_STALE_AFTER: 300, CONF_LOCAL_ONLY: True, CONF_ENABLED: True,
+        "rotate": True, "partial": True, "changes_only": True,
+    })
+    assert step["step_id"] == "confirm_existing"
+    assert source.data[CONF_WEBHOOK_ID] == original
+    await configure(flow["flow_id"], user_input={})
+    assert source.data[CONF_WEBHOOK_ID] != original
+    assert source.data["partial"] and source.data["changes_only"]
+
+
+async def test_native_converted_values(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    start = await _enter_pasted_sample(
+        hass, parent, local_only=True, payload='{"humid":"45","door":"ON"}'
+    )
+    configure = hass.config_entries.subentries.async_configure
+    flow = start["flow_id"]
+    await configure(flow, user_input={CONF_FIELDS: ["/humid", "/door"]})
+    step = await configure(flow, user_input={FIELD_NAME: "Humidity", FIELD_PLATFORM: "sensor"})
+    assert step["step_id"] == "configure_sensor"
+    step = await configure(flow, user_input={
+        FIELD_STORE_IN_ATTRIBUTE: False, "conversion": "number", "preset": "humidity", FIELD_UNIT: "%",
+    })
+    assert step["step_id"] == "configure_field"
+    step = await configure(flow, user_input={
+        FIELD_NAME: "Door", FIELD_PLATFORM: "binary_sensor",
+        "conversion": "on_off", "binary_class": "door",
+    })
+    assert step["step_id"] == "confirm"
+    result = await configure(flow, user_input={})
+    assert [f["conversion"] for f in result["data"][CONF_FIELDS]] == ["number", "on_off"]
+    assert [f["preset"] for f in result["data"][CONF_FIELDS]] == ["humidity", "door"]

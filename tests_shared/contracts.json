@@ -52,6 +52,13 @@
   ],
   "replies": [
     {
+      "name": "unmatched",
+      "status": 200,
+      "body": "{\"ok\":true,\"matched\":0,\"total\":1,\"result\":\"no_matches\"}",
+      "permanent": true,
+      "capture": false
+    },
+    {
       "name": "accepted",
       "status": 200,
       "body": "{\"ok\":true}",

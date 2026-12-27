@@ -255,11 +255,11 @@ async def test_rediscovery_reports_null_shape_conflict_and_keeps_webhook_contrac
     assert registry.async_get(entity_id).id == registry_id
 
     response = await client.post(url, json=example["body"])
-    assert response.status == 200 and await response.json() == {"ok": True}
+    assert response.status == 200 and (await response.json())["ok"] is True
     observed = (await current())["last_request"]
     assert observed["applied"] == 1 and observed["unmatched"] == {"1": "missing"}
     response = await client.post(url, json={"vehicle": {"status": "ready"}})
-    assert response.status == 200 and await response.json() == {"ok": True}
+    assert response.status == 200 and (await response.json())["ok"] is True
     observed = (await current())["last_request"]
     assert observed["applied"] == 1 and observed["unmatched"] == {"0": "structured_value"}
 

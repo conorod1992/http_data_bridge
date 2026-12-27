@@ -17,8 +17,14 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import webhooks
-from .cleanup import async_cleanup_source, pending_cleanup
-from .const import DOMAIN, SUBENTRY_TYPE_SOURCE
+from .cleanup import async_cleanup_cloudhook, async_cleanup_source, pending_cleanup
+from .const import (
+    CONF_CLOUDHOOK_URL,
+    CONF_LOCAL_ONLY,
+    CONF_WEBHOOK_ID,
+    DOMAIN,
+    SUBENTRY_TYPE_SOURCE,
+)
 
 
 @callback
@@ -29,14 +35,33 @@ def async_watch_sources(hass: HomeAssistant) -> None:
         for entry in hass.config_entries.async_entries(DOMAIN)
     }
 
+    # HA mutates subentries in place. Snapshot endpoint metadata separately.
+    hooks = {
+        entry.entry_id: {key: sub.data for key, sub in entry.subentries.items()}
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    }
+
     @callback
     def changed(change: ConfigEntryChange, entry: ConfigEntry) -> None:
         if entry.domain != DOMAIN:
             return
         if change is ConfigEntryChange.REMOVED:
             # async_remove_entry owns whole-entry cleanup.
+            hooks.pop(entry.entry_id, None)
             known.pop(entry.entry_id, None)
             return
+        old_hooks = hooks.get(entry.entry_id, {})
+        hooks[entry.entry_id] = {key: sub.data for key, sub in entry.subentries.items()}
+        for key, sub in entry.subentries.items():
+            previous_data = old_hooks.get(key, {})
+            old_id = previous_data.get(CONF_WEBHOOK_ID)
+            if old_id and old_id != sub.data.get(CONF_WEBHOOK_ID) and (
+                previous_data.get(CONF_CLOUDHOOK_URL)
+                or ("cloud" in hass.config.components and not previous_data.get(CONF_LOCAL_ONLY))
+            ):
+                hass.async_create_task(
+                    async_cleanup_cloudhook(hass, old_id), "retire previous bridge endpoint"
+                )
         previous = known.get(entry.entry_id, {})
         known[entry.entry_id] = dict(entry.subentries)
         manager = getattr(entry, "runtime_data", None)

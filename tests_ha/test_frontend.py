@@ -95,7 +95,9 @@ async def test_last_attempt_diagnostics_distinguish_rejected_zero_and_mapped_upd
     assert runtime.last_received is None
 
     response = await client.post(url, json={"online": "LIVE_SENTINEL", "private": "RAW_BODY_SENTINEL"})
-    assert response.status == 200 and await response.json() == {"ok": True}
+    assert response.status == 200 and await response.json() == {
+        "ok": True, "matched": 0, "total": 2, "retained": 0, "result": "no_matches"
+    }
     partial = (await snapshot())["last_request"]
     assert partial["result"] == "partial"
     assert partial["applied"] == 0 and partial["total"] == 2

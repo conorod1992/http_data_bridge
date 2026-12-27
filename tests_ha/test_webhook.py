@@ -55,7 +55,7 @@ async def test_webhook_updates_native_entities_and_snapshot_availability(
 
     response = await client.post(path, json={"temperature": 21.4, "online": True})
     assert response.status == HTTPStatus.OK
-    assert await response.json() == {"ok": True}
+    assert (await response.json())["ok"] is True
     await hass.async_block_till_done()
 
     assert hass.states.get(temperature_id).state == "21.4"

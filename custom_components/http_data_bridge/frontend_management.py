@@ -58,9 +58,10 @@ from .helpers import (
     sample_display,
     source_revision,
     suggested_names,
+    timestamp_value,
     validate_stale_after,
 )
-from .presets import apply_preset
+from .presets import apply_conversion, apply_preset
 from .webhooks import (
     PayloadValidationError,
     async_read_json_payload,
@@ -165,6 +166,16 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
     for path, value in fields.items():
         is_boolean = isinstance(value, bool)
         is_number = isinstance(value, (int, float)) and not is_boolean
+        formats = []
+        if isinstance(value, str) and len(value) <= 255:
+            if value.lower() in ("on", "off"):
+                formats.append("on_off")
+            elif value.lower() in ("true", "false"):
+                formats.append("true_false")
+            elif not mapping_value_problem({"platform":"sensor", "conversion":"number"}, value):
+                formats.append("number")
+        elif isinstance(value, int) and not is_boolean and value in (0, 1):
+            formats.append("zero_one")
         nodes.append(
             {
                 "path": path,
@@ -174,6 +185,8 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 **({"truncated": True} if isinstance(value, str) and len(value) > 80 else {}),
                 "kind": json_kind(value),
                 "is_boolean": is_boolean,
+                **({"validConversions": formats} if formats else {}),
+                **({"timestamp": True} if timestamp_value(value) else {}),
                 "is_number": is_number,
                 "requires_attribute": _requires_attribute_storage(value),
             }
@@ -307,6 +320,7 @@ def _update_mappings(
                 field[FIELD_UNIT] = unit
 
         apply_preset(field, str(raw_field.get(FIELD_PRESET, "")))
+        apply_conversion(field, str(raw_field.get("conversion", "")))
         same_type = bool(old) and (
             (old[FIELD_PLATFORM], bool(old.get(FIELD_STORE_IN_ATTRIBUTE)))
             == (platform, bool(field.get(FIELD_STORE_IN_ATTRIBUTE)))
@@ -317,11 +331,15 @@ def _update_mappings(
         problem = mapping_value_problem(field, value) if value is not _UNSET else None
         if not same_type and value is _UNSET:
             raise ValueError(f"Provide an example containing {pointer_to_label(path)} to add it or change its type")
-        if problem and (not same_type or (unit_changed and field.get(FIELD_UNIT))):
+        if problem and (
+            not same_type or (unit_changed and field.get(FIELD_UNIT))
+            or field.get("conversion") != (old or {}).get("conversion")
+            or field.get(FIELD_PRESET) == "timestamp" and unit_changed
+        ):
             raise ValueError(f"The example value at {pointer_to_label(path)} cannot be used with this entity type or unit")
         if unit_changed and field.get(FIELD_UNIT) and value is _UNSET:
             known_number = shapes.get(path, [None])[-1] == "number" or bool(old and old.get(FIELD_UNIT))
-            if not known_number:
+            if not known_number and field.get("conversion") != "number":
                 raise ValueError("Provide a numeric example before adding a unit to this sensor")
 
         fields[path] = field
@@ -604,6 +622,9 @@ async def websocket_draft_cancel(
         vol.Required("enabled"): bool,
         vol.Required("local_only"): bool,
         vol.Required("stale_after"): vol.Any(int, str),
+        vol.Optional("partial"): bool,
+        vol.Optional("changes_only"): bool,
+        vol.Optional("rotate"): bool,
         vol.Required("replace_mappings"): bool,
         vol.Optional("draft_id"): str,
         vol.Optional("fields", default=[]): list,
@@ -721,10 +742,12 @@ async def _async_save(
             else {"sample_warning": "The selected setup values could not fit in a usable example. The working example uses synthetic values."}
         )
 
+    options = {key: msg[key] for key in ("partial", "changes_only") if key in msg}
     if old_subentry is None:
         source_id = uuid4().hex
         webhook_id = webhook.async_generate_id()
         data: dict[str, Any] = {
+            **options,
             CONF_SOURCE_NAME: name,
             CONF_SOURCE_ID: source_id,
             CONF_WEBHOOK_ID: webhook_id,
@@ -761,6 +784,10 @@ async def _async_save(
         source_id = str(old_subentry.data[CONF_SOURCE_ID])
         webhook_id = str(old_subentry.data[CONF_WEBHOOK_ID])
         data = dict(old_subentry.data)
+        data.update(options)
+        if msg.get("rotate"):
+            webhook_id = webhook.async_generate_id()
+            data.pop(CONF_CLOUDHOOK_URL, None)
         data.update(
             {
                 CONF_SOURCE_NAME: name,
@@ -793,7 +820,7 @@ async def _async_save(
                 connection.send_error(msg["id"], "source_changed", _SOURCE_CHANGED)
                 return
             # Cloud metadata does not change the edit revision.
-            if current_url := old_subentry.data.get(CONF_CLOUDHOOK_URL):
+            if not msg.get("rotate") and (current_url := old_subentry.data.get(CONF_CLOUDHOOK_URL)):
                 data[CONF_CLOUDHOOK_URL] = current_url
             else:
                 data.pop(CONF_CLOUDHOOK_URL, None)

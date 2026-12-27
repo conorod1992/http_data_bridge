@@ -26,12 +26,14 @@
             "sample_method": "How should the payload be discovered?",
             "stale_after": "Mark unavailable after",
             "local_only": "Only allow local network requests",
-            "enabled": "Enable source"
+            "enabled": "Enable source",
+            "partial": "Keep missing fields until their own timeout",
+            "changes_only": "Timestamp attribute sensors only when their value changes"
           },
           "data_description": {
             "source_name": "A friendly name for this external data source.",
             "sample_method": "Capture a real test request, or paste an example JSON payload instead.",
-            "stale_after": "Seconds without a valid payload before the selected entities become unavailable. Use 0 to keep the last values available indefinitely.",
+            "stale_after": "Seconds before readings expire. With partial updates each field has its own timer. Use 0 to keep the last values available indefinitely.",
             "local_only": "Reject requests that do not come from the local network. Leave this off if an internet-hosted service needs to send data. When Home Assistant Cloud is available, HTTP Data Bridge automatically uses a Nabu Casa cloudhook.",
             "enabled": "Disable this source without deleting its mappings, entities, or webhook ID."
           }
@@ -44,13 +46,17 @@
             "sample_method": "Entity mappings",
             "stale_after": "Mark unavailable after",
             "local_only": "Only allow local network requests",
-            "enabled": "Enable source"
+            "enabled": "Enable source",
+            "partial": "Keep missing fields until their own timeout",
+            "changes_only": "Timestamp attribute sensors only when their value changes",
+            "rotate": "Regenerate webhook URL on save"
           },
           "data_description": {
             "sample_method": "Keep your mappings as they are or provide an example to discover more fields.",
-            "stale_after": "Seconds without a valid payload before the selected entities become unavailable. Use 0 to disable expiry.",
+            "stale_after": "Seconds before readings expire. With partial updates each field has its own timer. Use 0 to disable expiry.",
             "local_only": "Reject requests that do not come from the local network. When disabled and Home Assistant Cloud is available, the shown webhook URL is a Nabu Casa cloudhook.",
-            "enabled": "Disable this source without deleting its mappings, entities, or webhook ID."
+            "enabled": "Disable this source without deleting its mappings, entities, or webhook ID.",
+            "rotate": "Retires the old address. Update every sender using Connect your sender after saving."
           }
         },
         "sample": {
@@ -79,10 +85,12 @@
           "description": "**JSON path:** `{field_path}`\n\n**Example:** `{sample_value}`\n\n{type_guidance}",
           "data": {
             "name": "Entity name",
-            "platform": "Entity type"
+            "platform": "Entity type",
+            "binary_class": "Binary sensor device class",
+            "conversion": "Binary sensor input"
           },
           "data_description": {
-            "platform": "Sensor is for ordinary values. Binary sensor is available for JSON true/false and represents an on/off state."
+            "platform": "Use a binary sensor for booleans or select an explicit binary input conversion. Binary options are ignored for ordinary sensors."
           }
         },
         "configure_sensor": {
@@ -91,11 +99,12 @@
           "data": {
             "store_in_attribute": "Store value in an attribute",
             "preset": "Measurement preset",
-            "unit": "Unit of measurement"
+            "unit": "Unit of measurement",
+            "conversion": "Input conversion"
           },
           "data_description": {
             "store_in_attribute": "Use this for long text, objects, arrays, or a complete JSON payload. The `value` attribute is excluded from Recorder history to avoid database growth.",
-            "preset": "Choose a preset only for numeric readings in the listed units. Enter the matching unit below. An increasing energy counter treats a decrease as a meter reset.",
+            "preset": "For measurements, enter the matching unit below. For an ISO 8601 timestamp, include the time zone in the input and leave the unit blank. An increasing energy counter treats a decrease as a meter reset.",
             "unit": "Optional for a normal numeric sensor. Units are not available when the value is stored in an attribute because the sensor state becomes a timestamp."
           }
         },
@@ -105,7 +114,7 @@
         },
         "confirm_existing": {
           "title": "Ready to save changes",
-          "description": "The webhook ID is unchanged. Anyone who knows the URL and can reach it can submit data.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nIf only a path is shown, prefix it with a reachable Home Assistant address. After saving, check the current address in **Connect your sender**."
+          "description": "Saving retires the old URL only if you selected regeneration. Anyone who knows the URL and can reach it can submit data.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nIf only a path is shown, prefix it with a reachable Home Assistant address. After saving, check the current address in **Connect your sender**."
         }
       },
       "error": {
@@ -114,10 +123,10 @@
         "payload_too_large": "The example payload is too large. The maximum size is 256 KiB.",
         "no_payload_received": "No valid payload has been captured yet. Send a JSON POST to the temporary URL, then continue.",
         "select_at_least_one": "Select at least one value.",
-        "binary_requires_boolean": "Only JSON true/false values can be configured as binary sensors.",
+        "binary_requires_boolean": "Choose a compatible binary input format or a different entity type.",
         "empty_name": "Enter a name.",
         "attribute_required": "This example cannot fit safely in a normal Home Assistant sensor state. Keep attribute storage enabled.",
-        "invalid_preset": "Choose a numeric sensor and enter one of the units shown for this preset. Energy counters must be non-negative.",
+        "invalid_preset": "Check the example format, unit, conversion and preset. Timestamps require a time zone.",
         "attribute_cannot_have_unit": "Remove the unit or disable attribute storage. Attribute-backed sensors use a timestamp as their state.",
         "invalid_timeout": "Enter a whole number of seconds from 0 to 9007199254740991."
       },

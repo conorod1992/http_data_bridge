@@ -23,7 +23,12 @@ from .const import (
 )
 from .data import HttpDataBridgeManager, HttpDataBridgeRuntime
 from .entity import HttpDataBridgeEntity
-from .helpers import mapping_value_is_available, normalise_sensor_value
+from .helpers import (
+    converted_value,
+    mapping_value_is_available,
+    normalise_sensor_value,
+    timestamp_value,
+)
 from .presets import PRESETS
 
 
@@ -64,7 +69,7 @@ class HttpDataBridgeSensor(HttpDataBridgeEntity, SensorEntity):
         self._store_in_attribute = bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False))
         unit = field.get(FIELD_UNIT)
 
-        if self._store_in_attribute:
+        if self._store_in_attribute or field.get(FIELD_PRESET) == "timestamp":
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
         elif unit:
             self._attr_native_unit_of_measurement = str(unit)
@@ -86,9 +91,15 @@ class HttpDataBridgeSensor(HttpDataBridgeEntity, SensorEntity):
     def native_value(self):
         """Return the latest scalar value or receive time for attribute storage."""
         if self._store_in_attribute:
-            return self._runtime.last_received
+            times = (
+                self._runtime.changed_at if self._runtime.config.get("changes_only")
+                else self._runtime.field_times
+            )
+            return times.get(self._path, self._runtime.last_received)
         try:
-            return normalise_sensor_value(self._value())
+            if self._field.get(FIELD_PRESET) == "timestamp":
+                return timestamp_value(self._value())
+            return normalise_sensor_value(converted_value(self._field, self._value()))
         except KeyError:
             return None
 

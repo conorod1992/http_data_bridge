@@ -378,6 +378,42 @@ for (const { raw, accepted } of contracts.samples) {
   assert.equal(!result.error, accepted, raw);
   if (accepted) assert.equal(result.json, raw);
 }
+// Recreate the whole element as HA does after five minutes hidden.
+globalThis.removeEventListener = () => {};
+const oldTab = new Panel();
+oldTab._hass = { user: { id: "owner" } };
+oldTab._data = { entry_id: "one" };
+oldTab._editor = { step: "capture", captureId: "temporary" };
+document.hidden = true;
+oldTab._ws = () => assert.fail("hidden detach should preserve the draft");
+oldTab.disconnectedCallback();
+document.hidden = false;
+const replacement = new Panel();
+replacement.isConnected = true;
+replacement._hass = oldTab._hass;
+replacement._ws = async () => oldTab._data;
+let resumed = 0;
+replacement._pollCapture = () => { resumed++; };
+await replacement._load();
+assert.equal(replacement._editor.captureId, "temporary");
+assert.equal(resumed, 1);
+const cancelled = [];
+replacement._ws = async (type) => cancelled.push(type);
+await replacement._closeEditor();
+assert.deepEqual(cancelled, ["source/draft/cancel"]);
+const offline = new Panel();
+let attempts = 0;
+offline._ws = async () => { attempts++; throw Error("offline"); };
+for (let i = 0; i < 10; i++) {
+  offline.hass = {};
+  await new Promise(resolve => setImmediate(resolve));
+}
+assert.equal(attempts, 1);
+await offline._load();
+assert.equal(attempts, 2);
+assert.match(offline._observation({enabled:true, integration_status:"disabled"}), /Integration disabled/);
+assert.match(offline._observation({enabled:true, integration_status:"not_loaded"}), /Integration unloaded/);
+
 await import(panelPath + "?new-backend");
 assert.equal(customElements.get("http-data-bridge-panel"), Panel);
 assert.equal(Panel.needsReload, true);

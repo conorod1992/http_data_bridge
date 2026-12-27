@@ -30,6 +30,7 @@ export function newEditor(source, step, builder) {
     platform: field.platform,
     store_in_attribute: !!field.attribute_backed,
     unit: field.unit || "",
+    conversion: field.conversion || "",
     preset: field.preset || "",
     exampleKind: field.example_kind,
   }));
@@ -40,6 +41,9 @@ export function newEditor(source, step, builder) {
     baseline: source,
     step,
     name: source?.name || "Push source",
+    partial: !!source?.partial,
+    changesOnly: !!source?.changes_only,
+    rotate: false,
     enabled: source?.enabled ?? true,
     localOnly: source?.local_only ?? false,
     staleMode: source?.stale_after ? "duration" : "never",
@@ -139,6 +143,8 @@ export function technicalType(node) {
 
 export function exampleProblem(mapping, node) {
   if (!node) return "Missing from this example";
+  if (node.kind === "null") return "";
+  if (mapping.conversion && node.validConversions?.includes(mapping.conversion)) return "";
   if (mapping.platform === "binary_sensor" && !node.is_boolean) return "Incompatible example. This entity needs true or false.";
   if (node.requires_attribute && !mapping.store_in_attribute) return "Incompatible example. This value needs attribute storage.";
   if (mapping.unit && !node.is_number) return "Incompatible example. A sensor with a unit needs a number.";
