@@ -461,3 +461,69 @@ async def test_local_switch_then_delete_during_creation(hass, entry_factory, has
         await pending_cleanup(hass).async_run()
         assert cleanup_counts(hass)["cloudhooks"] == 0
         assert cloud.async_delete_cloudhook.await_count == 2
+
+
+async def test_strict_sender_after_removing_conversions(hass, entry_factory, hass_ws_client):
+    temp = {"path": "/temp", "name": "Temp", "platform": "sensor", "unit": "°C"}
+    door = {"path": "/door", "name": "Door", "platform": "binary_sensor"}
+    entry, ws, _, source = await _setup(
+        hass,
+        entry_factory,
+        hass_ws_client,
+        fields=[dict(temp, conversion="number"), dict(door, conversion="on_off")],
+        extra_source_data={
+            "field_shapes": {"/temp": ["object", "string"], "/door": ["object", "string"]}
+        },
+    )
+    assert source["example"]["body"] == {"temp": "21.4", "door": "ON"}
+    reply = await _save(ws, source, fields=[temp, door])
+    assert reply["success"], reply
+    await hass.async_block_till_done()
+    example = reply["result"]["example"]["body"]
+    assert (await _first(ws))["example"]["body"] == example
+    runtime = entry.runtime_data.sources[SUB]
+    assert await runtime.async_accept_payload(example)
+    assert runtime.last_request["unmatched"] == {}
+    assert example == {"temp": 21.5, "door": True}
+
+
+async def test_entity_retry_preserves_handler_and_readings(
+    hass, entry_factory, hass_ws_client, hass_client
+):
+    from homeassistant.helpers.entity_platform import EntityPlatform
+
+    from custom_components.http_data_bridge import data
+
+    entry, ws, old, source = await _setup(hass, entry_factory, hass_ws_client)
+    manager = entry.runtime_data
+    await old.async_accept_payload({"temperature": 17, "online": True})
+    client = await hass_client()
+    add_entities = EntityPlatform.async_add_entities
+    failures = []
+
+    async def transient(platform, entities, *args, **kwargs):
+        if platform.domain == "sensor" and not failures:
+            failures.append(True)
+            raise OSError("Temporary platform failure")
+        await add_entities(platform, entities, *args, **kwargs)
+
+    field = {"path": "/temperature", "name": "Temp", "platform": "sensor", "unit": "°F"}
+    with (
+        patch.object(EntityPlatform, "async_add_entities", transient),
+        patch.object(data, "async_call_later", wraps=data.async_call_later) as later,
+    ):
+        assert (await _save(ws, source, fields=[field]))["success"]
+        await hass.async_block_till_done()
+        current = manager.sources[SUB]
+        assert failures and current.webhook_registered
+        assert not (await _first(ws))["preview_ready"]
+        response = await client.post(URL, json={"temperature": 68, "online": False})
+        assert (await response.json())["matched"] == 2
+        assert hass.states.get(source["fields"][1]["entity_id"]).state == "off"
+        assert manager._cancel_retry is not None
+        manager._cancel_retry()
+        later.call_args.args[2](dt_util.utcnow())
+        await hass.async_block_till_done()
+        assert manager.sources[SUB] is current
+        assert (await _first(ws))["preview_ready"]
+        assert hass.states.get(source["fields"][0]["entity_id"]).state == "68"

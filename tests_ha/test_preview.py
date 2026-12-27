@@ -282,3 +282,29 @@ async def test_reserved_text_warnings(hass, entry_factory, hass_ws_client, hass_
         response = await (await client.post(URL, json={"status": value, "raw": value})).json()
         assert "warnings" not in response
         assert "warnings" not in (await _source(ws))["last_request"]
+
+
+async def test_partial_preview_retains_unavailable_state(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(
+        local_only=True,
+        extra_source_data={"partial": True},
+        fields=[{"path": "/status", "name": "Status", "platform": "sensor"}],
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data.sources["test-source-subentry"]
+    ws = await hass_ws_client(hass)
+    await runtime.async_accept_payload({"status": "unavailable"})
+    source = await _source(ws)
+    assert not source["fields"][0]["available"]
+    preview = await _call(
+        ws,
+        "source/preview",
+        source_id=source["source_id"],
+        revision=source["revision"],
+        sample_payload="{}",
+    )
+    assert preview["result"]["outcomes"][0]["action"] == "retain_unavailable"
+    await runtime.async_accept_payload({})
+    assert not (await _source(ws))["fields"][0]["available"]
+    assert runtime.last_request["retained"] == 1

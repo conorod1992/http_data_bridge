@@ -121,6 +121,8 @@ class HttpDataBridgeManager:
             for key, old in tuple(self.sources.items()):
                 current = self.entry.subentries.get(key)
                 if old.matches_subentry(current) and old.enabled == old.webhook_registered:
+                    if old.entities_pending:
+                        await self._async_add_source_entities(key)
                     continue
 
                 # Fence late bodies, but leave the handler returning 503 while
@@ -182,9 +184,17 @@ class HttpDataBridgeManager:
 
     async def _async_add_source_entities(self, key: str) -> None:
         if runtime := self.sources.get(key):
+            pending = False
             for add_source in self._platforms:
-                await add_source(runtime)
-            runtime.entities_pending = False
+                try:
+                    await add_source(runtime)
+                except Exception:  # noqa: BLE001 - isolate platform errors without logging payloads
+                    # Keep other platforms and the handler live. On retry,
+                    # new_entities skips mappings already attached to HA.
+                    pending = True
+                    _LOGGER.warning("Bridge entity setup deferred, retrying in 10 seconds")
+                    self._schedule_retry()
+            runtime.entities_pending = pending
 
     async def async_setup(self) -> None:
         """Load state and register all webhooks before starting Cloud work."""

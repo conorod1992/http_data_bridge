@@ -484,9 +484,10 @@ async def websocket_preview(
         elif not entity_id:
             action = "unregistered"
         elif problem == "retained":
-            action = "retain" if runtime.field_fresh(field[FIELD_PATH]) and mapping_value_is_available(
-                field, selected[field[FIELD_PATH]]
-            ) else "retain_unavailable"
+            available = active and runtime.field_fresh(path) and mapping_value_is_available(
+                field, selected[path]
+            )
+            action = "retain" if available else "retain_unavailable"
         elif problem:
             action = "unavailable"
         elif warning := reserved_state_warning(field, selected[path]):

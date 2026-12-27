@@ -109,6 +109,13 @@ def sender_example(
                 *(["object"] * len(parts)),
                 _legacy_kind(field, next_path[path].startswith(path + "/")),
             ]
+        # A mapping edit can remove a conversion without supplying a
+        # new sample. Keep the parent structure but honor the current input type.
+        if not field.get("conversion") and kinds[-1] != "null":
+            if field.get(FIELD_PLATFORM) == PLATFORM_BINARY_SENSOR:
+                kinds = [*kinds[:-1], "boolean"]
+            elif field.get(FIELD_UNIT):
+                kinds = [*kinds[:-1], "number"]
         illustrative |= kinds[-1] in ("object", "array")
         # Bound both an individual gap and the total size, including pretty-print
         # indentation for deep paths and the nulls used as array placeholders.
