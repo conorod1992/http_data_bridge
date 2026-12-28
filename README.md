@@ -151,7 +151,7 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 
 ## Reconfiguring
 
-- **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID.
+- **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID. If you create a source with **Enabled** off, the bridge waits until you enable it to request a permanent Cloud endpoint.
 - **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.

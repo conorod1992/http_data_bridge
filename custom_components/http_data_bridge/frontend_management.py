@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 import json
@@ -197,10 +198,11 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
     return nodes
 
 
-def _new_draft(
+@asynccontextmanager
+async def _new_draft(
     hass: HomeAssistant, sample: JsonValue | object = _UNSET
-) -> FrontendDraft:
-    """Create a bounded-lifetime frontend management draft."""
+) -> AsyncIterator[FrontendDraft]:
+    """Keep the draft only if setup and the initial reply both succeed."""
     draft_id = uuid4().hex
     draft = FrontendDraft(
         draft_id=draft_id,
@@ -208,8 +210,12 @@ def _new_draft(
         sample_available=sample is not _UNSET,
     )
     _drafts(hass)[draft_id] = draft
-    _renew_draft(hass, draft)
-    return draft
+    try:
+        _renew_draft(hass, draft)
+        yield draft
+    except (Exception, asyncio.CancelledError):
+        await async_delete_management_draft(hass, draft_id)
+        raise
 
 
 def _renew_draft(hass: HomeAssistant, draft: FrontendDraft) -> None:
@@ -380,7 +386,9 @@ async def _prepare_endpoint(
     data: dict[str, Any],
 ) -> tuple[str, bool]:
     """Resolve the initial URL and remember any newly created cloudhook."""
-    url, cloudhook_url, created = await async_resolve_webhook_url(hass, data)
+    url, cloudhook_url, created = await async_resolve_webhook_url(
+        hass, data, create_cloudhook=data.get(CONF_ENABLED, True)
+    )
     if cloudhook_url:
         data[CONF_CLOUDHOOK_URL] = cloudhook_url
     return url, created
@@ -428,13 +436,10 @@ async def websocket_prepare_sample(
 ) -> None:
     """Parse pasted JSON and create a short-lived mapping draft."""
     raw = str(msg["sample_payload"])
-    if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-        connection.send_error(
-            msg["id"], "payload_too_large", "Payload exceeds 256 KiB"
-        )
-        return
-
     try:
+        if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+            connection.send_error(msg["id"], "payload_too_large", "Payload exceeds 256 KiB")
+            return
         sample = parse_json(raw, preserve_numbers=True)
     except IntegerOutOfRange as err:
         connection.send_error(msg["id"], "integer_out_of_range", str(err))
@@ -443,11 +448,8 @@ async def websocket_prepare_sample(
         connection.send_error(msg["id"], "invalid_json", "Enter valid JSON")
         return
 
-    draft = _new_draft(hass, sample)
-    connection.send_result(
-        msg["id"],
-        draft.metadata(),
-    )
+    async with _new_draft(hass, sample) as draft:
+        connection.send_result(msg["id"], draft.metadata())
 
 
 @websocket_api.websocket_command(
@@ -465,9 +467,7 @@ async def websocket_capture_start(
     msg: dict[str, Any],
 ) -> None:
     """Create a temporary endpoint that captures one real JSON request."""
-    draft = _new_draft(hass)
     capture_webhook_id = webhook.async_generate_id()
-    draft.capture_webhook_id = capture_webhook_id
     local_only = bool(msg["local_only"])
     source_name = str(msg.get("source_name", "Push source")).strip() or "Push source"
 
@@ -476,18 +476,19 @@ async def websocket_capture_start(
     ) -> Response:
         return await _capture_handler(hass, draft.draft_id, request)
 
-    webhook.async_register(
-        hass,
-        DOMAIN,
-        f"{source_name} panel setup capture",
-        capture_webhook_id,
-        _handle,
-        local_only=local_only,
-        allowed_methods={"POST"},
-    )
-    draft.capture_registered = True
+    async with _new_draft(hass) as draft:
+        draft.capture_webhook_id = capture_webhook_id
+        webhook.async_register(
+            hass,
+            DOMAIN,
+            f"{source_name} panel setup capture",
+            capture_webhook_id,
+            _handle,
+            local_only=local_only,
+            allowed_methods={"POST"},
+        )
+        draft.capture_registered = True
 
-    try:
         url, cloudhook_url, _created = await async_resolve_webhook_url(
             hass,
             {
@@ -495,26 +496,22 @@ async def websocket_capture_start(
                 CONF_LOCAL_ONLY: local_only,
             },
         )
-    except Exception:
-        await async_delete_management_draft(hass, draft.draft_id)
-        raise
-
-    if _drafts(hass).get(draft.draft_id) is not draft:
-        if cloudhook_url:
-            await async_cleanup_cloudhook(hass, capture_webhook_id)
-        connection.send_error(msg["id"], "not_found", "Capture session expired")
-        return
-    draft.capture_url = url
-    draft.capture_cloudhook_url = cloudhook_url
-    connection.send_result(
-        msg["id"],
-        {
-            "draft_id": draft.draft_id,
-            "expires_at": draft.expires_at,
-            "capture_url": url,
-            "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
-        },
-    )
+        if _drafts(hass).get(draft.draft_id) is not draft:
+            if cloudhook_url:
+                await async_cleanup_cloudhook(hass, capture_webhook_id)
+            connection.send_error(msg["id"], "not_found", "Capture session expired")
+            return
+        draft.capture_url = url
+        draft.capture_cloudhook_url = cloudhook_url
+        connection.send_result(
+            msg["id"],
+            {
+                "draft_id": draft.draft_id,
+                "expires_at": draft.expires_at,
+                "capture_url": url,
+                "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
+            },
+        )
 
 
 @websocket_api.websocket_command(
