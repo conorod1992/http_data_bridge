@@ -27,6 +27,7 @@ from .cleanup import async_cleanup_cloudhook, async_cleanup_source, cleanup_hook
 from .const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
+    CONF_FIELD_VERSIONS,
     CONF_FIELDS,
     CONF_LEGACY_INVALIDATED,
     CONF_LOCAL_ONLY,
@@ -444,6 +445,7 @@ class HttpDataBridgeRuntime:
         self.config = subentry.data
         self.title = subentry.title
         self.source_id = str(subentry.data[CONF_SOURCE_ID])
+        self.field_versions = self.config.get(CONF_FIELD_VERSIONS, {})
         self.units = {
             field[FIELD_PATH]: field.get(FIELD_UNIT)
             for field in self.config.get(CONF_FIELDS, [])
@@ -538,6 +540,8 @@ class HttpDataBridgeRuntime:
         for path, value in previous.values.items():
             if path not in self.units or self.units[path] != previous.units[path]:
                 continue
+            if self.field_versions.get(path) != previous.field_versions.get(path):
+                continue
             self.values[path] = value
             if path in previous.field_times:
                 self.field_times[path] = previous.field_times[path]
@@ -558,6 +562,7 @@ class HttpDataBridgeRuntime:
         self.last_received = _snapshot_time(stored.get("last_received"))
         stored_values = stored.get("values")
         if isinstance(stored_values, dict) and self.last_received is not None:
+            versions = stored.get(CONF_FIELD_VERSIONS, {})
             units = stored.get("units")
             invalidated = set(self.config.get(CONF_LEGACY_INVALIDATED, ()))
             field_times = stored.get("field_times")
@@ -565,8 +570,12 @@ class HttpDataBridgeRuntime:
             for path, value in stored_values.items():
                 if path not in self.units:
                     continue
+                if not isinstance(versions, dict) or versions.get(path) != self.field_versions.get(path):
+                    continue
                 if "units" not in stored:
-                    if path in invalidated:
+                    # Versioned snapshots always include units. Missing metadata
+                    # here indicates damage, not a pre-upgrade snapshot.
+                    if CONF_FIELD_VERSIONS in stored or path in invalidated:
                         continue
                 elif not isinstance(units, dict) or path not in units or units[path] != self.units[path]:
                     continue
@@ -693,6 +702,7 @@ class HttpDataBridgeRuntime:
         """Return the minimal data persisted for this source."""
         return {
             "values": self.values,
+            CONF_FIELD_VERSIONS: self.field_versions,
             "units": {path: self.units[path] for path in self.values},
             "field_times": {path: at.isoformat() for path, at in self.field_times.items()},
             "changed_at": {path: at.isoformat() for path, at in self.changed_at.items()},

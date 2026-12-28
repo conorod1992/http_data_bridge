@@ -30,7 +30,6 @@ from .const import (
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
     CONF_FIELDS,
-    CONF_LEGACY_INVALIDATED,
     CONF_LOCAL_ONLY,
     CONF_SAMPLE_METHOD,
     CONF_SAMPLE_PAYLOAD,
@@ -66,6 +65,7 @@ from .helpers import (
     sample_display,
     source_revision,
     suggested_names,
+    update_field_versions,
     validate_stale_after,
 )
 from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS, apply_conversion, apply_preset
@@ -896,8 +896,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             data[CONF_FIELD_SHAPES] = shapes
 
         if subentry is not None:
-            if invalidated := subentry.data.get(CONF_LEGACY_INVALIDATED):
-                data[CONF_LEGACY_INVALIDATED] = invalidated
+            update_field_versions(subentry.data, data)
             # Keep current Cloud metadata through the commit. The runtime
             # decides whether to reuse the URL or clean it up after the reload.
             if not self._rotate and (cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL)):

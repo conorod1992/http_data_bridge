@@ -27,7 +27,6 @@ from .const import (
     CONF_ENABLED,
     CONF_FIELD_SHAPES,
     CONF_FIELDS,
-    CONF_LEGACY_INVALIDATED,
     CONF_LOCAL_ONLY,
     CONF_SOURCE_ID,
     CONF_SOURCE_NAME,
@@ -61,6 +60,7 @@ from .helpers import (
     source_revision,
     suggested_names,
     timestamp_value,
+    update_field_versions,
     validate_stale_after,
 )
 from .presets import apply_conversion, apply_preset
@@ -789,17 +789,6 @@ async def _async_save(
         webhook_id = str(old_subentry.data[CONF_WEBHOOK_ID])
         data = dict(old_subentry.data)
         data.update(options)
-        # Older stores have no units. Persist invalidations with the edit,
-        # even if no runtime has yet been able to read the old snapshot.
-        old_units = {f[FIELD_PATH]: f.get(FIELD_UNIT) for f in old_fields}
-        previous = set(data.pop(CONF_LEGACY_INVALIDATED, ()))
-        invalidated = [
-            field[FIELD_PATH] for field in fields
-            if field[FIELD_PATH] in previous
-            or old_units.get(field[FIELD_PATH], _UNSET) != field.get(FIELD_UNIT)
-        ]
-        if invalidated:
-            data[CONF_LEGACY_INVALIDATED] = invalidated
         if msg.get("rotate"):
             webhook_id = webhook.async_generate_id()
             data.pop(CONF_CLOUDHOOK_URL, None)
@@ -815,6 +804,7 @@ async def _async_save(
                 CONF_FIELD_SHAPES: shapes,
             }
         )
+        update_field_versions(old_subentry.data, data)
         try:
             # The manager owns endpoint transitions for an existing source. Do not
             # delete or create a Cloud endpoint while its old handler is serving.

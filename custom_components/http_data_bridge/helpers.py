@@ -10,11 +10,16 @@ import json
 import math
 import re
 from typing import Any
+from uuid import uuid4
 
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 
 from .const import (
     CONF_CLOUDHOOK_URL,
+    CONF_FIELD_VERSIONS,
+    CONF_FIELDS,
+    CONF_LEGACY_INVALIDATED,
+    FIELD_PATH,
     FIELD_PLATFORM,
     FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
@@ -40,6 +45,33 @@ def validate_stale_after(value: Any) -> int:
     if not 0 <= seconds < 2**53:
         raise ValueError("Enter a non-negative timeout within the supported range")
     return seconds
+
+
+def update_field_versions(
+    previous: Mapping[str, Any], data: dict[str, Any]
+) -> None:
+    """Identify readings that belong to the current mapping even across offline edits."""
+    units = {f[FIELD_PATH]: f.get(FIELD_UNIT) for f in previous.get(CONF_FIELDS, [])}
+    versions = previous.get(CONF_FIELD_VERSIONS, {})
+    current = {}
+    for field in data[CONF_FIELDS]:
+        path = field[FIELD_PATH]
+        if path not in units or units[path] != field.get(FIELD_UNIT):
+            # Comparing units alone cannot detect A -> B -> A or delete/re-add.
+            current[path] = uuid4().hex
+        elif path in versions:
+            current[path] = versions[path]
+    # Preserve pre-version invalidations until their mappings are removed.
+    legacy = set(previous.get(CONF_LEGACY_INVALIDATED, ()))
+    data.pop(CONF_LEGACY_INVALIDATED, None)
+    if legacy:
+        retained = [f[FIELD_PATH] for f in data[CONF_FIELDS] if f[FIELD_PATH] in legacy]
+        if retained:
+            data[CONF_LEGACY_INVALIDATED] = retained
+    if current:
+        data[CONF_FIELD_VERSIONS] = current
+    else:
+        data.pop(CONF_FIELD_VERSIONS, None)
 
 
 def source_revision(title: str, data: Mapping[str, Any]) -> str:

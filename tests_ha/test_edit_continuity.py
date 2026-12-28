@@ -527,3 +527,54 @@ async def test_entity_retry_preserves_handler_and_readings(
         assert manager.sources[SUB] is current
         assert (await _first(ws))["preview_ready"]
         assert hass.states.get(source["fields"][0]["entity_id"]).state == "68"
+
+
+async def test_unit_round_trip_before_reload(hass, entry_factory, hass_ws_client):
+    """Returning to the original unit must not revive the pre-edit reading."""
+    entry, ws, runtime, _source = await _setup(hass, entry_factory, hass_ws_client)
+    await runtime.async_accept_payload({"temperature": 20, "online": True})
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    field = {"path": "/temperature", "platform": "sensor", "name": "Temperature"}
+    for unit in ("°F", "°C"):
+        reply = await _save(ws, await _first(ws), fields=[{**field, "unit": unit}])
+        assert reply["success"], reply
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    current = entry.runtime_data.sources[SUB]
+    assert current.values == {"/online": True}
+    await current.async_accept_payload({"temperature": 21})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": 21}
+
+
+async def test_removed_mapping_readded_before_reload(hass, entry_factory, hass_ws_client):
+    """A new mapping at an old path cannot inherit its removed predecessor's data."""
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    await runtime.async_accept_payload({"temperature": 20, "online": True})
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert (await _save(ws, source, remove_paths=["/online"]))["success"]
+    sample = await _call(ws, "source/prepare_sample", sample_payload='{"online":false}')
+    reply = await _save(
+        ws, await _first(ws), replace_mappings=True, draft_id=sample["result"]["draft_id"],
+        fields=[{"path": "/online", "platform": "binary_sensor", "name": "New online"}],
+    )
+    assert reply["success"], reply
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": 20}
+
+
+async def test_unit_round_trip_before_live_handover(hass, entry_factory, hass_ws_client):
+    """Two pending edits can be applied in a single runtime handover."""
+    entry, ws, runtime, source = await _setup(hass, entry_factory, hass_ws_client)
+    await runtime.async_accept_payload({"temperature": 20, "online": True})
+    field = {"path": "/temperature", "platform": "sensor", "name": "Temperature"}
+    async with entry.runtime_data.lock:
+        for unit in ("°F", "°C"):
+            reply = await _save(ws, await _first(ws), fields=[{**field, "unit": unit}])
+            assert reply["success"], reply
+    await hass.async_block_till_done()
+    current = entry.runtime_data.sources[SUB]
+    assert current.values == {"/online": True}
+    assert hass.states.get(source["fields"][0]["entity_id"]).state == "unavailable"
+    assert hass.states.get(source["fields"][1]["entity_id"]).state == "on"

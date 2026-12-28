@@ -14,7 +14,9 @@ from homeassistant.data_entry_flow import FlowResultType
 from custom_components.http_data_bridge.const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
+    CONF_FIELD_VERSIONS,
     CONF_FIELDS,
+    CONF_LEGACY_INVALIDATED,
     CONF_LOCAL_ONLY,
     CONF_SAMPLE_METHOD,
     CONF_SAMPLE_PAYLOAD,
@@ -492,7 +494,10 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     entry_factory,
 ) -> None:
     """A settings-only source reconfigure should preserve stable identity."""
-    parent = entry_factory()
+    versions = {"/temperature": "existing"}
+    parent = entry_factory(extra_source_data={
+        CONF_FIELD_VERSIONS: versions, CONF_LEGACY_INVALIDATED: ["/online", "/removed"]
+    })
     source = parent.subentries["test-source-subentry"]
     original_fields = list(source.data[CONF_FIELDS])
 
@@ -526,6 +531,8 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     assert updated.data[CONF_SOURCE_ID] == "test-source-id"
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
     assert updated.data[CONF_FIELDS] == original_fields
+    assert updated.data[CONF_FIELD_VERSIONS] == versions
+    assert updated.data[CONF_LEGACY_INVALIDATED] == ["/online"]
     assert updated.data[CONF_STALE_AFTER] == 300
     assert updated.data[CONF_LOCAL_ONLY] is True
 
@@ -615,6 +622,7 @@ async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
 
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
+    assert set(updated.data[CONF_FIELD_VERSIONS]) == {"/new_value"}
     assert {field[FIELD_PATH] for field in updated.data[CONF_FIELDS]} == {
         "/temperature", "/online", "/new_value",
     }

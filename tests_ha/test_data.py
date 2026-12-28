@@ -194,6 +194,19 @@ async def test_disabled_source_is_unavailable_even_with_restored_data(
         ({"last_received": None}, {}),
         ({"last_received": "2026-02-31T12:00:00Z"}, {}),
         ({"units": []}, {}),
+        ({"field_versions": {}}, {}),
+        ({"field_versions": []}, {}),
+        (
+            {
+                "units": {"/temperature": "°C", "/online": None},
+                "field_versions": {"/temperature": "retired"},
+                "field_times": {
+                    "/temperature": "2026-01-02T03:04:05Z",
+                    "/online": "2026-01-02T03:04:05Z",
+                },
+            },
+            {"/online": True},
+        ),
         ({"units": {"/temperature": "°C", "/online": None}}, {}),
         (
             {
