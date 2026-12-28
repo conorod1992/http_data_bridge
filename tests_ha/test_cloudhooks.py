@@ -738,3 +738,46 @@ async def test_periodic_cleanup_recovers_after_startup_read_error(hass, hass_sto
     await timer.call_args.args[1](None)
     assert orphan not in hass_storage
     assert hass_storage[key]["data"] == {"cloudhooks": [], "stores": []}
+
+
+async def test_cleanup_rechecks_ownership_after_storage_io(hass, entry_factory):
+    """An earlier deletion may yield long enough for a source to be restored."""
+    from custom_components.http_data_bridge import cleanup
+
+    async def restore_during_removal():
+        entry_factory(webhook_id="restored")
+
+    with (
+        patch.object(Store, "async_remove", side_effect=restore_during_removal),
+        patch.object(cleanup, "async_delete_cloudhook", return_value=True) as delete,
+    ):
+        queue = cleanup.pending_cleanup(hass)
+        await queue.async_run(hook="restored", source="obsolete")
+        delete.assert_not_awaited()
+        assert not any(queue.counts.values())
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+async def test_cleanup_write_failure_retries_without_losing_work(hass, hass_storage, fail_at):
+    """A queue write failure must not stop deletion or leave stale disk records."""
+    from custom_components.http_data_bridge.cleanup import pending_cleanup
+
+    queue = pending_cleanup(hass)
+    key = queue._store.key
+    orphan = f"{DOMAIN}.orphan"
+    hass_storage[orphan] = {"version": 1, "key": orphan, "data": {}}
+    save = queue._store.async_save
+    attempts = 0
+
+    async def transient(data):
+        nonlocal attempts
+        attempts += 1
+        if attempts == fail_at:
+            raise OSError("temporarily unavailable")
+        await save(data)
+
+    with patch.object(queue._store, "async_save", side_effect=transient):
+        await queue.async_run(source="orphan")
+    assert orphan not in hass_storage
+    await queue.async_run()
+    assert hass_storage[key]["data"] == {"cloudhooks": [], "stores": []}

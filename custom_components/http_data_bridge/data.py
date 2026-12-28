@@ -220,7 +220,8 @@ class HttpDataBridgeManager:
             for subentry_id, subentry in tuple(pending.items()):
                 await self._async_setup_source(subentry)
                 del pending[subentry_id]
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            self._retire_sources()
             # A later source must not leave earlier webhooks/listeners/storage
             # runtimes active when the parent entry fails setup. Otherwise a
             # retry can immediately fail on duplicate webhook registration.
@@ -381,15 +382,20 @@ class HttpDataBridgeManager:
 
         return _handle_webhook
 
+    @callback
+    def _retire_sources(self) -> None:
+        """Fence all handlers before any rollback or shutdown I/O can block."""
+        for runtime in self.sources.values():
+            runtime.retire()
+            self._unregister(runtime)
+
     async def async_shutdown(self) -> None:
-        """Fence every handler before doing any work that can fail or block."""
+        """Stop ingress, then flush each source independently."""
         self.closing = True
         if self._cancel_retry:
             self._cancel_retry()
             self._cancel_retry = None
-        for runtime in self.sources.values():
-            runtime.retire()
-            self._unregister(runtime)
+        self._retire_sources()
         for runtime in tuple(self.sources.values()):
             try:
                 await self._async_shutdown_source(runtime)

@@ -374,3 +374,26 @@ async def test_startup_read_error_requests_retry(hass, entry_factory):
     await manager.async_setup()
     assert manager.sources[SUB].webhook_registered
     await manager.async_shutdown()
+
+
+async def test_failed_initial_sync_reloads_platforms_and_accepts_posts(
+    hass, entry_factory, hass_client,
+):
+    """Retry through HA after real entity platforms were already forwarded."""
+    entry = entry_factory(local_only=True, stale_after=120)
+    with (
+        patch.object(data.HttpDataBridgeManager, "matches_configured_sources", return_value=False),
+        patch.object(data.HttpDataBridgeManager, "async_sync", side_effect=ConfigEntryError("fixture")),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    client = await hass_client()
+    response = await client.post(URL, json={"temperature": 22, "online": True})
+    assert (await response.json())["matched"] == 2
+    registry = er.async_get(hass)
+    for platform, path, expected in (("sensor", "/temperature", "22"), ("binary_sensor", "/online", "on")):
+        entity_id = registry.async_get_entity_id(platform, DOMAIN, f"test-source-id:{path}")
+        assert hass.states.get(entity_id).state == expected

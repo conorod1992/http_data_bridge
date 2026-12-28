@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
@@ -37,9 +38,11 @@ async def _runtime_from_entry(hass: HomeAssistant, entry_factory) -> HttpDataBri
     return HttpDataBridgeRuntime(hass, entry, subentry)
 
 
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
 async def test_manager_setup_rolls_back_earlier_sources_if_later_source_fails(
     hass: HomeAssistant,
     entry_factory,
+    error,
 ) -> None:
     """A partial parent setup must not leave already registered webhooks behind."""
     entry = entry_factory()
@@ -66,10 +69,11 @@ async def test_manager_setup_rolls_back_earlier_sources_if_later_source_fails(
         new_callable=AsyncMock,
         side_effect=[
             None,
-            RuntimeError("second source setup failed"),
+            error("second source setup failed"),
         ],
-    ), pytest.raises(RuntimeError, match="second source setup failed"):
+    ), pytest.raises(error, match="second source setup failed"):
         await manager.async_setup()
+    assert not manager.sources and not manager.starting
 
     async def _probe_handler(
         _hass: HomeAssistant, _webhook_id: str, _request: Request
@@ -248,3 +252,32 @@ async def test_damaged_snapshot_cannot_refresh_an_undated_reading(
         assert set(runtime.changed_at) == set(expected)
     finally:
         await runtime.async_shutdown()
+
+
+@pytest.mark.parametrize("stage", ["platform", "frontend", "sync"])
+async def test_interrupted_entry_setup_allows_immediate_retry(hass, entry_factory, stage):
+    """A failed parent must leave neither live handlers nor timers."""
+    from custom_components import http_data_bridge as bridge
+
+    entry = entry_factory(local_only=True, stale_after=120)
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_setups") as forward,
+        patch.object(hass.config_entries, "async_unload_platforms") as unload,
+        patch.object(bridge, "async_register_frontend") as frontend,
+        patch.object(HttpDataBridgeManager, "matches_configured_sources", return_value=False),
+        patch.object(HttpDataBridgeManager, "async_sync") as sync,
+    ):
+        if stage == "platform":
+            unload.side_effect = RuntimeError("partial platform cleanup failed")
+        failure = asyncio.CancelledError if stage != "frontend" else RuntimeError
+        {"platform": forward, "frontend": frontend, "sync": sync}[stage].side_effect = failure()
+        with pytest.raises(failure):
+            await bridge.async_setup_entry(hass, entry)
+    manager = entry.runtime_data
+    try:
+        assert not manager.sources and not manager.starting
+        retry = HttpDataBridgeManager(hass, entry)
+        await retry.async_setup()
+        await retry.async_shutdown()
+    finally:
+        await manager.async_shutdown()

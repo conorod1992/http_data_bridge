@@ -39,6 +39,7 @@ class PendingCleanup:
             hass, 1, f"{DOMAIN}.pending_cleanup", private=True, atomic_writes=True
         )
         self._loaded = False
+        self._dirty = False
         self._hooks: set[str] = set()
         self._sources: set[str] = set()
 
@@ -48,11 +49,25 @@ class PendingCleanup:
         return {"cloudhooks": len(self._hooks), "stores": len(self._sources)}
 
     async def _save(self) -> None:
-        await self._store.async_save(
-            {
-                "cloudhooks": sorted(self._hooks),
-                "stores": sorted(self._sources),
-            }
+        self._dirty = True
+        try:
+            await self._store.async_save(
+                {
+                    "cloudhooks": sorted(self._hooks),
+                    "stores": sorted(self._sources),
+                }
+            )
+        except (OSError, HomeAssistantError):
+            _LOGGER.warning("Bridge cleanup queue write deferred")
+        else:
+            self._dirty = False
+
+    def _owned(self, key: str, identifier: str) -> bool:
+        """Check current ownership immediately before each destructive operation."""
+        return any(
+            subentry.data.get(key) == identifier
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for subentry in entry.subentries.values()
         )
 
     async def async_run(self, *, hook: str | None = None, source: str | None = None) -> None:
@@ -79,9 +94,11 @@ class PendingCleanup:
                             target.update(item for item in items if isinstance(item, str) and item)
                 self._loaded = True
             if not self._hooks and not self._sources:
+                if self._dirty:
+                    await self._save()
                 return
 
-            if buffered or source or hook:
+            if self._dirty or buffered or source or hook:
                 await self._save()
             if source or hook:
                 sources = {source} if source else set()
@@ -91,22 +108,17 @@ class PendingCleanup:
 
             # An HA backup can restore the source before a retry. Never remove
             # storage or a webhook now owned by a configured source.
-            configured = [
-                subentry.data
-                for entry in self.hass.config_entries.async_entries(DOMAIN)
-                for subentry in entry.subentries.values()
-            ]
             for source_id in sources:
                 try:
-                    if not any(item.get(CONF_SOURCE_ID) == source_id for item in configured):
+                    if not self._owned(CONF_SOURCE_ID, source_id):
                         await source_store(self.hass, source_id).async_remove()
-                except OSError:
+                except (OSError, HomeAssistantError):
                     _LOGGER.warning("Bridge storage cleanup deferred")
                 else:
                     self._sources.discard(source_id)
             for webhook_id in hooks:
                 try:
-                    if any(item.get(CONF_WEBHOOK_ID) == webhook_id for item in configured) or (
+                    if self._owned(CONF_WEBHOOK_ID, webhook_id) or (
                         await async_delete_cloudhook(self.hass, webhook_id)
                     ):
                         self._hooks.discard(webhook_id)
