@@ -110,10 +110,12 @@ class HttpDataBridgePanel extends HTMLElement {
 
   async _load(silent = false) {
     if (!this._hass || this._busy || this._loading) return;
+    const wasOffline = !!this._refreshError;
     this._loading = true;
     if (!silent) this._render();
     try {
       if (!await this._fetchSources()) return;
+      if (this._syncPreview()) silent = false;
       if (suspended && !this._editor && this.isConnected && this._data) {
         const { editor, user, entry, timer } = suspended;
         clearTimeout(timer);
@@ -130,7 +132,8 @@ class HttpDataBridgePanel extends HTMLElement {
       this._refreshError = this._err(error);
     } finally {
       this._loading = false;
-      this._render({ background: silent });
+      const refreshChanged = this._preview && wasOffline !== !!this._refreshError;
+      this._render({ background: silent && !refreshChanged });
     }
   }
 
@@ -479,6 +482,9 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "view") return void await this._viewValue(this._source(id), button.dataset.path ?? "");
+    if (action === "view-refresh" && this._view) {
+      return void await this._viewValue(this._source(this._view.sourceId), this._view.path);
+    }
     if (action === "view-close") {
       this._view = null;
       this._render();
@@ -1135,9 +1141,11 @@ class HttpDataBridgePanel extends HTMLElement {
     const view = this._view = {
       title: field.name,
       source: source.name,
+      sourceId: source.source_id,
+      revision: source.revision,
+      listedAt: field.changed_at,
       path,
       loading: true,
-      value: null,
       available: false,
       error: "",
     };
@@ -1145,18 +1153,19 @@ class HttpDataBridgePanel extends HTMLElement {
     try {
       const result = await this._ws("attribute_value", {
         source_id: source.source_id,
+        revision: source.revision,
         path,
       });
       Object.assign(view, {
         loading: false,
-        value: result.value,
-        valueJson: result.value_json,
+        changedAt: result.changed_at,
+        html: result.available ? escapeHtml(result.value_json ?? JSON.stringify(result.value, null, 2)) : "",
         available: !!result.available,
       });
     } catch (error) {
       Object.assign(view, { loading: false, error: this._err(error) });
     }
-    this._render();
+    if (this._view === view) this._render();
   }
 
   async _copy(text, feedbackKey, successText = "✓ Copied") {
@@ -1726,11 +1735,38 @@ class HttpDataBridgePanel extends HTMLElement {
     </section></div>`;
   }
 
+  _syncPreview() {
+    const preview = this._preview;
+    if (!preview) return false;
+    const before = preview.source;
+    const current = this._source(before.source_id);
+    if (!current && preview.removed) return false;
+    const changed = !current || preview.removed || before.revision !== current.revision;
+    const readiness = current && current.preview_ready !== before.preview_ready;
+    if (changed || readiness) {
+      // Detach any pending reply. Its rows refer to the old mapping order.
+      this._preview = {
+        source: current || before, raw: preview.raw, removed: !current,
+        notice: !current ? "Source removed. Copy your JSON before closing."
+          : "Source changed. Review the current settings and check your JSON again.",
+      };
+      return true;
+    }
+    preview.source = current;
+    if (!(preview.outcomes || preview.loading) || preview.outdated) return false;
+    if (current.last_received === before.last_received && current.fields.every((field, i) => {
+      const old = before.fields[i];
+      return field.available === old.available && field.disabled === old.disabled && field.entity_id === old.entity_id;
+    })) return false;
+    preview.outdated = true;
+    return true;
+  }
+
   async _previewSnapshot() {
     const preview = this._preview;
-    if (!preview || preview.loading) return;
+    if (!preview || preview.loading || preview.removed || preview.source.preview_ready === false) return;
     const { source, raw } = preview;
-    Object.assign(preview, { loading: true, error: "", outcomes: null });
+    Object.assign(preview, { loading: true, error: "", outcomes: null, notice: "", outdated: false });
     this._render();
     try {
       const result = await this._ws("source/preview", {
@@ -1739,6 +1775,7 @@ class HttpDataBridgePanel extends HTMLElement {
       if (preview.raw === raw) preview.outcomes = result.outcomes;
     } catch (error) {
       if (preview.raw === raw) preview.error = this._err(error);
+      if (preview === this._preview && error?.code === "source_changed") await this._load(true);
     } finally {
       preview.loading = false;
       if (preview === this._preview) this._render();
@@ -1764,11 +1801,15 @@ class HttpDataBridgePanel extends HTMLElement {
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${escapeHtml(preview.source.name)}</small></div>
         <button data-action="preview-close">Close</button></div>
       <div class="modal-body">
-        <p>${preview.source.partial ? "Paste an update. Omitted values keep their original timeout." : "Paste a complete JSON snapshot. Missing fields would become unavailable."} This check leaves live readings and timestamps unchanged.</p>
-        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">${escapeHtml(preview.raw)}</textarea></label>
-        <button data-action="preview-run" class="primary" ${preview.loading ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
+        ${this._refreshError ? '<p class="notice" role="alert">Source refresh failed. Results may be out of date. <button data-action="refresh">Retry</button></p>' : ""}
+        ${preview.notice ? `<p class="notice" role="status">${preview.notice}</p>` : ""}
+        ${!preview.removed && preview.source.preview_ready === false ? '<p role="status">Waiting for the source to become ready.</p>' : ""}
+        ${preview.removed ? "" : `<p>${preview.source.partial ? "Paste an update. Omitted values keep their original timeout." : "Paste a complete JSON snapshot. Missing fields would become unavailable."} This check leaves live readings and timestamps unchanged.</p>`}
+        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">\n${escapeHtml(preview.raw)}</textarea></label>
+        <button data-action="preview-run" class="primary" ${preview.loading || preview.removed || preview.source.preview_ready === false ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
         <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${escapeHtml(preview.error)}</p>` : ""}
-          ${rows ? `<h3>Expected changes</h3><ul>${rows}</ul>` : ""}</div>
+          ${rows && preview.outdated ? '<p class="notice">Readings or availability changed. Check again for current results.</p>' : ""}
+          ${rows ? `<h3>${preview.outdated ? "Earlier results" : "Expected changes"}</h3><ul>${rows}</ul>` : ""}</div>
       </div>
     </section></div>`;
   }
@@ -1785,14 +1826,29 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _viewModal() {
     if (!this._view) return "";
-    let body = "";
-    if (this._view.loading) body = `<p>Loading…</p>`;
-    else if (this._view.error) body = `<div class="error">${escapeHtml(this._view.error)}</div>`;
-    else if (!this._view.available) body = `<p>This value is currently unavailable.</p>`;
-    else body = `<pre class="value-view">${escapeHtml(this._view.valueJson ?? JSON.stringify(this._view.value, null, 2))}</pre>`;
+    const view = this._view;
+    const source = this._source(view.sourceId);
+    const field = source?.fields.find(item => item.path === view.path);
+    let body;
+    if (!source) body = "<p>Source removed.</p>";
+    else if (source.revision !== view.revision || !field?.attribute_backed) {
+      body = "<p>Source changed. Reopen the value from the source card.</p>";
+    } else if (!field.available) body = "<p>This value is currently unavailable.</p>";
+    else if (view.loading) body = "<p>Loading…</p>";
+    else {
+      if (field.changed_at !== view.listedAt && field.changed_at !== view.changedAt) {
+        body = '<p role="status">A newer value is available.</p>';
+      } else if (view.error) body = `<div class="error">${escapeHtml(view.error)}</div>`;
+      else if (!view.available) body = "<p>This value is currently unavailable.</p>";
+      else body = `<pre class="value-view">${view.html}</pre>`;
+      body += '<button data-action="view-refresh">Refresh value</button>';
+    }
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${escapeHtml(this._view.title)}</h2><small>${escapeHtml(this._view.source)} · ${escapeHtml(this._view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
-      <div class="modal-body">${body}</div>
+      <div class="modal-body">
+        ${this._refreshError ? '<p class="notice" role="alert">Source refresh failed. The value may be out of date. <button data-action="refresh">Retry</button></p>' : ""}
+        ${body}
+      </div>
     </section></div>`;
   }
 
@@ -1900,7 +1956,7 @@ class HttpDataBridgePanel extends HTMLElement {
         ${cards}`);
     this._setMenuContext();
     page.inert = !!dialogKey;
-    if (background && sameDialog) {
+    if (background && sameDialog && !this._view) {
       this._renderSenderLive();
       return;
     }

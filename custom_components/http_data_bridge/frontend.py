@@ -238,6 +238,7 @@ async def _source_snapshot(
         value = runtime.values[path] if runtime and field_available and not attribute_backed else None
         if value is not None:
             value = converted_value(field, value)
+        changed = runtime.changed_at.get(path) if runtime and attribute_backed and field_available else None
         fields.append(
             {
                 "name": str(field[FIELD_NAME]),
@@ -251,6 +252,7 @@ async def _source_snapshot(
                 "preset": str(field.get(FIELD_PRESET, "")),
                 "example_kind": shapes[path][-1] if shapes.get(path) else None,
                 "attribute_backed": attribute_backed,
+                **({"changed_at": changed.isoformat()} if changed else {}),
                 "available": field_available,
                 # Attribute-backed values can approach the full 256 KiB webhook
                 # limit. Keep routine panel refreshes lightweight and fetch them
@@ -350,6 +352,7 @@ async def websocket_sources(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/attribute_value",
+        vol.Optional("revision"): str,
         vol.Required("source_id"): str,
         vol.Required("path"): str,
     }
@@ -382,6 +385,10 @@ async def websocket_attribute_value(
     )
     if subentry is None:
         connection.send_error(msg["id"], "not_found", "Push source not found")
+        return
+
+    if "revision" in msg and msg["revision"] != source_revision(subentry.title, subentry.data):
+        connection.send_error(msg["id"], "source_changed", "Source changed. Reopen the value.")
         return
 
     mapping = next(
@@ -418,14 +425,17 @@ async def websocket_attribute_value(
         return
 
     value = runtime.values[path]
+    result: dict[str, Any] = {"available": True}
+    # Revision-aware clients compare the read with later source listings.
+    if "revision" in msg and (changed := runtime.changed_at.get(path)):
+        result["changed_at"] = changed.isoformat()
     if _unsafe_integer(value):
         # A JSON text representation preserves nested numeric types and digits
         # without sending a second copy of a potentially large attribute.
-        connection.send_result(msg["id"], {
-            "available": True, "value_json": json.dumps(value, ensure_ascii=False),
-        })
+        result["value_json"] = json.dumps(value, ensure_ascii=False)
     else:
-        connection.send_result(msg["id"], {"available": True, "value": value})
+        result["value"] = value
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(

@@ -594,4 +594,71 @@ assert.match(changed._mappingError(), /true or false/);
 changed._editor.nodes = [];
 assert.equal(changed._mappingError(), "", "settings edits still work without a sample");
 
+// A background refresh must invalidate old mapping results without losing input.
+const inspector = new Panel();
+inspector._hass = {};
+inspector._render = () => {};
+inspector._data = {sources:[source]};
+const proposed = '{"lesson":{"start":"09:00"}}';
+inspector._preview = {source, raw:proposed, outcomes:[{action:"update"}]};
+const revised = {...source, revision:"next", name:"Revised", partial:true, fields:[source.fields[1]]};
+inspector._ws = async () => ({sources:[revised]});
+await inspector._load(true);
+assert.equal(inspector._preview.raw, proposed);
+assert.doesNotMatch(inspector._previewModal(), /Would update|Paste a complete/);
+assert.match(inspector._previewModal(), /Revised/);
+assert.match(inspector._previewModal(), /Source changed/);
+inspector._ws = async () => ({outcomes:[{action:"update"}]});
+await inspector._previewSnapshot();
+inspector._ws = async () => ({sources:[{...revised, last_received:"new receipt"}]});
+await inspector._load(true);
+assert.match(inspector._previewModal(), /Earlier results/);
+inspector._ws = async () => { throw Error("offline"); };
+await inspector._load(true);
+assert.match(inspector._previewModal(), /Source refresh failed/);
+assert.doesNotMatch(inspector._previewModal(), /Expected changes/);
+let resolvePreview;
+inspector._ws = (type, options) => {
+  assert.equal(options.revision, "next");
+  return new Promise(resolve => { resolvePreview = resolve; });
+};
+const pendingPreview = inspector._previewSnapshot();
+inspector._ws = async () => ({sources:[]});
+await inspector._load(true);
+resolvePreview({outcomes:[{action:"update"}]});
+await pendingPreview;
+assert.match(inspector._previewModal(), /Source removed/);
+assert.doesNotMatch(inspector._previewModal(), /Would update/);
+assert.equal(inspector._preview.raw, proposed);
+
+const reader = new Panel();
+reader._hass = {};
+reader._render = () => {};
+const details = {...source.fields[0], attribute_backed:true, available:true, changed_at:"first"};
+const original = {...source, fields:[details]};
+reader._data = {sources:[original]};
+reader._ws = async () => ({available:true, value:{note:"old reading"}});
+await reader._viewValue(original, details.path);
+assert.match(reader._viewModal(), /old reading/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, changed_at:"next"}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /Refresh value/);
+assert.doesNotMatch(reader._viewModal(), /old reading/);
+// A read can be newer than the last card refresh. Do not mark the same
+// reading obsolete when the card catches up.
+reader._ws = async () => ({available:true, value:"latest", changed_at:"third"});
+await reader._viewValue(reader._source(source.source_id), details.path);
+assert.match(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, changed_at:"third"}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, available:false}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /currently unavailable/);
+assert.doesNotMatch(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[]});
+await reader._load(true);
+assert.match(reader._viewModal(), /Source removed/);
+assert.doesNotMatch(reader._viewModal(), /old reading/);
+
 console.log("HTTP Data Bridge panel helper tests passed");
