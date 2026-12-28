@@ -83,14 +83,14 @@ async def test_edit_does_not_interrupt_other_sources(hass, entry_factory, hass_c
     second = entry.runtime_data.sources[other.subentry_id]
     client = await hass_client()
     started, resume = asyncio.Event(), asyncio.Event()
-    real_load = data.HttpDataBridgeRuntime.async_load
+    real_shutdown = original.async_fence_and_flush
 
-    async def hold_load(runtime):
+    async def hold_flush():
         started.set()
         await resume.wait()
-        await real_load(runtime)
+        await real_shutdown()
 
-    with patch.object(data.HttpDataBridgeRuntime, "async_load", hold_load):
+    with patch.object(original, "async_fence_and_flush", hold_flush):
         try:
             hass.config_entries.async_update_subentry(entry, original.subentry, title="Renamed")
             await asyncio.wait_for(started.wait(), 5)
@@ -233,7 +233,7 @@ async def test_handover_drains_an_in_progress_disk_write(hass, entry_factory, mo
         else:
             hass.config_entries.async_update_subentry(entry, runtime.subentry, title="Renamed")
         async with asyncio.timeout(5):
-            while not runtime._retired:
+            while not runtime._fenced:
                 await asyncio.sleep(0.01)
         assert entry.runtime_data.sources.get(SUB) is runtime
     finally:
@@ -319,3 +319,81 @@ async def test_delete_while_unloading_a_later_source(hass, entry_factory):
         assert await task
     await hass.async_block_till_done()
     assert await hass.async_add_executor_job(_snapshot, path) is None
+
+
+async def test_edit_survives_failed_disk_flush_without_rereading(hass, entry_factory, hass_client):
+    """A failed final write must not restore a prior checkpoint during handover."""
+    from homeassistant.helpers.storage import Store, WriteError
+
+    entry, runtime = await _start(hass, entry_factory)
+    await runtime.async_accept_payload({"temperature": 10})
+    await runtime._store.async_save(runtime._storage_payload())
+    await runtime.async_accept_payload({"temperature": 30})
+    original = Store._write_prepared_data
+    failures = []
+
+    def fail(store, *args, **kwargs):
+        if store is runtime._store:
+            failures.append(True)
+            raise WriteError("simulated write failure")
+        return original(store, *args, **kwargs)
+
+    with (
+        patch.object(Store, "_write_prepared_data", fail),
+        patch.object(
+            data.HttpDataBridgeRuntime, "async_load", side_effect=OSError("snapshot unavailable")
+        ) as read,
+    ):
+        hass.config_entries.async_update_subentry(entry, runtime.subentry, title="Renamed")
+        await hass.async_block_till_done()
+        read.assert_not_called()
+    current = entry.runtime_data.sources[SUB]
+    assert failures and current is not runtime
+    assert current.values == {"/temperature": 30}
+    assert current.field_times == runtime.field_times
+    assert current.changed_at == runtime.changed_at
+    assert current._checkpoint_scheduled
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.sources[SUB].values == {"/temperature": 30}
+    client = await hass_client()
+    assert (await (await client.post(URL, json={"temperature": 31})).json())["ok"]
+
+
+async def test_startup_read_error_requests_retry(hass, entry_factory):
+    from homeassistant.exceptions import ConfigEntryNotReady
+    from homeassistant.helpers.storage import Store
+
+    entry = entry_factory(local_only=True)
+    manager = data.HttpDataBridgeManager(hass, entry)
+    with (
+        patch.object(Store, "async_load", side_effect=OSError("temporary read failure")),
+        pytest.raises(ConfigEntryNotReady),
+    ):
+        await manager.async_setup()
+    assert not manager.sources and not manager.starting
+    await manager.async_setup()
+    assert manager.sources[SUB].webhook_registered
+    await manager.async_shutdown()
+
+
+async def test_failed_initial_sync_reloads_platforms_and_accepts_posts(
+    hass, entry_factory, hass_client,
+):
+    """Retry through HA after real entity platforms were already forwarded."""
+    entry = entry_factory(local_only=True, stale_after=120)
+    with (
+        patch.object(data.HttpDataBridgeManager, "matches_configured_sources", return_value=False),
+        patch.object(data.HttpDataBridgeManager, "async_sync", side_effect=ConfigEntryError("fixture")),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    client = await hass_client()
+    response = await client.post(URL, json={"temperature": 22, "online": True})
+    assert (await response.json())["matched"] == 2
+    registry = er.async_get(hass)
+    for platform, path, expected in (("sensor", "/temperature", "22"), ("binary_sensor", "/online", "on")):
+        entity_id = registry.async_get_entity_id(platform, DOMAIN, f"test-source-id:{path}")
+        assert hass.states.get(entity_id).state == expected

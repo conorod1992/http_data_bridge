@@ -99,7 +99,7 @@ async def test_last_attempt_diagnostics_distinguish_rejected_zero_and_mapped_upd
         "ok": True, "matched": 0, "total": 2, "retained": 0, "result": "no_matches"
     }
     partial = (await snapshot())["last_request"]
-    assert partial["result"] == "partial"
+    assert partial["result"] == "no_matches"
     assert partial["applied"] == 0 and partial["total"] == 2
     assert partial["unmatched"] == {"0": "missing", "1": "expected_boolean"}
     for diagnostic in [rejected, partial]:
@@ -210,6 +210,22 @@ async def test_attribute_value_is_omitted_from_refresh_and_fetched_on_demand(
     assert field["available"] is True
     assert field["value"] is None
     assert "x" * 100 not in json.dumps(message["result"])
+    assert field["changed_at"]
+    await ws_client.send_json_auto_id({
+        "type": f"{DOMAIN}/attribute_value", "source_id": "test-source-id",
+        "path": "/details", "revision": message["result"]["sources"][0]["revision"],
+    })
+    current = await ws_client.receive_json()
+    assert current["result"]["changed_at"] == field["changed_at"]
+    assert current["result"]["value"] == large_value
+
+    await ws_client.send_json_auto_id({
+        "type": f"{DOMAIN}/attribute_value", "source_id": "test-source-id",
+        "path": "/details", "revision": "previous",
+    })
+    stale = await ws_client.receive_json()
+    assert stale["error"]["code"] == "source_changed"
+    assert "x" * 100 not in json.dumps(stale)
 
     await ws_client.send_json_auto_id(
         {

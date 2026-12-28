@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp.test_utils import TestClient
+import pytest
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
+from custom_components.http_data_bridge.config_flow import HttpDataBridgeSourceFlow
 from custom_components.http_data_bridge.const import (
     CONF_CLOUDHOOK_URL,
     CONF_ENABLED,
+    CONF_FIELD_VERSIONS,
     CONF_FIELDS,
+    CONF_LEGACY_INVALIDATED,
     CONF_LOCAL_ONLY,
     CONF_SAMPLE_METHOD,
     CONF_SAMPLE_PAYLOAD,
@@ -492,7 +497,10 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     entry_factory,
 ) -> None:
     """A settings-only source reconfigure should preserve stable identity."""
-    parent = entry_factory()
+    versions = {"/temperature": "existing"}
+    parent = entry_factory(extra_source_data={
+        CONF_FIELD_VERSIONS: versions, CONF_LEGACY_INVALIDATED: ["/online", "/removed"]
+    })
     source = parent.subentries["test-source-subentry"]
     original_fields = list(source.data[CONF_FIELDS])
 
@@ -526,6 +534,8 @@ async def test_settings_only_reconfigure_preserves_ids_and_mappings(
     assert updated.data[CONF_SOURCE_ID] == "test-source-id"
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
     assert updated.data[CONF_FIELDS] == original_fields
+    assert updated.data[CONF_FIELD_VERSIONS] == versions
+    assert updated.data[CONF_LEGACY_INVALIDATED] == ["/online"]
     assert updated.data[CONF_STALE_AFTER] == 300
     assert updated.data[CONF_LOCAL_ONLY] is True
 
@@ -615,6 +625,7 @@ async def test_live_reconfigure_uses_temporary_webhook_and_preserves_real_id(
 
     updated = parent.subentries[source.subentry_id]
     assert updated.data[CONF_WEBHOOK_ID] == "test-http-data-bridge-webhook"
+    assert set(updated.data[CONF_FIELD_VERSIONS]) == {"/new_value"}
     assert {field[FIELD_PATH] for field in updated.data[CONF_FIELDS]} == {
         "/temperature", "/online", "/new_value",
     }
@@ -806,3 +817,95 @@ async def test_native_converted_values(hass, entry_factory):
     result = await configure(flow, user_input={})
     assert [f["conversion"] for f in result["data"][CONF_FIELDS]] == ["number", "on_off"]
     assert [f["preset"] for f in result["data"][CONF_FIELDS]] == ["humidity", "door"]
+
+
+async def test_native_cancelled_capture_can_restart(hass):
+    flow = HttpDataBridgeSourceFlow()
+    flow.hass = hass
+    with (
+        patch("custom_components.http_data_bridge.config_flow.async_resolve_webhook_url",
+              side_effect=[asyncio.CancelledError(), ("http://example.test/next", None, False)]),
+        patch("custom_components.http_data_bridge.config_flow.webhook.async_generate_id",
+              side_effect=["interrupted", "replacement"]),
+    ):
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await flow._ensure_capture_endpoint()
+            assert not flow._capture_registered
+            assert await flow._ensure_capture_endpoint() == "http://example.test/next"
+            assert flow._capture_webhook_id == "replacement"
+        finally:
+            flow.async_remove()
+
+
+async def test_native_duplicate_selection_configures_once(hass, entry_factory):
+    selection = await _enter_pasted_sample(hass, entry_factory(), local_only=True)
+    flow = selection["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    step = await configure(flow, user_input={CONF_FIELDS: ["/online", "/online"]})
+    assert step["description_placeholders"]["total"] == "1"
+    step = await configure(flow, user_input={FIELD_NAME: "Online", FIELD_PLATFORM: PLATFORM_BINARY_SENSOR})
+    assert step["step_id"] == "confirm"
+    result = await configure(flow, user_input={})
+    assert len(result["data"][CONF_FIELDS]) == 1
+
+
+async def test_native_disabled_creation_waits_for_enable(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    flow = (await _start_source_flow(hass, parent))["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    await configure(flow, user_input={
+        CONF_SOURCE_NAME: "Paused", CONF_SAMPLE_METHOD: SAMPLE_METHOD_PASTE,
+        CONF_LOCAL_ONLY: False, CONF_ENABLED: False, CONF_STALE_AFTER: 0,
+    })
+    await configure(flow, user_input={CONF_SAMPLE_PAYLOAD: '{"x":1}'})
+    selected = await configure(flow, user_input={CONF_FIELDS: ["/x"]})
+    cloud = _fake_cloud(cloudhook_url="https://hooks.example/paused")
+    hass.config.components.add("cloud")
+    with patch("custom_components.http_data_bridge.webhooks._get_cloud_component", return_value=cloud):
+        await _configure_normal_sensor(hass, selected, name="X")
+        result = await configure(flow, user_input={})
+        cloud.async_get_or_create_cloudhook.assert_not_awaited()
+        assert CONF_CLOUDHOOK_URL not in result["data"]
+
+
+@pytest.mark.parametrize("reason", ["payload_too_large", "invalid_json"])
+async def test_native_paste_validates_original_text(hass, entry_factory, reason):
+    payload = " " * (256 * 1024) + "{}" if reason == "payload_too_large" else "\u00a0{}"
+    result = await _enter_pasted_sample(hass, entry_factory(), payload=payload)
+    assert result["step_id"] == "sample"
+    assert result["errors"][CONF_SAMPLE_PAYLOAD] == reason
+    step = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={CONF_SAMPLE_PAYLOAD: '  {"valid":true}\n'}
+    )
+    assert step["step_id"] == "select_fields"
+    hass.config_entries.subentries.async_abort(result["flow_id"])
+
+
+@pytest.mark.parametrize("attribute", [True, False])
+async def test_native_reserved_state_guidance(hass, entry_factory, attribute):
+    selected = await _enter_pasted_sample(
+        hass, entry_factory(), local_only=True, payload='{"status":"unavailable"}'
+    )
+    flow = selected["flow_id"]
+    configure = hass.config_entries.subentries.async_configure
+    await configure(flow, user_input={CONF_FIELDS: ["/status"]})
+    step = await configure(flow, user_input={FIELD_NAME: "Status", FIELD_PLATFORM: PLATFORM_SENSOR})
+    assert "reserves" in step["description_placeholders"]["storage_guidance"]
+    review = await configure(flow, user_input={FIELD_STORE_IN_ATTRIBUTE: attribute})
+    assert ("reserved state" in review["description_placeholders"]["mapping_review"]) == (not attribute)
+    hass.config_entries.subentries.async_abort(flow)
+
+
+async def test_native_rotation_survives_validation_error(hass, entry_factory):
+    parent = entry_factory(local_only=True)
+    source = parent.subentries["test-source-subentry"]
+    flow = await parent.start_subentry_reconfigure_flow(hass, source.subentry_id)
+    step = await hass.config_entries.subentries.async_configure(flow["flow_id"], user_input={
+        CONF_SOURCE_NAME: " ", CONF_SAMPLE_METHOD: SAMPLE_METHOD_KEEP,
+        CONF_STALE_AFTER: 300, CONF_LOCAL_ONLY: True, CONF_ENABLED: True, "rotate": True,
+    })
+    assert step["errors"][CONF_SOURCE_NAME] == "empty_name"
+    key = next(key for key in step["data_schema"].schema if key == "rotate")
+    assert key.default() is True
+    hass.config_entries.subentries.async_abort(flow["flow_id"])

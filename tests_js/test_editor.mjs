@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import {
-  acceptSample, backStep, changeBuilderMode, draftTimeLeft,
+  acceptSample, exampleProblem, exampleWarning, backStep, changeBuilderMode, draftTimeLeft,
   newBuilder, newEditor, savedMappings, visibleMappings,
 } from "../custom_components/http_data_bridge/frontend/editor.js";
 import {
   searchNodes, showMore, treeIndex, visibleGroup,
 } from "../custom_components/http_data_bridge/frontend/mapping-tree.js";
 import { endpointUrl } from "../custom_components/http_data_bridge/frontend/transport.js";
+
+const reserved = {kind: "string", reserved_state: true};
+assert.equal(exampleProblem({platform: "sensor"}, reserved), "");
+assert.match(exampleWarning({platform: "sensor"}, reserved), /attribute storage/);
+assert.equal(exampleWarning({platform: "sensor", store_in_attribute: true}, reserved), "");
 
 const builder = newBuilder(1);
 builder.rows = [{ name: "temp", type: "number", value: "17" }];
@@ -20,6 +25,23 @@ for (const json of ['{"temp":22,"unit":"C"}', '{"id":9007199254740993,"raw":[tru
   changeBuilderMode(builder, "json");
   assert.equal(builder.json, json);
 }
+builder.manualJson = false;
+changeBuilderMode(builder, "fields");
+changeBuilderMode(builder, "json");
+changeBuilderMode(builder, "fields");
+builder.rows[0].value = "";
+changeBuilderMode(builder, "json");
+assert.equal(builder.json, "", "an invalid edit must not revive an earlier payload");
+assert.match(builder.generationError, /valid JSON number/);
+
+const textNode = {kind:"string", preview:"yesterday"};
+assert.match(exampleProblem({preset:"timestamp"}, textNode), /timestamp/);
+assert.match(exampleProblem({conversion:"number"}, textNode), /number/);
+assert.equal(exampleProblem({conversion:"number"}, {kind:"number", is_number:true}), "");
+assert.equal(exampleProblem({preset:"timestamp"}, {kind:"null"}), "");
+assert.match(exampleProblem({preset:"energy_increasing", conversion:"number"},
+  {kind:"string", preview:"-2", validConversions:["number"]}), /non-negative/);
+
 const nodes = [{ path: "", kind: "object" }];
 for (let index = 0; index < 4000; index++) nodes.push({ path: `/key_${index}`, kind: "number" });
 const editor = newEditor({ source_id: "one", fields: [{ path: "/old", name: "Old" }] }, "entities", builder);
@@ -30,7 +52,12 @@ const rooms = [{ path: "/rooms" }, { path: "/rooms/0" }, { path: "/rooms/0/temp"
 assert.deepEqual(searchNodes(rooms, "rooms", new Set(["/rooms", "/rooms/0"])), [rooms[0]]);
 assert.deepEqual(searchNodes(rooms, "temp", new Set(["/rooms", "/rooms/0"])), [rooms[2]]);
 const expires = "2026-03-04T10:15:00Z";
+Object.assign(editor, {expired:true, renewing:true, renewError:"Could not extend", retryRenewalAt:Date.now()+30000});
 acceptSample(editor, { draft_id: "draft", expires_at: expires, nodes });
+assert.equal(editor.expired, false);
+assert.equal(editor.renewError, "");
+assert.equal(editor.renewing, false);
+assert.equal(editor.retryRenewalAt, 0);
 editor.mappings.set("/key_3999", { path: "/key_3999", name: "Extra" });
 for (const method of ["paste", "build", "live"]) {
   editor.method = method;

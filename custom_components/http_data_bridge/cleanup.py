@@ -8,6 +8,7 @@ import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from .const import (
@@ -38,6 +39,7 @@ class PendingCleanup:
             hass, 1, f"{DOMAIN}.pending_cleanup", private=True, atomic_writes=True
         )
         self._loaded = False
+        self._dirty = False
         self._hooks: set[str] = set()
         self._sources: set[str] = set()
 
@@ -47,30 +49,58 @@ class PendingCleanup:
         return {"cloudhooks": len(self._hooks), "stores": len(self._sources)}
 
     async def _save(self) -> None:
-        await self._store.async_save(
-            {
-                "cloudhooks": sorted(self._hooks),
-                "stores": sorted(self._sources),
-            }
+        self._dirty = True
+        try:
+            await self._store.async_save(
+                {
+                    "cloudhooks": sorted(self._hooks),
+                    "stores": sorted(self._sources),
+                }
+            )
+        except (OSError, HomeAssistantError):
+            _LOGGER.warning("Bridge cleanup queue write deferred")
+        else:
+            self._dirty = False
+
+    def _owned(self, key: str, identifier: str) -> bool:
+        """Check current ownership immediately before each destructive operation."""
+        return any(
+            subentry.data.get(key) == identifier
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for subentry in entry.subentries.values()
         )
 
     async def async_run(self, *, hook: str | None = None, source: str | None = None) -> None:
         """Register new work before I/O, or retry just the outstanding work."""
         async with self._lock:
-            if not self._loaded:
-                previous = await self._store.async_load() or {}
-                self._hooks.update(previous.get("cloudhooks", []))
-                self._sources.update(previous.get("stores", []))
-                self._loaded = True
+            # Queue first. A failed read must neither lose a new deletion nor
+            # overwrite earlier cleanup work we have not been able to load.
             if hook:
                 self._hooks.add(hook)
             if source:
                 self._sources.add(source)
+            # Persist any jobs queued during a previous outage after merging.
+            buffered = not self._loaded and bool(self._hooks or self._sources)
+            if not self._loaded:
+                try:
+                    previous = await self._store.async_load()
+                except (OSError, HomeAssistantError):
+                    _LOGGER.warning("Bridge cleanup queue unavailable, retrying later")
+                    return
+                if isinstance(previous, dict):
+                    for key, target in (("cloudhooks", self._hooks), ("stores", self._sources)):
+                        items = previous.get(key)
+                        if isinstance(items, list):
+                            target.update(item for item in items if isinstance(item, str) and item)
+                self._loaded = True
             if not self._hooks and not self._sources:
+                if self._dirty:
+                    await self._save()
                 return
 
-            if source or hook:
+            if self._dirty or buffered or source or hook:
                 await self._save()
+            if source or hook:
                 sources = {source} if source else set()
                 hooks = {hook} if hook else set()
             else:
@@ -78,22 +108,17 @@ class PendingCleanup:
 
             # An HA backup can restore the source before a retry. Never remove
             # storage or a webhook now owned by a configured source.
-            configured = [
-                subentry.data
-                for entry in self.hass.config_entries.async_entries(DOMAIN)
-                for subentry in entry.subentries.values()
-            ]
             for source_id in sources:
                 try:
-                    if not any(item.get(CONF_SOURCE_ID) == source_id for item in configured):
+                    if not self._owned(CONF_SOURCE_ID, source_id):
                         await source_store(self.hass, source_id).async_remove()
-                except OSError:
+                except (OSError, HomeAssistantError):
                     _LOGGER.warning("Bridge storage cleanup deferred")
                 else:
                     self._sources.discard(source_id)
             for webhook_id in hooks:
                 try:
-                    if any(item.get(CONF_WEBHOOK_ID) == webhook_id for item in configured) or (
+                    if self._owned(CONF_WEBHOOK_ID, webhook_id) or (
                         await async_delete_cloudhook(self.hass, webhook_id)
                     ):
                         self._hooks.discard(webhook_id)
@@ -131,14 +156,20 @@ async def async_cleanup_cloudhook(hass: HomeAssistant, webhook_id: str) -> None:
     await pending_cleanup(hass).async_run(hook=webhook_id)
 
 
-async def async_cleanup_source(
-    hass: HomeAssistant, data: Mapping[str, Any], *, cloudhook_deleted: bool = False
-) -> None:
-    """Remove a source even if the entry has no live runtime."""
-    hook = None
-    if not cloudhook_deleted and (
+def cleanup_hook_id(hass: HomeAssistant, data: Mapping[str, Any]) -> str | None:
+    """Identify the hook covered by normal source removal."""
+    if (
         data.get(CONF_CLOUDHOOK_URL)
         or ("cloud" in hass.config.components and not data.get(CONF_LOCAL_ONLY, False))
     ):
-        hook = data.get(CONF_WEBHOOK_ID)
-    await pending_cleanup(hass).async_run(source=data.get(CONF_SOURCE_ID), hook=hook)
+        return data.get(CONF_WEBHOOK_ID)
+    return None
+
+
+async def async_cleanup_source(
+    hass: HomeAssistant, data: Mapping[str, Any]
+) -> None:
+    """Remove a source even if the entry has no live runtime."""
+    await pending_cleanup(hass).async_run(
+        source=data.get(CONF_SOURCE_ID), hook=cleanup_hook_id(hass, data)
+    )

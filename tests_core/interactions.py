@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 
 async def check_editor(page, item, session, base, call):
@@ -27,6 +28,28 @@ async def check_editor(page, item, session, base, call):
     assert current["partial"] and current["changes_only"]
     assert current["webhook_url"] != before["webhook_url"]
     assert current["source_id"] == before["source_id"]
+    await item.locator('[data-action="preview"]').click()
+    proposal = '\n{"order_id":9007199254740993}'
+    await page.locator('[data-key="preview"]').fill(proposal)
+    await click("preview-run")
+    await page.locator("[data-preview-result]").filter(has_text="Value unchanged").wait_for()
+    # Another administrator switches from partial updates to full snapshots.
+    await call(
+        "source/save", source_id=current["source_id"], revision=current["revision"],
+        name="Office", enabled=True, local_only=True, stale_after=0,
+        replace_mappings=False, partial=False,
+    )
+    await page.evaluate("() => panel._load(true)")
+    await page.locator(".modal").filter(has_text="Paste a complete JSON snapshot").wait_for()
+    assert await page.locator('[data-key="preview"]').input_value() == proposal
+    assert not await page.locator("[data-preview-result]").inner_text()
+    await click("preview-run")
+    await page.locator("[data-preview-result]").filter(has_text="Would become unavailable").wait_for()
+    await click("preview-close")
+    url = base + urlsplit(current["webhook_url"]).path
+    async with session.post(url, json={"typo": 1}) as reply:
+        assert (await reply.json())["result"] == "no_matches"
+    await item.get_by_text("No configured fields matched this request").wait_for()
     await discover("paste")
     await page.locator('[data-key="sample"]').fill('{"humid":"48","door":"ON"}')
     await click("analyze")
@@ -45,6 +68,11 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[data-builder-field="type"]').select_option("number")
     await page.locator('[data-builder-field="value"]').fill("17")
     await page.locator('[data-mode="json"]').click()
+    await page.locator('[data-mode="fields"]').click()
+    await page.locator('[data-builder-field="value"]').fill("")
+    await page.locator('[data-mode="json"]').click()
+    assert await page.locator("[data-builder-json]").input_value() == ""
+    assert "valid JSON number" in await page.locator("[data-builder-error]").inner_text()
     raw = '{"speed":22,"unit":"C","nested":[9007199254740993]}'
     await page.locator("[data-builder-json]").fill(raw)
     await page.locator('[data-mode="fields"]').click()
@@ -69,9 +97,55 @@ async def check_editor(page, item, session, base, call):
     await click("builder-use")
     await page.locator('input[data-path="/speed"][data-field="selected"]:checked').wait_for()
     assert await page.locator('[data-field="unit"][data-path="/speed"]').input_value() == "kW"
+    assert "Could not extend" not in await page.locator("[data-draft-status]").inner_text()
     await click("review")
     await click("save")
     await item.get_by_text("Speed", exact=True).wait_for()
+
+    # Using the builder during live setup should discard the unused webhook.
+    await discover("live")
+    await page.locator("#capture-url").wait_for()
+    temporary = await page.evaluate("panel._editor.captureId")
+    assert temporary
+    await click("builder-toggle")
+    await page.locator('[data-mode="json"]').click()
+    nested = '{"door":{"open":true}}'
+    await page.locator("[data-builder-json]").fill(nested)
+    await click("builder-use")
+    await page.locator('[data-key="search"]').wait_for()
+    status = await page.evaluate(
+        """draft_id => hdbCall({type:"http_data_bridge/source/capture/status", draft_id})""",
+        temporary,
+    )
+    assert not status["success"] and status["error"]["code"] == "not_found"
+    await click("back")
+    assert await page.locator("[data-builder-json]").input_value() == nested
+    await click("builder-use")
+    # Replace the converted ON/OFF mapping with an attribute-backed object.
+    whole = page.locator('[data-action="select-whole"][data-path="/door"]')
+    assert "Use entire group" in await whole.inner_text()
+    await whole.click()
+    assert "Remove whole group" in await whole.inner_text()
+    await click("review")
+    await click("save")
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+    updated = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    door = next(field for field in updated["fields"] if field["path"] == "/door")
+    assert door["attribute_backed"] and not door["conversion"] and not door["preset"]
+
+    async with session.post(url, json={"door": {"state": "first"}}) as reply:
+        assert (await reply.json())["matched"] == 1
+    await page.evaluate("() => panel._load(true)")
+    await item.locator('[data-action="view"][data-path="/door"]').click()
+    await page.locator(".value-view").filter(has_text="first").wait_for()
+    async with session.post(url, json={"door": {"state": "second"}}) as reply:
+        assert (await reply.json())["matched"] == 1
+    await page.evaluate("() => panel._load(true)")
+    await page.locator(".modal").filter(has_text="A newer value").wait_for()
+    assert not await page.locator(".value-view").count()
+    await click("view-refresh")
+    await page.locator(".value-view").filter(has_text="second").wait_for()
+    await click("view-close")
 
     await discover("live")
     capture = await page.locator("#capture-url").input_value()
@@ -176,12 +250,20 @@ async def check_sender(page, item, call):
     await page.locator("[data-sender-edit] summary").click()
     raw = '{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
-    await page.wait_for_function("!panel._loading && !panel._busy")
-    await page.evaluate("""async () => {
-      const ws = panel._ws.bind(panel);
-      panel._ws = async () => { throw new Error("Offline"); };
-      await panel._load(true);
-      panel._ws = ws;
+    description = page.locator("[data-sender-description]")
+    assert "private values" in await description.inner_text()
+    # Start the failed refresh in the same event-loop turn as the idle check.
+    # Otherwise an automatic poll can win the race and skip the simulated outage.
+    await page.wait_for_function("""async () => {
+      if (panel._loading || panel._busy) return false;
+      const ws = panel._ws;
+      try {
+        panel._ws = async () => { throw new Error("Offline"); };
+        await panel._load(true);
+      } finally {
+        panel._ws = ws;
+      }
+      return true;
     }""")
     await page.locator("[data-sender-notice]").filter(has_text="Offline").wait_for()
     for action in ("copy", "builder-copy", "builder-copy-url"):
@@ -205,9 +287,11 @@ async def check_sender(page, item, call):
     await page.locator('[data-action="sender-review"]').click()
     await page.locator(".modal-head").filter(has_text="Office renamed").wait_for()
     assert "live" not in await page.locator("[data-builder-json]").input_value()
+    assert "synthetic values" in await description.inner_text()
     await page.get_by_text("Previous working JSON").click()
     await page.locator('[data-action="sender-restore"]').click()
     assert await page.locator("[data-builder-json]").input_value() == raw
+    assert "private values" in await description.inner_text()
     await page.locator('[data-action="sender-close"]').click()
 
 

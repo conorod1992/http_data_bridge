@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import MappingProxyType
 from typing import Any
 
@@ -31,6 +32,8 @@ from .data import HttpDataBridgeManager
 from .frontend import async_register_frontend, async_remove_frontend_panel
 from .frontend_management import async_cleanup_management_drafts
 from .maintenance import async_watch_sources
+
+_LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = (Platform.SENSOR, Platform.BINARY_SENSOR)
@@ -186,24 +189,30 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up the parent entry and all configured push-source subentries."""
-    await pending_cleanup(hass).async_run()
     manager = HttpDataBridgeManager(hass, entry)
     entry.runtime_data = manager
+    # The initial config flow may have run before a parent existed. Complete
+    # panel registration before taking ownership of any live endpoints.
+    await async_register_frontend(hass)
     await manager.async_setup()
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
-        await manager.async_shutdown()
+        entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+        if not manager.matches_configured_sources():
+            # An edit during setup may have landed before the listener was attached.
+            await manager.async_sync()
+    except (Exception, asyncio.CancelledError):
+        async with manager.lock:
+            await manager.async_shutdown()
+        try:
+            if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+                _LOGGER.warning("Some bridge platforms could not unload during setup rollback")
+        except Exception:  # noqa: BLE001 - preserve the original setup failure or cancellation
+            _LOGGER.warning("Bridge platform cleanup failed during setup rollback")
         raise
-
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-    # The component may have been loaded only to present the initial config flow,
-    # before a parent entry existed. Register the panel now that setup succeeded.
-    await async_register_frontend(hass)
-    if not manager.matches_configured_sources():
-        # An edit during setup may have landed before the listener was attached.
-        await manager.async_sync()
+    entry.async_create_task(hass, pending_cleanup(hass).async_run(), "retry bridge cleanup")
+    entry.async_create_task(hass, manager.async_sync(reconcile_cloud=True), "connect bridge Cloud endpoints")
     return True
 
 

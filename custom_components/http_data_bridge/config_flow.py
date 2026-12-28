@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, override
 from uuid import uuid4
@@ -62,9 +63,11 @@ from .helpers import (
     mapping_value_problem,
     parse_json,
     pointer_to_label,
+    reserved_state_warning,
     sample_display,
     source_revision,
     suggested_names,
+    update_field_versions,
     validate_stale_after,
 )
 from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS, apply_conversion, apply_preset
@@ -160,6 +163,11 @@ def _storage_guidance(value: JsonValue) -> str:
         return (
             "This example is a JSON array, so attribute storage is required. "
             "The sensor state will be the time the array was received."
+        )
+    if reserved_state_warning({FIELD_PLATFORM: PLATFORM_SENSOR}, value):
+        return (
+            f"Home Assistant reserves the state `{value}`. "
+            "Enable attribute storage to preserve it as ordinary text."
         )
     rendered_length = 0 if value is None else len(str(value))
     if rendered_length > MAX_LENGTH_STATE_STATE:
@@ -376,7 +384,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                 ): _STALE_SELECTOR,
                 vol.Optional("partial", default=values.get("partial", False)): selector.BooleanSelector(),
                 vol.Optional("changes_only", default=values.get("changes_only", False)): selector.BooleanSelector(),
-                **({vol.Optional("rotate", default=False): selector.BooleanSelector()} if reconfigure else {}),
+                **({vol.Optional("rotate", default=values.get("rotate", False)): selector.BooleanSelector()} if reconfigure else {}),
                 vol.Required(
                     CONF_LOCAL_ONLY,
                     default=values.get(CONF_LOCAL_ONLY, False),
@@ -394,7 +402,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
         """Accept a pasted example JSON payload."""
         errors: dict[str, str] = {}
         raw_sample = (
-            str(user_input.get(CONF_SAMPLE_PAYLOAD, "")).strip()
+            str(user_input.get(CONF_SAMPLE_PAYLOAD, ""))
             if user_input is not None
             else ""
         )
@@ -462,7 +470,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             if not selected and not self._reconfiguring:
                 errors[CONF_FIELDS] = "select_at_least_one"
             else:
-                self._selected_paths = selected
+                self._selected_paths = list(dict.fromkeys(selected))
                 self._field_configs = []
                 self._field_index = 0
                 self._pending_field = None
@@ -754,6 +762,9 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             if conversion := field.get("conversion"):
                 label += f" · {CONVERSIONS[conversion]}"
             unit = f" · {field[FIELD_UNIT]}" if field.get(FIELD_UNIT) else ""
+            value = self._sample_fields.get(field[FIELD_PATH])
+            if reserved_state_warning(field, value):
+                label += f" (`{value}` is a reserved state in Home Assistant)"
             return f" · `{field[FIELD_PATH] or '$'}` · {label}{unit}"
 
         lines = [f"- Add {field[FIELD_NAME]}{details(field)}" for field in self._field_configs]
@@ -820,10 +831,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     CONF_LOCAL_ONLY: self._local_only,
                 },
             )
-        except Exception:
-            webhook.async_unregister(self.hass, self._capture_webhook_id)
-            self._capture_registered = False
-            self._capture_webhook_id = ""
+        except (Exception, asyncio.CancelledError):
+            await self._async_cleanup_capture()
             raise
 
         if self._removed or not self._capture_registered:
@@ -895,6 +904,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             data[CONF_FIELD_SHAPES] = shapes
 
         if subentry is not None:
+            update_field_versions(subentry.data, data)
             # Keep current Cloud metadata through the commit. The runtime
             # decides whether to reuse the URL or clean it up after the reload.
             if not self._rotate and (cloudhook_url := subentry.data.get(CONF_CLOUDHOOK_URL)):
@@ -922,7 +932,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             pending[CONF_CLOUDHOOK_URL] = self._cloudhook_url
 
         url, cloudhook_url, created = await async_resolve_webhook_url(
-            self.hass, pending, create_cloudhook=not self._reconfiguring
+            self.hass, pending, create_cloudhook=self._enabled and not self._reconfiguring
         )
         if self._removed and created:
             await async_cleanup_cloudhook(self.hass, self._webhook_id)

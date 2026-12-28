@@ -49,9 +49,13 @@ from .helpers import (
     JsonValue,
     converted_value,
     mapping_value_is_available,
+    normalise_sensor_value,
     parse_json,
     pointer_to_label,
+    reserved_state_warning,
+    same_json,
     source_revision,
+    timestamp_value,
 )
 from .presets import BINARY_CLASSES, CONVERSIONS, PRESETS
 from .webhooks import async_resolve_webhook_url, cloud_connected
@@ -202,6 +206,9 @@ async def _source_snapshot(
         create_cloudhook=False,
     )
 
+    pending = bool(
+        runtime and runtime.cloud_pending and not cloudhook_url and cloud_connected(hass)
+    )
     if not enabled:
         status = "disabled"
     elif runtime is None or not runtime.webhook_registered:
@@ -231,6 +238,7 @@ async def _source_snapshot(
         value = runtime.values[path] if runtime and field_available and not attribute_backed else None
         if value is not None:
             value = converted_value(field, value)
+        changed = runtime.changed_at.get(path) if runtime and attribute_backed and field_available else None
         fields.append(
             {
                 "name": str(field[FIELD_NAME]),
@@ -244,6 +252,7 @@ async def _source_snapshot(
                 "preset": str(field.get(FIELD_PRESET, "")),
                 "example_kind": shapes[path][-1] if shapes.get(path) else None,
                 "attribute_backed": attribute_backed,
+                **({"changed_at": changed.isoformat()} if changed else {}),
                 "available": field_available,
                 # Attribute-backed values can approach the full 256 KiB webhook
                 # limit. Keep routine panel refreshes lightweight and fetch them
@@ -271,17 +280,37 @@ async def _source_snapshot(
         ),
         "webhook_url": webhook_url,
         "uses_cloudhook": bool(cloudhook_url),
+        "url_provisional": pending,
         "cloud_fallback": bool(
-            enabled and not local_only and not cloudhook_url
+            not pending and enabled and not local_only and not cloudhook_url
             and (subentry.data.get(CONF_CLOUDHOOK_URL) or cloud_connected(hass))
         ),
         "integration_status": "disabled" if entry.disabled_by else entry.state.value,
-        "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered),
+        "preview_ready": runtime is not None and not runtime.entities_pending,
+        "endpoint_ready": bool(enabled and runtime and runtime.webhook_registered and not pending),
         "endpoint_failed": entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.FAILED_UNLOAD),
         "example": sender_example(configured_fields, shapes),
         "last_request": runtime.last_request if runtime else None,
         "fields": fields,
     }
+
+
+def _same_reading(field: dict[str, Any], old: JsonValue, new: JsonValue) -> bool:
+    """Compare the values the mapping presents, including equivalent time zones."""
+    if field.get(FIELD_PRESET) == "timestamp":
+        # HA publishes timestamp states at whole-second precision.
+        before, after = timestamp_value(old), timestamp_value(new)
+        if before is None or after is None:
+            return before is after
+        return before.replace(microsecond=0) == after.replace(microsecond=0)
+    if field.get(FIELD_STORE_IN_ATTRIBUTE):
+        return same_json(old, new)
+    # HA publishes scalar states as strings. Keep JSON null distinct from text.
+    def state(value: JsonValue) -> str | None:
+        scalar = normalise_sensor_value(converted_value(field, value))
+        return None if scalar is None else str(scalar)
+
+    return state(old) == state(new)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/sources"})
@@ -323,6 +352,7 @@ async def websocket_sources(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/attribute_value",
+        vol.Optional("revision"): str,
         vol.Required("source_id"): str,
         vol.Required("path"): str,
     }
@@ -355,6 +385,10 @@ async def websocket_attribute_value(
     )
     if subentry is None:
         connection.send_error(msg["id"], "not_found", "Push source not found")
+        return
+
+    if "revision" in msg and msg["revision"] != source_revision(subentry.title, subentry.data):
+        connection.send_error(msg["id"], "source_changed", "Source changed. Reopen the value.")
         return
 
     mapping = next(
@@ -391,14 +425,17 @@ async def websocket_attribute_value(
         return
 
     value = runtime.values[path]
+    result: dict[str, Any] = {"available": True}
+    # Revision-aware clients compare the read with later source listings.
+    if "revision" in msg and (changed := runtime.changed_at.get(path)):
+        result["changed_at"] = changed.isoformat()
     if _unsafe_integer(value):
         # A JSON text representation preserves nested numeric types and digits
         # without sending a second copy of a potentially large attribute.
-        connection.send_result(msg["id"], {
-            "available": True, "value_json": json.dumps(value, ensure_ascii=False),
-        })
+        result["value_json"] = json.dumps(value, ensure_ascii=False)
     else:
-        connection.send_result(msg["id"], {"available": True, "value": value})
+        result["value"] = value
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(
@@ -420,15 +457,16 @@ async def websocket_preview(
     if entry is None or entry.state is not ConfigEntryState.LOADED or manager is None:
         connection.send_error(msg["id"], "unloaded", "Load HTTP Data Bridge to preview a snapshot")
         return
-    runtime = next(
-        (item for item in manager.sources.values() if item.source_id == msg["source_id"]), None
+    source = next(
+        (item for item in entry.subentries.values() if item.data.get(CONF_SOURCE_ID) == msg["source_id"]),
+        None,
     )
-    if (
-        runtime is None
-        or not runtime.matches_subentry(entry.subentries.get(runtime.subentry.subentry_id))
-        or msg["revision"] != source_revision(runtime.title, runtime.config)
-    ):
+    if source is None or msg["revision"] != source_revision(source.title, source.data):
         connection.send_error(msg["id"], "source_changed", "Source changed. Reopen the preview.")
+        return
+    runtime = manager.sources.get(source.subentry_id)
+    if runtime is None or runtime.entities_pending or not runtime.matches_subentry(source):
+        connection.send_error(msg["id"], "source_loading", "Applying source settings. Try again shortly.")
         return
     raw = msg["sample_payload"]
     try:
@@ -447,7 +485,8 @@ async def websocket_preview(
     outcomes = []
     for index, field in enumerate(runtime.config[CONF_FIELDS]):
         problem = unmatched.get(str(index))
-        entity_id, disabled, _ = _entity_status(hass, runtime.source_id, field)
+        path = field[FIELD_PATH]
+        entity_id, disabled, active = _entity_status(hass, runtime.source_id, field)
         if not runtime.enabled:
             action = "source_disabled"
         elif disabled:
@@ -455,12 +494,22 @@ async def websocket_preview(
         elif not entity_id:
             action = "unregistered"
         elif problem == "retained":
-            action = "retain" if runtime.field_fresh(field[FIELD_PATH]) and mapping_value_is_available(
-                field, selected[field[FIELD_PATH]]
-            ) else "retain_unavailable"
+            available = active and runtime.field_fresh(path) and mapping_value_is_available(
+                field, selected[path]
+            )
+            action = "retain" if available else "retain_unavailable"
         elif problem:
             action = "unavailable"
-        elif selected[field[FIELD_PATH]] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):
+        elif warning := reserved_state_warning(field, selected[path]):
+            action = "unknown" if warning == "reserved_unknown" else "unavailable"
+            problem = warning
+        elif (
+            active and runtime.field_fresh(path)
+            and mapping_value_is_available(field, runtime.values[path])
+            and _same_reading(field, runtime.values[path], selected[path])
+        ):
+            action = "unchanged"
+        elif selected[path] is None and not field.get(FIELD_STORE_IN_ATTRIBUTE):
             action = "unknown"
         else:
             action = "update"

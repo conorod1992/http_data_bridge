@@ -88,9 +88,9 @@ def async_watch_sources(hass: HomeAssistant) -> None:
     async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, changed)
 
     async def retry(_event: Any) -> None:
-        queue = pending_cleanup(hass)
-        if any(queue.counts.values()):
-            await queue.async_run()
+        # An empty in-memory queue can still have outstanding work on disk
+        # after a failed startup read. Loaded, empty queues return immediately.
+        await pending_cleanup(hass).async_run()
         if not webhooks.cloud_connected(hass):
             return
         for entry in hass.config_entries.async_entries(DOMAIN):

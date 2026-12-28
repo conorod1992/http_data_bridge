@@ -10,11 +10,16 @@ import json
 import math
 import re
 from typing import Any
+from uuid import uuid4
 
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 
 from .const import (
     CONF_CLOUDHOOK_URL,
+    CONF_FIELD_VERSIONS,
+    CONF_FIELDS,
+    CONF_LEGACY_INVALIDATED,
+    FIELD_PATH,
     FIELD_PLATFORM,
     FIELD_PRESET,
     FIELD_STORE_IN_ATTRIBUTE,
@@ -40,6 +45,33 @@ def validate_stale_after(value: Any) -> int:
     if not 0 <= seconds < 2**53:
         raise ValueError("Enter a non-negative timeout within the supported range")
     return seconds
+
+
+def update_field_versions(
+    previous: Mapping[str, Any], data: dict[str, Any]
+) -> None:
+    """Identify readings that belong to the current mapping even across offline edits."""
+    units = {f[FIELD_PATH]: f.get(FIELD_UNIT) for f in previous.get(CONF_FIELDS, [])}
+    versions = previous.get(CONF_FIELD_VERSIONS, {})
+    current = {}
+    for field in data[CONF_FIELDS]:
+        path = field[FIELD_PATH]
+        if path not in units or units[path] != field.get(FIELD_UNIT):
+            # Comparing units alone cannot detect A -> B -> A or delete/re-add.
+            current[path] = uuid4().hex
+        elif path in versions:
+            current[path] = versions[path]
+    # Preserve pre-version invalidations until their mappings are removed.
+    legacy = set(previous.get(CONF_LEGACY_INVALIDATED, ()))
+    data.pop(CONF_LEGACY_INVALIDATED, None)
+    if legacy:
+        retained = [f[FIELD_PATH] for f in data[CONF_FIELDS] if f[FIELD_PATH] in legacy]
+        if retained:
+            data[CONF_LEGACY_INVALIDATED] = retained
+    if current:
+        data[CONF_FIELD_VERSIONS] = current
+    else:
+        data.pop(CONF_FIELD_VERSIONS, None)
 
 
 def source_revision(title: str, data: Mapping[str, Any]) -> str:
@@ -293,6 +325,19 @@ def normalise_sensor_value(value: JsonValue) -> str | int | float | None:
     return None
 
 
+def same_json(left: JsonValue, right: JsonValue) -> bool:
+    """Compare JSON trees without equating booleans to numbers."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
 def converted_value(field: dict[str, Any], value: JsonValue) -> JsonValue:
     """Convert only explicitly selected formats. Keep raw values in storage."""
     mode = field.get("conversion")
@@ -321,6 +366,18 @@ def timestamp_value(value: JsonValue) -> datetime | None:
                 return parsed.astimezone(UTC)
         except (ValueError, OverflowError):
             pass
+    return None
+
+
+def reserved_state_warning(field: dict[str, Any], value: JsonValue) -> str | None:
+    """Warn without rejecting literal text accepted by existing scalar mappings."""
+    if (
+        field.get(FIELD_PLATFORM) == PLATFORM_SENSOR
+        and not field.get(FIELD_STORE_IN_ATTRIBUTE)
+        and isinstance(value, str)
+        and value in ("unknown", "unavailable")
+    ):
+        return f"reserved_{value}"
     return None
 
 

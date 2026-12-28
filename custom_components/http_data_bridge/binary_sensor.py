@@ -68,8 +68,12 @@ class HttpDataBridgeBinarySensor(HttpDataBridgeEntity, BinarySensorEntity):
     ) -> None:
         """Initialize binary sensor."""
         super().__init__(runtime, field)
-        if field.get("preset"):
-            self._attr_device_class = BinarySensorDeviceClass(field["preset"])
+        self.apply_mapping()
+
+    def apply_mapping(self) -> None:
+        """Apply or clear the provider class without overriding a user's choice."""
+        preset = self._field.get("preset")
+        self._attr_device_class = BinarySensorDeviceClass(preset) if preset else None
 
     @property
     def available(self) -> bool:

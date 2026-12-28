@@ -1,5 +1,5 @@
 // Stateless HTML for mapping, discovery and review. User data is escaped here.
-import { exampleProblem, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
+import { exampleWarning, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
 import { parentPath, searchNodes, treeIndex, visibleGroup } from "./mapping-tree.js";
 
 export function escapeHtml(value) {
@@ -77,7 +77,7 @@ export class MappingView {
   _mappingEditor(node, mapping) {
     const structured = this._structured(node);
     const friendly = this._friendlyName(node);
-    const warning = exampleProblem(mapping, node);
+    const warning = exampleWarning(mapping, node);
     if (structured && mapping.store_in_attribute) {
       return `<div class="mapping-editor structured-editor">
         <label>Home Assistant entity name
@@ -104,6 +104,7 @@ export class MappingView {
         <small>${mapping.platform === "binary_sensor" ? "Binary sensors are designed for simple Yes/No or On/Off values." : "Sensors hold a value such as text, a number, or a timestamp."}</small>
       </label>
       ${sensor ? `<label class="check attribute-option"><input data-path="${escapeHtml(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute instead of the sensor state</b><small>Home Assistant sensor states are limited to 255 characters. Use this for long text or structured data.${requiredAttribute ? ` Required for this example (${escapeHtml(friendly)} cannot fit in a normal sensor state).` : ""}</small></span></label>` : ""}
+      ${structured ? `<button data-action="remove-mapping" data-path="${escapeHtml(node.path)}">Remove mapping</button>` : ""}
       ${this._formatControls(mapping, node)}
       ${canHaveUnit ? this._measurementControls(mapping) : ""}
       ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
@@ -140,7 +141,7 @@ export class MappingView {
           <button class="container-title" data-action="toggle-node" data-path="${escapeHtml(node.path)}" aria-expanded="${expanded}">
             <span aria-hidden="true">${expanded ? "▾" : "▸"}</span><span><b>${escapeHtml(name)}</b><small>${escapeHtml(preview)}</small>${technical}</span>
           </button>
-          <button class="secondary ${selected ? "selected" : ""}" data-action="select-whole" data-path="${escapeHtml(node.path)}">${selected ? `Remove whole ${noun} sensor` : `Use entire ${noun} as one sensor`}</button>
+          <button class="secondary ${mapping?.store_in_attribute ? "selected" : ""}" data-action="select-whole" data-path="${escapeHtml(node.path)}">${mapping?.store_in_attribute ? `Remove whole ${noun} sensor` : `Use entire ${noun} as one sensor`}</button>
         </div>
         ${selected ? this._mappingEditor(node, mapping) : ""}
         ${expanded ? `<div class="children">${children || '<div class="empty-child">This group is empty.</div>'}</div>` : ""}
@@ -166,7 +167,7 @@ export class MappingView {
       <summary>Advanced options</summary>
       <div class="advanced-body">
         <p>Most people should choose individual values above. You can instead keep the complete JSON request as one sensor.</p>
-        <button class="secondary ${selected ? "selected" : ""}" data-action="select-whole" data-path="">${selected ? "Remove entire-request sensor" : "Use the entire request as one sensor"}</button>
+        <button class="secondary ${mapping?.store_in_attribute ? "selected" : ""}" data-action="select-whole" data-path="">${mapping?.store_in_attribute ? "Remove entire-request sensor" : "Use the entire request as one sensor"}</button>
         ${selected ? this._mappingEditor(root, mapping) : ""}
         ${this._technical ? `<small>Technical JSON Pointer for the entire document: <code>$</code> (internally an empty pointer).</small>` : ""}
       </div>
@@ -306,7 +307,7 @@ export class MappingView {
       if (before && !after) details.push("The mapped entity will be removed from Home Assistant.");
       if (changedType && before.platform !== after.platform) details.push("A different entity ID will be created.");
       const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
-      const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleProblem(after, this._index.byPath.get(path));
+      const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleWarning(after, this._index.byPath.get(path));
       return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapeHtml(path || "$")}</code> · ${this._entityType(field)}${field.conversion ? ` · ${escapeHtml(this._options.conversions?.[field.conversion] || field.conversion)}` : ""}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
         ${details.map((detail) => `<small>${escapeHtml(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}</div></li>`;

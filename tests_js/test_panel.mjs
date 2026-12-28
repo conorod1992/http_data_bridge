@@ -331,6 +331,30 @@ assert.equal(exampleEditor.generatedJson, null);
 assert.match(exampleEditor.generationError, /supported range/);
 assert.ok(exact._builderCode(exampleEditor, "WEBHOOK_URL", exact._sender.syntheticJson).code);
 
+// Swapping back to the generated example must not discard the private draft
+// when another administrator changes the mappings for a second time.
+const swapping = new Panel();
+swapping._render = () => {};
+swapping._updateSenderCode = () => {};
+swapping._openSender(exactSource, {sample_json: payload});
+swapping._data = {sources: [{...exactSource, revision:"second"}]};
+const senderAction = async action => {
+  const target = new Element();
+  target.closest = () => target;
+  target.dataset = {action};
+  await swapping._click({target});
+};
+await senderAction("sender-review");
+await senderAction("sender-restore");
+assert.equal(swapping._sender.builder.json, payload);
+const restoredDescription = swapping._senderModal();
+await senderAction("sender-restore");
+swapping._data.sources[0].revision = "third";
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, payload);
+assert.doesNotMatch(restoredDescription, /This example uses synthetic values/);
+assert.match(restoredDescription, /private values/);
+
 const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
 exactRows.rows = [{ name: "id", type: "number", value: "9007199254740993" }];
 assert.ok(exact._generateBuilder(exactRows));
@@ -417,4 +441,224 @@ assert.match(offline._observation({enabled:true, integration_status:"not_loaded"
 await import(panelPath + "?new-backend");
 assert.equal(customElements.get("http-data-bridge-panel"), Panel);
 assert.equal(Panel.needsReload, true);
+
+const conflict = new Panel();
+conflict._editor = conflict._newEditor(source, "settings");
+conflict._editor.rotate = true;
+conflict._render = () => {};
+conflict._fetchSources = async () => { conflict._data = { sources: [current] }; };
+await conflict._reviewLatest();
+assert.equal(conflict._editor.rotate, false);
+assert.match(conflict._error, /URL regeneration was cleared/);
+assert.match(conflict._observation({
+  endpoint_ready: true,
+  last_request: { at: new Date(), applied: 0, retained: 2, total: 2, result: "no_matches" },
+}), /No configured fields matched/);
+assert.match(conflict._observation({enabled:true, url_provisional:true}), /Checking the Cloud URL/);
+for (const [conversion, example] of [["zero_one", "1 or 0"], ["on_off", '"ON"'], ["true_false", '"true"']]) {
+  assert.ok(conflict._unmatched("expected_boolean", {conversion}).includes(example));
+}
+assert.match(conflict._unmatched("expected_number", {conversion:"number"}), /"21.4"/);
+
+for (const state of ["unknown", "unavailable"]) {
+  const observation = conflict._observation({
+    endpoint_ready: true, fields: [{name:"Status"}],
+    last_request: {at:new Date(), applied:1, total:1, result:"applied", warnings:{"0":"reserved_" + state}},
+  });
+  assert.ok(observation.includes('"' + state + '"'));
+  assert.match(observation, /attribute storage/);
+}
+
+function liveEditor() {
+  const view = new Panel();
+  view._render = () => {};
+  view._editor = view._newEditor(null, "capture");
+  Object.assign(view._editor, {captureId: "temporary", method: "live", captureUrl: "https://example.test/temp"});
+  Object.assign(view._editor.builder, {capture: true, url: view._editor.captureUrl});
+  return view;
+}
+
+const manual = liveEditor();
+const discarded = [];
+manual._ws = async (type, data) => {
+  if (type === "source/prepare_sample") return {draft_id: "manual", nodes: []};
+  assert.equal(type, "source/draft/cancel");
+  discarded.push(data.draft_id);
+};
+await manual._prepareSample('{"temp":21}');
+assert.deepEqual(discarded, ["temporary"], "a manual example should retire its unused setup URL");
+assert.equal(manual._editor.draftId, "manual");
+assert.equal(manual._editor.captureUrl, null);
+await manual._back();
+assert.equal(manual._editor.step, "build");
+
+const racing = liveEditor();
+let resolveCheck, rejectSample;
+racing._ws = type => {
+  if (type === "source/capture/status") return new Promise(resolve => { resolveCheck = resolve; });
+  if (type === "source/prepare_sample") return new Promise((_, reject) => { rejectSample = reject; });
+  assert.fail(type);
+};
+const check = racing._pollCapture();
+const prepare = racing._prepareSample('{"temp":21}');
+resolveCheck({captured: true, nodes: []});
+await check;
+assert.equal(racing._editor.step, "capture", "a pending poll cannot displace a manual selection");
+rejectSample(new Error("Connection interrupted"));
+await prepare;
+assert.ok(racing._captureTimer, "a failed manual example must resume polling");
+racing._stopCapture();
+racing._ws = async () => ({captured: true, nodes: []});
+await racing._pollCapture();
+assert.equal(racing._editor.draftId, "temporary", "a successful capture should keep its own draft");
+
+const remap = new Panel();
+remap._render = () => {};
+remap._editor = remap._newEditor({
+  ...source, fields: [{path:"/door", name:"Door", platform:"binary_sensor", conversion:"on_off", preset:"door"}],
+}, "mappings");
+remap._editor.nodes = [{path:"/door", kind:"object"}];
+const whole = new Element();
+whole.closest = () => whole;
+whole.dataset = {action:"select-whole", path:"/door"};
+remap._editor.mappings.get("/door").name = "Entrance";
+assert.match(remap._mappingsStep(), /Use entire group as one sensor/);
+await remap._click({target: whole});
+assert.match(remap._mappingsStep(), /Remove whole group sensor/);
+const group = remap._editor.mappings.get("/door");
+assert.equal(group.name, "Entrance");
+assert.equal(group.store_in_attribute, true);
+assert.equal(group.conversion, "", "whole-group storage cannot use the previous scalar conversion");
+assert.equal(group.preset, "");
+const delayed = new Panel();
+delayed._hass = {};
+delayed._render = () => {};
+let rejectOld;
+delayed._ws = () => new Promise((_, reject) => { rejectOld = reject; });
+const background = delayed._load(true);
+delayed._ws = async () => ({sources: [source]});
+await delayed._refreshAfterWrite();
+rejectOld(new Error("obsolete failure"));
+await background;
+assert.equal(delayed._refreshError, "", "a superseded failure cannot disable fresh sender details");
+assert.ok(!delayed._retryAt);
+
+const detached = liveEditor();
+let finishOld;
+detached._ws = () => new Promise(resolve => { finishOld = resolve; });
+const previousCheck = detached._pollCapture();
+const restored = new Panel();
+restored._render = () => {};
+restored._editor = detached._editor;
+detached._editor = null;
+restored._editor.polling = null;
+let finishNew, checks = 0;
+restored._ws = () => {
+  checks++;
+  return new Promise(resolve => { finishNew = resolve; });
+};
+const resumedCheck = restored._pollCapture();
+finishOld({captured: true, nodes: []});
+await previousCheck;
+void restored._pollCapture();
+assert.equal(checks, 1, "an older panel cannot unlock the restored panel's active poll");
+finishNew({captured: true, nodes: []});
+await resumedCheck;
+assert.equal(restored._editor.step, "mappings");
+
+const failedRestart = liveEditor();
+failedRestart._editor.captureExpiresAt = new Date(Date.now() + 600000).toISOString();
+failedRestart._editor.builder.generatedJson = '{"temperature":17}';
+failedRestart._ws = async type => {
+  if (type === "source/capture/start") throw new Error("Offline");
+};
+await failedRestart._startCapture();
+assert.match(failedRestart._captureStep(), /Setup URL unavailable/);
+assert.doesNotMatch(failedRestart._captureStep(), /capture-check|No request received|Ready-to-use code/);
+assert.equal(failedRestart._editor.builder.generatedJson, null);
+assert.equal(failedRestart._draftStatus(), "", "a cancelled URL has no remaining lifetime");
+
+failedRestart._ws = async () => ({draft_id: "fresh", capture_url: "https://example.test/next"});
+await failedRestart._startCapture();
+failedRestart._stopCapture();
+assert.equal(failedRestart._editor.captureId, "fresh");
+assert.match(failedRestart._captureStep(), /capture-check/);
+
+const changed = new Panel();
+changed._editor = changed._newEditor({
+  ...source, fields: [{path:"/door", name:"Door", platform:"binary_sensor", conversion:"on_off"}],
+}, "mappings");
+changed._editor.nodes = [{path:"/door", kind:"string", validConversions:["on_off"]}];
+changed._editor.mappings.get("/door").conversion = "";
+assert.match(changed._mappingError(), /true or false/);
+changed._editor.nodes = [];
+assert.equal(changed._mappingError(), "", "settings edits still work without a sample");
+
+// A background refresh must invalidate old mapping results without losing input.
+const inspector = new Panel();
+inspector._hass = {};
+inspector._render = () => {};
+inspector._data = {sources:[source]};
+const proposed = '{"lesson":{"start":"09:00"}}';
+inspector._preview = {source, raw:proposed, outcomes:[{action:"update"}]};
+const revised = {...source, revision:"next", name:"Revised", partial:true, fields:[source.fields[1]]};
+inspector._ws = async () => ({sources:[revised]});
+await inspector._load(true);
+assert.equal(inspector._preview.raw, proposed);
+assert.doesNotMatch(inspector._previewModal(), /Would update|Paste a complete/);
+assert.match(inspector._previewModal(), /Revised/);
+assert.match(inspector._previewModal(), /Source changed/);
+inspector._ws = async () => ({outcomes:[{action:"update"}]});
+await inspector._previewSnapshot();
+inspector._ws = async () => ({sources:[{...revised, last_received:"new receipt"}]});
+await inspector._load(true);
+assert.match(inspector._previewModal(), /Earlier results/);
+inspector._ws = async () => { throw Error("offline"); };
+await inspector._load(true);
+assert.match(inspector._previewModal(), /Source refresh failed/);
+assert.doesNotMatch(inspector._previewModal(), /Expected changes/);
+let resolvePreview;
+inspector._ws = (type, options) => {
+  assert.equal(options.revision, "next");
+  return new Promise(resolve => { resolvePreview = resolve; });
+};
+const pendingPreview = inspector._previewSnapshot();
+inspector._ws = async () => ({sources:[]});
+await inspector._load(true);
+resolvePreview({outcomes:[{action:"update"}]});
+await pendingPreview;
+assert.match(inspector._previewModal(), /Source removed/);
+assert.doesNotMatch(inspector._previewModal(), /Would update/);
+assert.equal(inspector._preview.raw, proposed);
+
+const reader = new Panel();
+reader._hass = {};
+reader._render = () => {};
+const details = {...source.fields[0], attribute_backed:true, available:true, changed_at:"first"};
+const original = {...source, fields:[details]};
+reader._data = {sources:[original]};
+reader._ws = async () => ({available:true, value:{note:"old reading"}});
+await reader._viewValue(original, details.path);
+assert.match(reader._viewModal(), /old reading/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, changed_at:"next"}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /Refresh value/);
+assert.doesNotMatch(reader._viewModal(), /old reading/);
+// A read can be newer than the last card refresh. Do not mark the same
+// reading obsolete when the card catches up.
+reader._ws = async () => ({available:true, value:"latest", changed_at:"third"});
+await reader._viewValue(reader._source(source.source_id), details.path);
+assert.match(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, changed_at:"third"}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[{...original, fields:[{...details, available:false}]}]});
+await reader._load(true);
+assert.match(reader._viewModal(), /currently unavailable/);
+assert.doesNotMatch(reader._viewModal(), /latest/);
+reader._ws = async () => ({sources:[]});
+await reader._load(true);
+assert.match(reader._viewModal(), /Source removed/);
+assert.doesNotMatch(reader._viewModal(), /old reading/);
+
 console.log("HTTP Data Bridge panel helper tests passed");

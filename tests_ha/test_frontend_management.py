@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from http import HTTPStatus
+from inspect import unwrap
 import json
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
@@ -1012,3 +1013,105 @@ async def test_out_of_range_timeout_cannot_break_saved_entry(hass, entry_factory
         response = await _ws_call(ws, _save_message(source, stale_after=value))
         assert response["error"]["code"] == "invalid_input"
         assert (await _snapshot(ws))["revision"] == source["revision"]
+
+
+async def test_mixed_legacy_array_example_matches_every_mapping(
+    hass, hass_ws_client, hass_client, entry_factory,
+):
+    """Rediscover a second list item while the first is absent from the sample."""
+    entry = entry_factory(local_only=True, fields=[_mapping("/0/online", "Online", PLATFORM_BINARY_SENSOR)])
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    before = await _snapshot(ws)
+    saved = await _ws_call(ws, _save_message(
+        before, replace_mappings=True, draft_id=await _paste(ws, '[{},{"temp":23}]'),
+        fields=[_mapping("/1/temp", "Temperature", unit="°C")],
+    ))
+    assert saved["success"], saved
+    await hass.async_block_till_done()
+    example = (await _snapshot(ws))["example"]
+    client = await hass_client()
+    response = await client.post(urlsplit(before["webhook_url"]).path, json=example["body"])
+    assert (await response.json())["matched"] == 2
+    assert example["body"] == [{"online": True}, {"temp": 21.5}]
+
+
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [("registration", ValueError), ("cancel", asyncio.CancelledError), ("reply", ConnectionResetError)],
+)
+async def test_interrupted_capture_start_releases_draft(
+    hass, entry_factory, hass_ws_client, stage, error,
+):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    before = await _webhook_ids(ws)
+    connection = Mock()
+    connection.send_result.side_effect = ConnectionResetError()
+    resolve = AsyncMock(return_value=("https://hooks.example/capture", "https://hooks.example/capture", True))
+    if stage == "cancel":
+        resolve.side_effect = asyncio.CancelledError()
+    webhook_id = "new-capture"
+    if stage == "registration":
+        webhook_id = entry.subentries["test-source-subentry"].data[CONF_WEBHOOK_ID]
+    with (
+        patch.object(management.webhook, "async_generate_id", return_value=webhook_id),
+        patch.object(management, "async_resolve_webhook_url", resolve),
+        patch.object(management, "async_cleanup_cloudhook") as cleanup,
+    ):
+        try:
+            with pytest.raises(error):
+                await unwrap(management.websocket_capture_start)(
+                    hass, connection, {"id": 9, "local_only": False}
+                )
+            assert not management._drafts(hass)
+            assert await _webhook_ids(ws) == before
+            if stage == "reply":
+                cleanup.assert_awaited_once_with(hass, webhook_id)
+        finally:
+            await management.async_cleanup_management_drafts(hass)
+
+
+async def test_panel_disabled_creation_waits_for_enable(hass, entry_factory, hass_ws_client):
+    entry = entry_factory(local_only=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    ws = await hass_ws_client(hass)
+    cloud = Mock()
+    cloud.async_get_or_create_cloudhook = AsyncMock(return_value="https://hooks.example/enabled")
+    hass.config.components.add("cloud")
+    with patch.object(webhooks, "_get_cloud_component", return_value=cloud):
+        saved = await _ws_call(ws, _save_message(
+            draft_id=await _paste(ws, '{"x":1}'), replace_mappings=True,
+            fields=[_mapping("/x", "X")], enabled=False, local_only=False,
+        ))
+        assert saved["success"], saved
+        await hass.async_block_till_done()
+        cloud.async_get_or_create_cloudhook.assert_not_awaited()
+        source = await _snapshot(ws, saved["result"]["source_id"])
+        assert (await _ws_call(ws, _save_message(source, enabled=True)))["success"]
+        await hass.async_block_till_done()
+        cloud.async_get_or_create_cloudhook.assert_awaited_once()
+
+
+async def test_failed_sample_reply_discards_private_draft(hass):
+    connection = Mock()
+    connection.send_result.side_effect = ConnectionResetError()
+    try:
+        with pytest.raises(ConnectionResetError):
+            await unwrap(management.websocket_prepare_sample)(
+                hass, connection, {"id": 8, "sample_payload": '{"private":"sample"}'}
+            )
+        assert not management._drafts(hass)
+    finally:
+        await management.async_cleanup_management_drafts(hass)
+
+
+async def test_unencodable_paste_returns_validation_error(hass):
+    connection = Mock()
+    await unwrap(management.websocket_prepare_sample)(
+        hass, connection, {"id": 7, "sample_payload": '"\ud83d"'}
+    )
+    connection.send_error.assert_called_once_with(7, "invalid_json", "Enter valid JSON")
+    assert not management._drafts(hass)
