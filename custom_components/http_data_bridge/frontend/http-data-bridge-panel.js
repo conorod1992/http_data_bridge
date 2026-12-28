@@ -113,8 +113,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._loading = true;
     if (!silent) this._render();
     try {
-      await this._fetchSources();
-      this._retryAt = this._retryDelay = 0;
+      if (!await this._fetchSources()) return;
       if (suspended && !this._editor && this.isConnected && this._data) {
         const { editor, user, entry, timer } = suspended;
         clearTimeout(timer);
@@ -137,10 +136,18 @@ class HttpDataBridgePanel extends HTMLElement {
 
   async _fetchSources() {
     const request = ++this._requestNumber;
-    const data = await this._ws("sources");
-    if (request !== this._requestNumber) return;
+    let data;
+    try {
+      data = await this._ws("sources");
+    } catch (error) {
+      if (request !== this._requestNumber) return false;
+      throw error;
+    }
+    if (request !== this._requestNumber) return false;
     this._data = data;
+    this._retryAt = this._retryDelay = 0;
     this._refreshError = "";
+    return true;
   }
 
   _source(id) {
@@ -581,8 +588,8 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "builder-mode" && builder) {
-      changeBuilderMode(builder, button.dataset.mode);
       this._invalidateBuilder(builder);
+      changeBuilderMode(builder, button.dataset.mode);
       this._render();
       return;
     }
@@ -749,21 +756,28 @@ class HttpDataBridgePanel extends HTMLElement {
     const id = editor.captureId;
     editor.captureId = null;
     editor.captureUrl = null;
+    editor.captureExpiresAt = null;
+    editor.polling = null;
     editor.builder.url = "";
     editor.builder.capture = false;
+    this._invalidateBuilder(editor.builder);
+    this._feedback.delete("capture-check");
+    this._feedback.delete("capture-copy");
     await this._cancelDraft(id);
   }
 
   async _pollCapture(manual = false) {
     const editor = this._editor;
     const draftId = editor?.captureId;
-    if (editor?.step !== "capture" || !draftId || editor.polling === draftId || this._busy) return;
-    editor.polling = draftId;
+    if (editor?.step !== "capture" || !draftId || editor.polling || this._busy) return;
+    // A replacement panel can resume the same draft before this request settles.
+    const poll = Symbol();
+    editor.polling = poll;
     this._stopCapture();
     if (manual) this._flash("capture-check", "Checking…", 5000);
     try {
       const result = await this._ws("source/capture/status", { draft_id: draftId });
-      if (this._editor !== editor || editor.captureId !== draftId || this._busy) return;
+      if (this._editor !== editor || editor.polling !== poll || editor.captureId !== draftId || this._busy) return;
       editor.retryDelay = 1800;
       if (result.captured) {
         this._feedback.delete("capture-check");
@@ -781,15 +795,17 @@ class HttpDataBridgePanel extends HTMLElement {
         if (status) this._replaceRegion(status, this._captureStatus());
       }
     } catch (error) {
-      if (this._editor !== editor || editor.captureId !== draftId || this._busy) return;
+      if (this._editor !== editor || editor.polling !== poll || editor.captureId !== draftId || this._busy) return;
       this._feedback.delete("capture-check");
       editor.captureExpired = error?.code === "not_found";
       editor.retryDelay = Math.min(15000, editor.retryDelay * 2);
       this._error = editor.captureExpired ? this._err(error) : `Connection interrupted. Retrying automatically. ${this._err(error)}`;
       this._render();
     } finally {
-      if (editor.polling === draftId) editor.polling = null;
-      if (this._editor === editor && editor.captureId === draftId && !editor.captureExpired) this._startCapturePoll();
+      if (editor.polling === poll) {
+        editor.polling = null;
+        if (this._editor === editor && editor.captureId === draftId && !editor.captureExpired) this._startCapturePoll();
+      }
     }
   }
 
@@ -807,7 +823,11 @@ class HttpDataBridgePanel extends HTMLElement {
       }
       const node = this._nodeMap().get(mapping.path);
       const old = savedMappings(this._editor).get(mapping.path);
-      if (!old || typeChanged(mapping, old)) {
+      // Match save validation while allowing retained fields in partial samples.
+      const unitChanged = mapping.unit !== old?.unit || mapping.preset !== old?.preset;
+      const validateFormat = node && (mapping.conversion !== old?.conversion ||
+        (unitChanged && (mapping.unit || mapping.preset === "timestamp")));
+      if (!old || typeChanged(mapping, old) || validateFormat) {
         const problem = exampleProblem({ ...mapping, exampleKind: null }, node);
         if (problem) return `${mapping.name} · ${problem}`;
       }
@@ -1076,7 +1096,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const editor = this._editor;
     const capture = editor.step === "capture";
     const remaining = draftTimeLeft(capture ? editor.captureExpiresAt : editor.expiresAt);
-    if (capture) return remaining ? `<small>Setup URL expires in ${Math.ceil(remaining / 60)} min</small>` : "";
+    if (capture) return remaining && !editor.captureExpired ? `<small>Setup URL expires in ${Math.ceil(remaining / 60)} min</small>` : "";
     if (!editor.draftId || !["mappings", "review", "entities"].includes(editor.step)) return "";
     const expired = editor.expired || remaining === 0;
     return `<div class="draft-status">
@@ -1386,6 +1406,12 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _captureStep() {
+    if (!this._editor.captureId) {
+      return `<div class="form">
+        <p role="status">Setup URL unavailable. Start a new URL before sending another example.</p>
+        <button data-action="capture-retry">Start a new setup URL</button>
+      </div>`;
+    }
     const builder = this._editor.builder;
     const copyLabel = this._feedbackText("capture-copy", "Copy URL");
     const checkLabel = this._feedbackText("capture-check", "Check now");

@@ -55,6 +55,11 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[data-builder-field="type"]').select_option("number")
     await page.locator('[data-builder-field="value"]').fill("17")
     await page.locator('[data-mode="json"]').click()
+    await page.locator('[data-mode="fields"]').click()
+    await page.locator('[data-builder-field="value"]').fill("")
+    await page.locator('[data-mode="json"]').click()
+    assert await page.locator("[data-builder-json]").input_value() == ""
+    assert "valid JSON number" in await page.locator("[data-builder-error]").inner_text()
     raw = '{"speed":22,"unit":"C","nested":[9007199254740993]}'
     await page.locator("[data-builder-json]").fill(raw)
     await page.locator('[data-mode="fields"]').click()

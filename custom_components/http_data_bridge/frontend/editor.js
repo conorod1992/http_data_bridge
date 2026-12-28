@@ -74,7 +74,10 @@ export function newEditor(source, step, builder) {
 export function changeBuilderMode(builder, mode) {
   if (mode === "json" && builder.mode !== "json" && !builder.manualJson) {
     const parsed = builderPayload(builder);
-    if (!parsed.error) builder.json = parsed.json;
+    builder.json = parsed.json ?? "";
+    if (parsed.error && builder.rows.some(row => row.name || row.value)) {
+      builder.generationError = `${parsed.error} Fix the simple values or enter JSON here.`;
+    }
   }
   builder.mode = mode === "json" ? "json" : "fields";
 }
@@ -155,7 +158,12 @@ export function exampleWarning(mapping, node) {
 export function exampleProblem(mapping, node) {
   if (!node) return "Missing from this example";
   if (node.kind === "null") return "";
+  if (mapping.preset === "timestamp" && !node.timestamp) return "Incompatible example. Send an ISO 8601 timestamp with a time zone.";
+  if (mapping.preset === "energy_increasing" && !node.truncated && Number(node.preview) < 0) {
+    return "Incompatible example. An increasing energy meter needs a non-negative reading.";
+  }
   if (mapping.conversion && node.validConversions?.includes(mapping.conversion)) return "";
+  if (mapping.conversion === "number" && !node.is_number) return "Incompatible example. Send a number or a numeric string.";
   if (mapping.platform === "binary_sensor" && !node.is_boolean) return "Incompatible example. This entity needs true or false.";
   if (node.requires_attribute && !mapping.store_in_attribute) return "Incompatible example. This value needs attribute storage.";
   if (mapping.unit && !node.is_number) return "Incompatible example. A sensor with a unit needs a number.";

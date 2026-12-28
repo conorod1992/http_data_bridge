@@ -25,6 +25,23 @@ for (const json of ['{"temp":22,"unit":"C"}', '{"id":9007199254740993,"raw":[tru
   changeBuilderMode(builder, "json");
   assert.equal(builder.json, json);
 }
+builder.manualJson = false;
+changeBuilderMode(builder, "fields");
+changeBuilderMode(builder, "json");
+changeBuilderMode(builder, "fields");
+builder.rows[0].value = "";
+changeBuilderMode(builder, "json");
+assert.equal(builder.json, "", "an invalid edit must not revive an earlier payload");
+assert.match(builder.generationError, /valid JSON number/);
+
+const textNode = {kind:"string", preview:"yesterday"};
+assert.match(exampleProblem({preset:"timestamp"}, textNode), /timestamp/);
+assert.match(exampleProblem({conversion:"number"}, textNode), /number/);
+assert.equal(exampleProblem({conversion:"number"}, {kind:"number", is_number:true}), "");
+assert.equal(exampleProblem({preset:"timestamp"}, {kind:"null"}), "");
+assert.match(exampleProblem({preset:"energy_increasing", conversion:"number"},
+  {kind:"string", preview:"-2", validConversions:["number"]}), /non-negative/);
+
 const nodes = [{ path: "", kind: "object" }];
 for (let index = 0; index < 4000; index++) nodes.push({ path: `/key_${index}`, kind: "number" });
 const editor = newEditor({ source_id: "one", fields: [{ path: "/old", name: "Old" }] }, "entities", builder);

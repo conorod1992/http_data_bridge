@@ -506,4 +506,68 @@ assert.equal(group.name, "Entrance");
 assert.equal(group.store_in_attribute, true);
 assert.equal(group.conversion, "", "whole-group storage cannot use the previous scalar conversion");
 assert.equal(group.preset, "");
+const delayed = new Panel();
+delayed._hass = {};
+delayed._render = () => {};
+let rejectOld;
+delayed._ws = () => new Promise((_, reject) => { rejectOld = reject; });
+const background = delayed._load(true);
+delayed._ws = async () => ({sources: [source]});
+await delayed._refreshAfterWrite();
+rejectOld(new Error("obsolete failure"));
+await background;
+assert.equal(delayed._refreshError, "", "a superseded failure cannot disable fresh sender details");
+assert.ok(!delayed._retryAt);
+
+const detached = liveEditor();
+let finishOld;
+detached._ws = () => new Promise(resolve => { finishOld = resolve; });
+const previousCheck = detached._pollCapture();
+const restored = new Panel();
+restored._render = () => {};
+restored._editor = detached._editor;
+detached._editor = null;
+restored._editor.polling = null;
+let finishNew, checks = 0;
+restored._ws = () => {
+  checks++;
+  return new Promise(resolve => { finishNew = resolve; });
+};
+const resumedCheck = restored._pollCapture();
+finishOld({captured: true, nodes: []});
+await previousCheck;
+void restored._pollCapture();
+assert.equal(checks, 1, "an older panel cannot unlock the restored panel's active poll");
+finishNew({captured: true, nodes: []});
+await resumedCheck;
+assert.equal(restored._editor.step, "mappings");
+
+const failedRestart = liveEditor();
+failedRestart._editor.captureExpiresAt = new Date(Date.now() + 600000).toISOString();
+failedRestart._editor.builder.generatedJson = '{"temperature":17}';
+failedRestart._ws = async type => {
+  if (type === "source/capture/start") throw new Error("Offline");
+};
+await failedRestart._startCapture();
+assert.match(failedRestart._captureStep(), /Setup URL unavailable/);
+assert.doesNotMatch(failedRestart._captureStep(), /capture-check|No request received|Ready-to-use code/);
+assert.equal(failedRestart._editor.builder.generatedJson, null);
+assert.equal(failedRestart._draftStatus(), "", "a cancelled URL has no remaining lifetime");
+
+failedRestart._ws = async () => ({draft_id: "fresh", capture_url: "https://example.test/next"});
+await failedRestart._startCapture();
+failedRestart._stopCapture();
+assert.equal(failedRestart._editor.captureId, "fresh");
+assert.match(failedRestart._captureStep(), /capture-check/);
+
+const changed = new Panel();
+changed._editor = changed._newEditor({
+  ...source, fields: [{path:"/door", name:"Door", platform:"binary_sensor", conversion:"on_off"}],
+}, "mappings");
+changed._editor.nodes = [{path:"/door", kind:"string", validConversions:["on_off"]}];
+changed._editor.mappings.get("/door").conversion = "";
+assert.match(changed._mappingError(), /true or false/);
+changed._editor.nodes = [];
+assert.equal(changed._mappingError(), "", "settings edits still work without a sample");
+
 console.log("HTTP Data Bridge panel helper tests passed");
