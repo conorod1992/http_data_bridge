@@ -5,6 +5,9 @@
     "cloud",
     "frontend"
   ],
+  "categories": [
+    "diy_makers.web_data_connectors"
+  ],
   "codeowners": [
     "@conorod1992"
   ],
