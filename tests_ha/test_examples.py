@@ -6,6 +6,7 @@ from custom_components.http_data_bridge.const import (
     FIELD_PATH,
     FIELD_PLATFORM,
     FIELD_STORE_IN_ATTRIBUTE,
+    FIELD_UNIT,
     PLATFORM_BINARY_SENSOR,
     PLATFORM_SENSOR,
 )
@@ -83,3 +84,45 @@ def test_explicit_whole_message_preserves_sample_and_exact_numbers() -> None:
     whole = {FIELD_PATH: "", FIELD_PLATFORM: PLATFORM_SENSOR, FIELD_STORE_IN_ATTRIBUTE: True}
     child = {FIELD_PATH: "/group/1", FIELD_PLATFORM: PLATFORM_SENSOR}
     assert mapped_sample_json(sample, [child, whole]) == '{"id":9007199254740993,"group":[-0,1.2300000000000000001]}'
+
+
+def test_legacy_children_respect_known_arrays_and_numeric_object_keys():
+    """Only canonical indexes can extend an array established by another mapping."""
+    fields = [
+        {FIELD_PATH: "/rooms/0/0", FIELD_PLATFORM: PLATFORM_BINARY_SENSOR},
+        {FIELD_PATH: "/rooms/1/temp", FIELD_UNIT: "°C"},
+        {FIELD_PATH: "/rooms", FIELD_STORE_IN_ATTRIBUTE: True},
+        {FIELD_PATH: "/rooms/01/temp"},
+        {FIELD_PATH: "/rooms/99999999999/temp"},
+    ]
+    shapes = {"/rooms/1/temp": ["object", "array", "object", "number"]}
+    result = sender_example(fields, shapes)
+    assert result["body"] == {"rooms": [{"0": True}, {"temp": 21.5}]}
+    assert result["inferred"] and result["illustrative"] and result["omitted"]
+    assert result["conflicts"] == ["/rooms/01/temp"]
+
+
+def test_legacy_scalar_and_descendant_cannot_both_match():
+    fields = [{FIELD_PATH: "/vehicle"}, {FIELD_PATH: "/vehicle/status"}]
+    result = sender_example(fields, {})
+    assert result["body"] == {"vehicle": "example"}
+    assert result["conflicts"] == ["/vehicle/status"]
+
+
+def test_private_sample_size_counts_utf8_bytes():
+    """Keep Unicode when it fits, but still enforce the wire limit after padding."""
+    field = {FIELD_PATH: "/部屋", FIELD_PLATFORM: PLATFORM_SENSOR, FIELD_STORE_IN_ATTRIBUTE: True}
+    value = "室" * 50000
+    result = mapped_sample_json({"部屋": value, "extra": False}, [field])
+    assert result is not None
+    assert parse_json(result) == {"部屋": value}
+    sparse = {**field, FIELD_PATH: "/2000"}
+    assert mapped_sample_json([0] * 2000 + ["室" * 85500], [sparse]) is None
+
+
+def test_sparse_omission_preserves_known_list_structure():
+    fields = [{FIELD_PATH: "/rooms/0/name"}, {FIELD_PATH: "/rooms/50/name"}]
+    shapes = {"/rooms/50/name": ["object", "array", "object", "string"]}
+    result = sender_example(fields, shapes)
+    assert result["omitted"]
+    assert result["body"] == {"rooms": [{"name": "example"}]}

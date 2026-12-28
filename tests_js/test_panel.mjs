@@ -331,6 +331,30 @@ assert.equal(exampleEditor.generatedJson, null);
 assert.match(exampleEditor.generationError, /supported range/);
 assert.ok(exact._builderCode(exampleEditor, "WEBHOOK_URL", exact._sender.syntheticJson).code);
 
+// Swapping back to the generated example must not discard the private draft
+// when another administrator changes the mappings for a second time.
+const swapping = new Panel();
+swapping._render = () => {};
+swapping._updateSenderCode = () => {};
+swapping._openSender(exactSource, {sample_json: payload});
+swapping._data = {sources: [{...exactSource, revision:"second"}]};
+const senderAction = async action => {
+  const target = new Element();
+  target.closest = () => target;
+  target.dataset = {action};
+  await swapping._click({target});
+};
+await senderAction("sender-review");
+await senderAction("sender-restore");
+assert.equal(swapping._sender.builder.json, payload);
+const restoredDescription = swapping._senderModal();
+await senderAction("sender-restore");
+swapping._data.sources[0].revision = "third";
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, payload);
+assert.doesNotMatch(restoredDescription, /This example uses synthetic values/);
+assert.match(restoredDescription, /private values/);
+
 const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
 exactRows.rows = [{ name: "id", type: "number", value: "9007199254740993" }];
 assert.ok(exact._generateBuilder(exactRows));

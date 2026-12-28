@@ -451,10 +451,10 @@ class HttpDataBridgePanel extends HTMLElement {
     if (action === "sender-review") {
       const current = this._source(this._sender.sourceId);
       if (!current || this._refreshError) return;
-      const { builder, previousJson, realValues } = this._sender;
+      const { builder, previousJson, syntheticJson } = this._sender;
       this._openSender(current);
       this._sender.builder.tab = builder.tab;
-      this._sender.previousJson = builder.manualJson || realValues ? builder.json : previousJson;
+      this._sender.previousJson = builder.json === syntheticJson ? previousJson : builder.json;
       this._previousSenderTab = null;
       this._render();
       return;
@@ -1629,7 +1629,7 @@ class HttpDataBridgePanel extends HTMLElement {
     builder.generatedJson = builder.json;
     this._sender = {
       sourceId: source.source_id, name: source.name, revision: source.revision, example,
-      saved: !!saved.created, realValues, syntheticJson, sampleWarning: saved.sample_warning, builder,
+      saved: !!saved.created, syntheticJson, sampleWarning: saved.sample_warning, builder,
     };
   }
 
@@ -1660,11 +1660,20 @@ class HttpDataBridgePanel extends HTMLElement {
     return source.cloud_fallback ? '<div class="notice">Cloud is unavailable. Check that the sender can reach the displayed Home Assistant URL.</div>' : "";
   }
 
+  _senderDescription() {
+    return this._sender.builder.json === this._sender.syntheticJson
+      ? "This example uses synthetic values based on your mappings. Edit the JSON to try other values."
+      : "This preview uses your working JSON and may contain private values. Use Copy shareable code to share a synthetic example.";
+  }
+
   _updateSenderCode() {
     if (!this._sender) return;
     const builder = this._sender.builder;
     const preview = this.shadowRoot.querySelector("[data-sender-code]");
     if (!preview) return;
+    const description = this.shadowRoot.querySelector("[data-sender-description]");
+    const text = this._senderDescription();
+    if (description.textContent !== text) description.textContent = text;
     const code = this._builderCode(builder, "WEBHOOK_URL");
     if (preview.textContent !== code.code) preview.textContent = code.code;
     preview.parentElement.hidden = !builder.generatedJson;
@@ -1680,7 +1689,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _senderModal() {
     if (!this._sender) return "";
-    const { builder, example, realValues, name, saved, sampleWarning } = this._sender;
+    const { builder, example, name, saved, sampleWarning } = this._sender;
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Connect your sender</h2><small>${escapeHtml(name)}${saved ? " · Source saved" : ""}</small></div><button data-action="sender-close">Close</button></div>
       <div class="modal-body">
@@ -1694,7 +1703,7 @@ class HttpDataBridgePanel extends HTMLElement {
           <div data-sender-observation role="status"></div>
           <section class="sender-example">
             <h3>Sender code</h3>
-            <p class="lead">${realValues ? "This example uses the setup values you chose to include." : "This example uses synthetic values based on your mappings."} Edit the JSON if your sender needs different values.</p>
+            <p class="lead" data-sender-description>${this._senderDescription()}</p>
             ${sampleWarning ? `<p class="problem">${escapeHtml(sampleWarning)}</p>` : ""}
             ${example.inferred ? '<p class="problem">Some shapes or types in the synthetic example were inferred. Check numeric keys, arrays, and value types against your sender.</p>' : ""}
             ${example.illustrative ? '<p class="problem">Whole-group examples are illustrative. Fill in any other fields your app sends.</p>' : ""}

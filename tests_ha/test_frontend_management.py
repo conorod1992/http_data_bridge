@@ -1012,3 +1012,25 @@ async def test_out_of_range_timeout_cannot_break_saved_entry(hass, entry_factory
         response = await _ws_call(ws, _save_message(source, stale_after=value))
         assert response["error"]["code"] == "invalid_input"
         assert (await _snapshot(ws))["revision"] == source["revision"]
+
+
+async def test_mixed_legacy_array_example_matches_every_mapping(
+    hass, hass_ws_client, hass_client, entry_factory,
+):
+    """Rediscover a second list item while the first is absent from the sample."""
+    entry = entry_factory(local_only=True, fields=[_mapping("/0/online", "Online", PLATFORM_BINARY_SENSOR)])
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    before = await _snapshot(ws)
+    saved = await _ws_call(ws, _save_message(
+        before, replace_mappings=True, draft_id=await _paste(ws, '[{},{"temp":23}]'),
+        fields=[_mapping("/1/temp", "Temperature", unit="°C")],
+    ))
+    assert saved["success"], saved
+    await hass.async_block_till_done()
+    example = (await _snapshot(ws))["example"]
+    client = await hass_client()
+    response = await client.post(urlsplit(before["webhook_url"]).path, json=example["body"])
+    assert (await response.json())["matched"] == 2
+    assert example["body"] == [{"online": True}, {"temp": 21.5}]

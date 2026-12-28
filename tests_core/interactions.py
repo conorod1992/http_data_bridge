@@ -223,6 +223,8 @@ async def check_sender(page, item, call):
     await page.locator("[data-sender-edit] summary").click()
     raw = '{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
+    description = page.locator("[data-sender-description]")
+    assert "private values" in await description.inner_text()
     await page.wait_for_function("!panel._loading && !panel._busy")
     await page.evaluate("""async () => {
       const ws = panel._ws.bind(panel);
@@ -252,9 +254,11 @@ async def check_sender(page, item, call):
     await page.locator('[data-action="sender-review"]').click()
     await page.locator(".modal-head").filter(has_text="Office renamed").wait_for()
     assert "live" not in await page.locator("[data-builder-json]").input_value()
+    assert "synthetic values" in await description.inner_text()
     await page.get_by_text("Previous working JSON").click()
     await page.locator('[data-action="sender-restore"]').click()
     assert await page.locator("[data-builder-json]").input_value() == raw
+    assert "private values" in await description.inner_text()
     await page.locator('[data-action="sender-close"]').click()
 
 
