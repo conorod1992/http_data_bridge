@@ -1,5 +1,5 @@
 // Stateless HTML for mapping, discovery and review. User data is escaped here.
-import { exampleWarning, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
+import { exampleWarning, normalizedMapping, savedMappings, technicalType, typeChanged, visibleMappings } from "./editor.js";
 import { parentPath, searchNodes, treeIndex, visibleGroup } from "./mapping-tree.js";
 
 export function escapeHtml(value) {
@@ -334,7 +334,8 @@ export class MappingView {
     const saved = savedMappings(editor);
     const rows = [...new Set([...saved.keys(), ...editor.mappings.keys()])].map((path) => {
       const before = saved.get(path);
-      const after = editor.mappings.get(path);
+      const pending = editor.mappings.get(path);
+      const after = pending && normalizedMapping(pending);
       const field = after || before;
       const changedType = before && after && typeChanged(after, before);
       const details = [];

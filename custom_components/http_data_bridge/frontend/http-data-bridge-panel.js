@@ -1,4 +1,4 @@
-import { acceptSample, backStep, changeBuilderMode, draftDeadline, draftTimeLeft, exampleProblem, newBuilder, newEditor, savedMappings, typeChanged } from "./editor.js";
+import { acceptSample, backStep, changeBuilderMode, draftDeadline, draftTimeLeft, exampleProblem, newBuilder, newEditor, normalizedMapping, savedMappings, typeChanged } from "./editor.js";
 import { builderPayload, senderCode } from "./senders.js";
 import { controlPath, escapeHtml, escapePath, MappingView } from "./mapping-view.js";
 import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
@@ -986,16 +986,16 @@ class HttpDataBridgePanel extends HTMLElement {
     const editor = this._editor;
     if (editor.expired) return { message: "The example expired. Replace the sample to keep your selections and continue." };
     if (editor.mode === "add" && !editor.mappings.size) return { message: "Choose at least one value to add to Home Assistant." };
-    for (const mapping of editor.mappings.values()) {
-      const { path } = mapping;
-      if (!mapping.name.trim()) return { path, field: "name", message: `Enter an entity name for ${path || "the entire request"}.` };
+    for (const pending of editor.mappings.values()) {
+      const mapping = normalizedMapping(pending);
+      const { path, unit } = mapping;
+      if (!mapping.name) return { path, field: "name", message: `Enter an entity name for ${path || "the entire request"}.` };
       if (mapping.platform === "sensor" && mapping.preset && mapping.preset !== "timestamp" && !this._data?.presets?.[mapping.preset]?.units.includes(mapping.unit)) {
         return { path, field: "unit", message: `Choose an appropriate unit for ${mapping.name}.` };
       }
       const node = this._nodeMap().get(mapping.path);
       const old = savedMappings(this._editor).get(mapping.path);
       // Match save validation while allowing retained fields in partial samples.
-      const unit = mapping.unit.trim();
       const unitChanged = unit !== old?.unit || mapping.preset !== old?.preset;
       if (old && !node && unit && !old.unit && old.exampleKind !== "number" && mapping.conversion !== "number") {
         return { path, field: "unit", message: `${mapping.name} needs a number for this unit. Choose Numeric text or provide a numeric example.` };
@@ -1003,7 +1003,7 @@ class HttpDataBridgePanel extends HTMLElement {
       const validateFormat = node && (mapping.conversion !== old?.conversion ||
         (unitChanged && (unit || mapping.preset === "timestamp")));
       if (!old || typeChanged(mapping, old) || validateFormat) {
-        const problem = exampleProblem({ ...mapping, unit, exampleKind: null }, node);
+        const problem = exampleProblem({ ...mapping, exampleKind: null }, node);
         if (problem) {
           const field = mapping.preset === "energy_increasing" || mapping.preset === "timestamp" ? "preset" : undefined;
           return { path, field, message: `${mapping.name} · ${problem}` };
@@ -1082,15 +1082,15 @@ class HttpDataBridgePanel extends HTMLElement {
         replace_mappings: useDraft,
         fields: settingsOnly
           ? []
-          : [...editor.mappings.values()].map((mapping) => ({
+          : Array.from(editor.mappings.values(), normalizedMapping).map((mapping) => ({
               path: mapping.path,
-              name: mapping.name.trim(),
+              name: mapping.name,
               platform: mapping.platform,
               ...(mapping.store_in_attribute ? { store_in_attribute: true } : {}),
               ...(mapping.conversion ? {conversion:mapping.conversion} : {}),
               ...(mapping.preset ? { preset: mapping.preset } : {}),
-              ...(!mapping.store_in_attribute && mapping.unit.trim()
-                ? { unit: mapping.unit.trim() }
+              ...(!mapping.store_in_attribute && mapping.unit
+                ? { unit: mapping.unit }
                 : {}),
             })),
         remove_paths: settingsOnly ? [] : editor.existing.filter((field) => !editor.mappings.has(field.path)).map((field) => field.path),
@@ -1216,9 +1216,12 @@ class HttpDataBridgePanel extends HTMLElement {
     }
   }
 
-  _sameMapping(a, b) {
-    if (!a || !b) return a === b;
-    return (a.conversion || "") === (b.conversion || "") && a.name === b.name && a.unit === b.unit && (a.preset || "") === (b.preset || "") && !typeChanged(a, b);
+  _sameMapping(left, right) {
+    if (!left || !right) return left === right;
+    const a = normalizedMapping(left);
+    const b = normalizedMapping(right);
+    return a.name === b.name && a.unit === b.unit && !typeChanged(a, b)
+      && (a.conversion || "") === (b.conversion || "") && (a.preset || "") === (b.preset || "");
   }
 
   _restorePendingEdits(editor, source) {

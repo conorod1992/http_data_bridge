@@ -241,6 +241,33 @@ assert.match(edits._reviewStep(), /Incompatible example/);
 edits._editor.mappings.delete("/online");
 assert.match(edits._reviewStep(), /Remove<\/b>/);
 
+// Review and conflict detection should describe what is actually saved.
+{
+  const review = new Panel();
+  const field = { path: "/room", name: "Room temperature", platform: "sensor", unit: "°C" };
+  const editor = review._editor = review._newEditor({ ...source, fields: [field] }, "review");
+  const pending = editor.mappings.get(field.path);
+  pending.unit = " °C ";
+  pending.name = " Room temperature ";
+  assert.doesNotMatch(review._reviewStep(), /Unit from|Name from|will be unavailable/);
+  assert.match(review._reviewStep(), /<b>Keep<\/b>/);
+  assert.equal(review._hasEdits(editor), false);
+  assert.equal(pending.unit, " °C ", "review must not rewrite the editable draft");
+  pending.unit = " °F ";
+  assert.equal(review._hasEdits(editor), true);
+  assert.match(review._reviewStep(), /Unit from °C to °F\. This reading will be unavailable/);
+  pending.unit = "   ";
+  assert.match(review._reviewStep(), /Unit from °C to none\./);
+  let submitted;
+  review._ws = async (type, data) => {
+    if (type === "sources") return { sources: [] };
+    submitted = data.fields;
+    return { source_id: source.source_id };
+  };
+  await review._save();
+  assert.deepEqual(submitted, [{ path: "/room", name: "Room temperature", platform: "sensor" }]);
+}
+
 const generated = {
   ...source, enabled: true, endpoint_ready: true,
   example: { body: { lesson: { start: "example" } } },

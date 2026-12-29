@@ -141,6 +141,10 @@ export function draftTimeLeft(expiresAt, now) {
   return Math.max(0, Math.ceil(ms / 1000));
 }
 
+// Compare and review the same text that Save sends, without changing the draft.
+export function normalizedMapping(field) {
+  return { ...field, name: field.name.trim(), unit: (field.unit || "").trim() };
+}
 
 export function typeChanged(mapping, old) {
   return mapping.platform !== old.platform || mapping.store_in_attribute !== old.store_in_attribute;
