@@ -147,6 +147,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             assert "Would update" in await feedback.inner_text()
             await screenshot("preview")
             await panel.locator('[data-action="preview-close"]').click()
+            await panel.locator("dialog [data-confirm]").click()
             assert "18.2" in await card.inner_text()
             after = (await call("sources"))["sources"][0]
             assert after["last_received"] == before["last_received"]
@@ -168,6 +169,11 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 await panel.locator(f'button[data-action="{action}"]').first.click()
 
             await click("add")
+            await screenshot("setup")
+            assert await panel.locator('input[value="paste"]').is_checked()
+            footer = await panel.locator(".modal-footer").bounding_box()
+            last = await panel.locator('input[value="build"]').bounding_box()
+            assert last["y"] + last["height"] < footer["y"]
             await panel.locator('input[data-key="name"]').fill("Weather station")
             await panel.locator('input[data-key="local"]').check()
             await panel.locator('input[value="live"]').check()

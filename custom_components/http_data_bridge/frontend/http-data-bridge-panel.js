@@ -2,6 +2,7 @@ import { acceptSample, backStep, changeBuilderMode, draftTimeLeft, exampleProble
 import { builderPayload, senderCode } from "./senders.js";
 import { escapeHtml, MappingView } from "./mapping-view.js";
 import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
+import { reviewSettings, sampleMethods, settingsView, updateHint } from "./settings-view.js";
 import { panelStyles } from "./styles.js";
 import { bridgeRequest, endpointUrl } from "./transport.js";
 
@@ -47,6 +48,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   set hass(value) {
     this._hass = value;
+    this.toggleAttribute?.("dark", !!value?.themes?.darkMode);
     this._setMenuContext();
     if (!this._data && !this._loading && !this._refreshError) void this._load();
   }
@@ -225,7 +227,14 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._editor) return;
     const key = target.dataset.key;
     if (key === "name") this._editor.name = target.value;
-    if (key === "stale") this._editor.staleDuration = target.value;
+    if (key === "stale") {
+      this._editor.staleDuration = target.value;
+      this._editor.durationError = "";
+      target.removeAttribute("aria-invalid");
+      const hint = this.shadowRoot.querySelector("#update-hint");
+      hint.classList.remove("problem");
+      hint.textContent = updateHint(this._editor);
+    }
     if (key === "sample") this._editor.sample = target.value;
     if (key === "search") {
       this._editor.search = target.value;
@@ -274,15 +283,19 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!this._editor) return;
     const key = target.dataset.key;
     if (key === "enabled" && target instanceof HTMLInputElement) this._editor.enabled = target.checked;
-    if (["partial", "changesOnly", "rotate"].includes(key)) this._editor[key] = target.checked;
+    if (key === "partial") this._editor.partial = target.value === "keep";
+    if (key === "changesOnly") this._editor.changesOnly = target.value === "changed";
+    if (key === "rotate") this._editor.rotate = target.checked;
     if (key === "local" && target instanceof HTMLInputElement) this._editor.localOnly = target.checked;
     if (key === "method") this._editor.method = target.value;
     if (key === "use-sample") this._editor.useSampleValues = target.checked;
     if (key === "stale-mode") {
-      this._editor.staleMode = target.value;
+      this._editor.staleMode = target.value === "never" ? "never" : "duration";
+      this._editor.customDuration = target.value === "duration";
+      if (!["duration", "never"].includes(target.value)) this._editor.staleDuration = target.value;
       this._editor.durationError = "";
-      this._render();
     }
+    if (["partial", "local", "rotate", "stale-mode"].includes(key)) this._render();
 
     const path = target.dataset.path;
     const field = target.dataset.field;
@@ -420,6 +433,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (action === "preview-run") return void await this._previewSnapshot();
     if (action === "preview-close") {
+      if (this._preview.raw.trim() && !await this._discardChanges("The JSON you entered will be lost.")) return;
       this._preview = null;
       this._render();
       return;
@@ -477,6 +491,9 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "sender-close") {
+      const { builder, initialJson, previousJson } = this._sender;
+      if ((builder.json !== initialJson || previousJson != null) &&
+          !await this._discardChanges("Your edited example JSON will be lost.")) return;
       this._sender = null;
       this._render();
       return;
@@ -490,7 +507,13 @@ class HttpDataBridgePanel extends HTMLElement {
       this._render();
       return;
     }
-    if (action === "editor-cancel") return void await this._closeEditor();
+    if (action === "editor-cancel") {
+      const editor = this._editor;
+      const message = editor.captureId ? "Your changes and the temporary URL will be discarded." : "Your unsaved changes will be lost.";
+      if (this._hasEdits(editor) && !await this._discardChanges(message)) return;
+      if (this._editor === editor) await this._closeEditor();
+      return;
+    }
     if (action === "renew-draft") return void await this._renewDraft();
     if (action === "replace-sample") return void await this._replaceSample();
     if (action === "resume-mappings") {
@@ -649,12 +672,18 @@ class HttpDataBridgePanel extends HTMLElement {
     if (error) {
       this._error = error === this._editor.durationError && this._editor.step === "settings" ? "" : error;
       this._render();
-      if (this._editor.durationError) this.shadowRoot.querySelector?.('[data-key="stale"]')?.focus();
+      const invalid = this._editor.name.trim() ? "stale" : "name";
+      this.shadowRoot.querySelector?.(`[data-key="${invalid}"]`)?.focus();
       return;
     }
     this._error = "";
     if (this._editor.mode === "edit" && this._editor.step === "settings") {
-      return void await this._save();
+      const editor = this._editor;
+      if (editor.rotate && !await this._confirm("Replace webhook URL?",
+        `The current URL for “${editor.name}” will stop working. Update every sender with the new URL.`,
+        "Save and replace URL", "Keep editing")) return;
+      if (this._editor === editor) return void await this._save();
+      return;
     }
     if (this._editor.method === "build") {
       this._editor.step = "build";
@@ -997,6 +1026,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const pendingTimeout = editor.staleMode === "duration" ? Number(editor.staleDuration) : 0;
     if (pendingTimeout !== editor.baseline.stale_after && pendingTimeout !== source.stale_after) {
       if (editor.baseline.stale_after === source.stale_after) {
+        current.customDuration = editor.customDuration;
         current.staleMode = editor.staleMode;
         current.staleDuration = editor.staleDuration;
       } else {
@@ -1010,7 +1040,7 @@ class HttpDataBridgePanel extends HTMLElement {
       partial: editor.partial !== !!editor.baseline?.partial ? editor.partial : current.partial,
       changesOnly: editor.changesOnly !== !!editor.baseline?.changes_only ? editor.changesOnly : current.changesOnly,
       rotate: false,
-      staleMode: current.staleMode, staleDuration: current.staleDuration, revisionConflict: false,
+      customDuration: current.customDuration, staleMode: current.staleMode, staleDuration: current.staleDuration, revisionConflict: false,
     });
     return overlappingEdits;
   }
@@ -1031,7 +1061,7 @@ class HttpDataBridgePanel extends HTMLElement {
           ? "Loaded the current configuration and kept your other pending edits. Where both sessions edited the same setting or mapping, the saved version is shown. Review it before saving."
           : "Loaded the current configuration. Review your edits before saving.";
         if (rotationRequested) {
-          this._error += " URL regeneration was cleared. Select Regenerate webhook URL on save again to replace the current URL.";
+          this._error += " URL regeneration was cleared. Select Replace webhook URL again if you still need a new address.";
         }
       }
     } catch (error) {
@@ -1048,6 +1078,45 @@ class HttpDataBridgePanel extends HTMLElement {
     } catch (error) {
       this._refreshError = this._err(error);
     }
+  }
+
+  _hasEdits(editor) {
+    const { baseline, builder, mappings } = editor;
+    const timeout = editor.staleMode === "never" ? 0 : Number(editor.staleDuration);
+    return editor.name !== (baseline?.name ?? "") || editor.enabled !== (baseline?.enabled ?? true)
+      || editor.partial !== !!baseline?.partial || editor.changesOnly !== !!baseline?.changes_only
+      || editor.localOnly !== !!baseline?.local_only || editor.rotate
+      || timeout !== (baseline?.stale_after ?? 0) || !!editor.durationError
+      || !!editor.sample.trim() || !!editor.draftId || !!editor.captureId
+      || builder.manualJson || builder.rows.some((row) => row.name || row.value)
+      || mappings.size !== editor.existing.length
+      || editor.existing.some((field) => !this._sameMapping(field, mappings.get(field.path)));
+  }
+
+  _discardChanges(message) {
+    return this._confirm("Discard changes?", message, "Discard changes", "Keep editing");
+  }
+
+  _confirm(title, message, action, cancel) {
+    // A native modal keeps the editor, focus and temporary capture intact on cancel.
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm";
+    dialog.setAttribute("aria-labelledby", "confirm-title");
+    dialog.setAttribute("aria-describedby", "confirm-message");
+    dialog.innerHTML = `<h2 id="confirm-title">${escapeHtml(title)}</h2>
+      <p id="confirm-message">${escapeHtml(message)}</p>
+      <form method="dialog" class="actions">
+        <button value="cancel" autofocus>${escapeHtml(cancel)}</button>
+        <button class="danger" data-confirm value="confirm">${escapeHtml(action)}</button>
+      </form>`;
+    this.shadowRoot.append(dialog);
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => {
+        dialog.remove();
+        resolve(dialog.returnValue === "confirm");
+      }, { once: true });
+      dialog.showModal();
+    });
   }
 
   async _closeEditor() {
@@ -1370,47 +1439,17 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _settingsStep() {
-    const editor = this._editor;
-    return `<div class="form">
-      <label>Source name
-        <input data-key="name" value="${escapeHtml(editor.name)}">
-      </label>
-      <label>Mark unavailable if no update arrives for…
-        <select data-key="stale-mode">
-          <option value="never" ${editor.staleMode === "never" ? "selected" : ""}>Never</option>
-          <option value="duration" ${editor.staleMode === "duration" ? "selected" : ""}>A set duration</option>
-        </select>
-      </label>
-      ${editor.staleMode === "never" ? "" : `<label>Duration in seconds
-        <input data-key="stale" type="number" min="1" step="1" value="${escapeHtml(editor.staleDuration)}" ${editor.durationError ? 'aria-invalid="true" aria-describedby="duration-error"' : ""}>
-        ${editor.durationError ? `<small id="duration-error" class="problem" role="alert">${escapeHtml(editor.durationError)}</small>` : ""}
-      </label>`}
-      <label class="check"><input data-key="partial" type="checkbox" ${editor.partial ? "checked" : ""}>Keep missing fields until their own timeout</label>
-      <small>Leave off for complete snapshots. Explicit null means unknown.</small>
-      <label class="check"><input data-key="changesOnly" type="checkbox" ${editor.changesOnly ? "checked" : ""}>Timestamp attribute sensors only when values change</label>
-      <small>Reduces duplicate history. Last received still tracks every accepted request.</small>
-      ${editor.sourceId ? `<label class="check"><input data-key="rotate" type="checkbox" ${editor.rotate ? "checked" : ""}>Regenerate webhook URL on save</label><small>Retires the current URL. You must update every sender.</small>` : ""}
-      <label class="check"><input data-key="enabled" type="checkbox" ${editor.enabled ? "checked" : ""}>Enable source</label>
-      <label class="check"><input data-key="local" type="checkbox" ${editor.localOnly ? "checked" : ""}>Only allow local network requests</label>
-      ${editor.mode === "add" ? this._sampleMethods() : ""}
-    </div>`;
+    return settingsView(this._editor);
   }
 
   _sampleMethods() {
-    const editor = this._editor;
-    return `<fieldset class="form"><legend>How will you provide an example?</legend>
-      <label class="choice"><input data-key="method" type="radio" name="method" value="build" ${editor.method === "build" ? "checked" : ""}><span><b>Build an example in the panel</b><small>Enter the fields your app sends and use them immediately.</small></span></label>
-      <label class="choice"><input data-key="method" type="radio" name="method" value="live" ${editor.method === "live" ? "checked" : ""}><span><b>Send a test from your app</b><small>Use a temporary setup URL to check connectivity and discover fields.</small></span></label>
-      <label class="choice"><input data-key="method" type="radio" name="method" value="paste" ${editor.method === "paste" ? "checked" : ""}><span><b>Paste example JSON</b><small>Useful if you already have a sample payload.</small></span></label>
-    </fieldset>`;
+    return sampleMethods(this._editor);
   }
 
   _sampleStep() {
     return `<div class="form">
-      <h3>Paste example JSON</h3>
-      <p class="lead">Paste one example of the data your app or service will send. You'll choose what becomes Home Assistant entities on the next screen.</p>
-      <label>Example JSON<textarea class="sample" data-key="sample" spellcheck="false">${escapeHtml(this._editor.sample)}</textarea></label>
-      <small>The setup example expires after 15 minutes. Quote large identifiers as strings. Use a complete snapshot.</small>
+      <label>Paste JSON<textarea class="sample" data-key="sample" spellcheck="false" aria-describedby="sample-help" placeholder='{"temperature": 21.4, "online": true}'>${escapeHtml(this._editor.sample)}</textarea></label>
+      <small id="sample-help">Include every field you want to add. Quote large IDs to preserve all digits. The example expires after 15 minutes.</small>
     </div>`;
   }
 
@@ -1462,7 +1501,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _reviewStep() {
-    return this._mappingView().review();
+    return reviewSettings(this._editor) + this._mappingView().review();
   }
 
   async _expandPreview(path) {
@@ -1579,7 +1618,11 @@ class HttpDataBridgePanel extends HTMLElement {
       ? '<span></span>'
       : `<button data-action="back">Back</button>`;
     let right = "";
-    if (step === "settings" || step === "discover") right = `<button class="primary" data-action="next" ${disabled}>${step === "settings" && this._editor.mode === "edit" ? "Save changes" : "Continue"}</button>`;
+    if (step === "settings" || step === "discover") {
+      const saving = step === "settings" && this._editor.mode === "edit";
+      const saveLabel = this._editor.rotate ? "Save and replace URL" : "Save changes";
+      right = `<button class="primary" data-action="next" ${disabled}>${saving ? saveLabel : "Continue"}</button>`;
+    }
     if (step === "sample") right = `<button class="primary" data-action="analyze" ${disabled}>Use these fields</button>`;
     if (step === "mappings" || step === "entities") right = `<button class="primary" data-action="review" ${disabled}>Review changes</button>`;
     if (step === "review") right = `<button class="primary" data-action="save" ${disabled}>${this._busy ? "Saving…" : this._editor.mode === "add" ? "Save source" : "Save changes"}</button>`;
@@ -1591,15 +1634,15 @@ class HttpDataBridgePanel extends HTMLElement {
     const step = this._editor.step;
     const [title, body] = ({
       settings: () => [this._editor.mode === "edit" ? "Source settings" : "Add source", this._settingsStep()],
-      discover: () => ["Discover fields", this._sampleMethods()],
+      discover: () => ["Add fields from JSON", this._sampleMethods()],
       build: () => ["Build an example", this._builderHtml(this._editor.builder, { setupOnly: true, title: "Example request" })],
       sample: () => ["Example JSON", this._sampleStep()],
       capture: () => ["Temporary setup URL", this._captureStep()],
       mappings: () => ["Choose entities", this._mappingsStep()],
       entities: () => ["Edit entities", this._entitiesStep()],
-      review: () => ["Review mapping changes", this._reviewStep()],
+      review: () => ["Review changes", this._reviewStep()],
     })[step]();
-    return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    return `<div class="overlay"><section class="modal ${["settings", "discover", "sample"].includes(step) ? "compact" : "large"}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
       <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${title}</h2>${step === "settings" ? "" : `<small>${escapeHtml(this._editor.name)}</small>`}</div><button data-action="editor-cancel" ${this._busy ? "disabled" : ""}>Close</button></div>
       ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
       <div class="modal-body"><div data-draft-status>${this._draftStatus()}</div>${this._editor.revisionConflict ? `<p><button data-action="review-latest" ${this._busy ? "disabled" : ""}>Review against latest</button></p>` : ""}${body}</div>
@@ -1638,7 +1681,7 @@ class HttpDataBridgePanel extends HTMLElement {
     builder.generatedJson = builder.json;
     this._sender = {
       sourceId: source.source_id, name: source.name, revision: source.revision, example,
-      saved: !!saved.created, syntheticJson, sampleWarning: saved.sample_warning, builder,
+      saved: !!saved.created, initialJson: builder.json, syntheticJson, sampleWarning: saved.sample_warning, builder,
     };
   }
 
@@ -1723,11 +1766,11 @@ class HttpDataBridgePanel extends HTMLElement {
             <div class="inline-error" data-sender-error role="alert" hidden></div>
             ${this._copyButtons(builder, true)}
             <small>Shareable code always uses synthetic data and WEBHOOK_URL. Copy with URL uses the working JSON and the private endpoint.</small>
-            <details class="advanced" data-sender-edit><summary>Edit example JSON</summary>
+            <details class="advanced" data-section="working" data-sender-edit><summary>Edit example JSON</summary>
               <label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${escapeHtml(builder.json)}</textarea></label>
             </details>
             <button data-action="sender-copy-draft" data-feedback="sender-draft" data-label="Copy working JSON">Copy working JSON</button>
-            ${this._sender.previousJson == null ? "" : `<details class="advanced"><summary>Previous working JSON</summary><pre>${escapeHtml(this._sender.previousJson)}</pre>
+            ${this._sender.previousJson == null ? "" : `<details class="advanced" data-section="previous"><summary>Previous working JSON</summary><pre>${escapeHtml(this._sender.previousJson)}</pre>
               <button data-action="sender-restore">Swap with working JSON</button></details>`}
           </section>
         </div>
@@ -1866,6 +1909,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const data = element.dataset;
     return JSON.stringify([
       element.tagName, element.id, data.action, data.id, data.key, data.path, data.field,
+      data.section || element.parentElement?.dataset.section,
       data.tab, data.builder, data.builderIndex, data.builderField, data.mode,
       element.type === "radio" ? element.value : undefined,
     ]);
@@ -1877,6 +1921,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _dialogKeydown(event) {
+    if (event.target.closest("dialog")) return;
     const dialog = this.shadowRoot.querySelector('[role="dialog"]');
     if (!dialog) return;
     if (event.key === "Escape") {
@@ -1934,7 +1979,7 @@ class HttpDataBridgePanel extends HTMLElement {
     const sameDialog = !!dialogKey && dialogKey === previousKey;
     const body = modal.querySelector(".modal-body");
     const scroll = body?.scrollTop || 0;
-    const detailsOpen = modal.querySelector("details.advanced")?.open;
+    const openSections = new Set([...modal.querySelectorAll("details[open]")].map((el) => el.dataset.section));
     const selection = active?.selectionStart == null ? null : [active.selectionStart, active.selectionEnd];
     this._previousDialogKey = dialogKey;
     const sources = this._data?.sources || [];
@@ -1971,8 +2016,9 @@ class HttpDataBridgePanel extends HTMLElement {
     if (dialogKey && !sameDialog) {
       (modal.querySelector("[data-initial]:not(:disabled),[data-key='name'],[data-key='sample'],[data-builder-field='name']") || modal.querySelector("h2"))?.focus();
     } else if (sameDialog && replaced) {
-      const currentDetails = modal.querySelector("details.advanced");
-      if (currentDetails && detailsOpen) currentDetails.open = true;
+      for (const section of modal.querySelectorAll("details")) {
+        if (openSections.has(section.dataset.section)) section.open = true;
+      }
       const target = this._findControl(modal, activeKey) || modal.querySelector("h2");
       target?.focus({ preventScroll: true });
       if (selection && target?.setSelectionRange) target.setSelectionRange(...selection);

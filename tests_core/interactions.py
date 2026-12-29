@@ -6,6 +6,64 @@ import json
 from urllib.parse import urlsplit
 
 
+async def check_settings(page, item):
+    """Cover guided setup, expiry, keyboard exits and edits without changing a source."""
+    await page.set_viewport_size({"width": 360, "height": 780})
+    await page.locator('[data-action="add"]').first.click()
+    methods = page.locator('input[data-key="method"]')
+    assert await methods.count() == 3
+    assert await methods.first.is_checked()
+    assert await methods.first.input_value() == "paste"
+    footer = await page.locator(".modal-footer").bounding_box()
+    last = await methods.last.bounding_box()
+    assert last["y"] + last["height"] < footer["y"]
+    assert not await page.locator('[data-key="changesOnly"]').count()
+    await page.keyboard.press("Escape")
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+
+    await item.locator('[data-action="edit"]').click()
+    name = page.locator('[data-key="name"]')
+    original = await name.input_value()
+    await name.fill("Unfinished name")
+    await page.keyboard.press("Escape")
+    await page.locator("dialog [data-confirm]").wait_for()
+    await page.keyboard.press("Escape")
+    await page.locator("dialog").wait_for(state="detached")
+    assert await name.input_value() == "Unfinished name"
+    await name.fill(original)
+    await page.keyboard.press("Escape")
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+
+    await page.locator('[data-action="add"]').first.click()
+    await name.fill("Custom timeout")
+    await page.locator('details[data-section="updates"] summary').click()
+    mode = page.locator('[data-key="stale-mode"]')
+    await mode.select_option("3600")
+    await page.locator('[data-key="partial"][value="keep"]').check()
+    assert "1 hour after its own last update" in await page.locator("#update-hint").inner_text()
+    await mode.select_option("duration")
+    seconds = page.locator('[data-key="stale"]')
+    await seconds.fill("0")
+    await page.locator('[data-action="next"]').click()
+    assert await seconds.get_attribute("aria-invalid") == "true"
+    await seconds.fill("75")
+    assert "75 seconds" in await page.locator("#update-hint").inner_text()
+    await page.locator('[data-action="next"]').click()
+    sample = page.locator('[data-key="sample"]')
+    raw = '{"id":"00001","energy":23}'
+    await sample.fill(raw)
+    await page.locator('[data-action="editor-cancel"]').click()
+    await page.locator('dialog [value="cancel"]').click()
+    assert await sample.input_value() == raw
+    await page.locator('[data-action="back"]').click()
+    await page.locator('details[data-section="updates"] summary').click()
+    assert await seconds.input_value() == "75"
+    await page.keyboard.press("Escape")
+    await page.locator("dialog [data-confirm]").click()
+    await page.locator('[role="dialog"]').wait_for(state="hidden")
+    await page.set_viewport_size({"width": 1150, "height": 842})
+
+
 async def check_editor(page, item, session, base, call):
     """Use the registered panel, an admin socket and actual temporary webhooks."""
 
@@ -20,12 +78,22 @@ async def check_editor(page, item, session, base, call):
 
     before = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
     await item.locator('[data-action="edit"]').click()
-    for key in ("partial", "changesOnly", "rotate"):
-        await page.locator(f'input[data-key="{key}"]').check()
+    assert not await page.locator('[data-key="changesOnly"]').count()
+    await page.locator('input[data-key="partial"][value="keep"]').check()
+    await page.locator('details[data-section="rotation"] summary').click()
+    await page.locator('input[data-key="rotate"]').check()
     await click("next")
+    await page.locator("dialog [data-confirm]").wait_for()
+    await page.keyboard.press("Escape")
+    assert await page.locator('input[data-key="rotate"]').is_checked()
+    assert before["webhook_url"] == next(
+        s["webhook_url"] for s in (await call("sources"))["sources"] if s["name"] == "Office"
+    )
+    await click("next")
+    await page.locator("dialog [data-confirm]").click()
     await page.locator('[data-action="sender-close"]').click()
     current = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
-    assert current["partial"] and current["changes_only"]
+    assert current["partial"] and not current["changes_only"]
     assert current["webhook_url"] != before["webhook_url"]
     assert current["source_id"] == before["source_id"]
     await item.locator('[data-action="preview"]').click()
@@ -46,6 +114,7 @@ async def check_editor(page, item, session, base, call):
     await click("preview-run")
     await page.locator("[data-preview-result]").filter(has_text="Would become unavailable").wait_for()
     await click("preview-close")
+    await page.locator("dialog [data-confirm]").click()
     url = base + urlsplit(current["webhook_url"]).path
     async with session.post(url, json={"typo": 1}) as reply:
         assert (await reply.json())["result"] == "no_matches"
@@ -127,9 +196,11 @@ async def check_editor(page, item, session, base, call):
     await whole.click()
     assert "Remove whole group" in await whole.inner_text()
     await click("review")
+    await page.locator('[data-key="changesOnly"]').select_option("changed")
     await click("save")
     await page.locator('[role="dialog"]').wait_for(state="hidden")
     updated = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
+    assert updated["changes_only"]
     door = next(field for field in updated["fields"] if field["path"] == "/door")
     assert door["attribute_backed"] and not door["conversion"] and not door["preset"]
 
@@ -229,6 +300,7 @@ async def check_editor(page, item, session, base, call):
     await click("technical")
     await page.locator(".technical").filter(has_text="/x3999").wait_for()
     await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
 
     await discover("paste")
     rooms = [{"temp": 21, "online": True, "id": i} for i in range(1000)]
@@ -242,6 +314,7 @@ async def check_editor(page, item, session, base, call):
     await click("review")
     await page.locator(".review-list").filter(has_text="/rooms/999/temp").wait_for()
     await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
 
 
 async def check_sender(page, item, call):
@@ -293,6 +366,7 @@ async def check_sender(page, item, call):
     assert await page.locator("[data-builder-json]").input_value() == raw
     assert "private values" in await description.inner_text()
     await page.locator('[data-action="sender-close"]').click()
+    await page.locator("dialog [data-confirm]").click()
 
 
 async def check_stale_delete(page, item, call):

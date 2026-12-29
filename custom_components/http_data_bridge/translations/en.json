@@ -4,69 +4,65 @@
     "step": {
       "user": {
         "title": "HTTP Data Bridge",
-        "description": "Create HTTP Data Bridge. You will add the first push source next."
+        "description": "Set up HTTP Data Bridge, then add your first source."
       }
     },
     "abort": {
-      "single_instance_allowed": "HTTP Data Bridge is already configured. Add another source from the existing integration entry."
+      "single_instance_allowed": "HTTP Data Bridge is already set up. Open the panel to add another source."
     }
   },
   "config_subentries": {
     "source": {
-      "entry_type": "Push source",
+      "entry_type": "Source",
       "initiate_flow": {
         "user": "Add source"
       },
       "step": {
         "user": {
-          "title": "Create a push source",
-          "description": "Choose how HTTP Data Bridge should learn the JSON structure. Live capture is the simplest option when the sender can already make a test request.",
+          "title": "Add source",
+          "description": "Paste JSON or send a test request to choose which fields to use.",
           "data": {
             "source_name": "Source name",
-            "sample_method": "How should the payload be discovered?",
-            "stale_after": "Mark unavailable after",
-            "local_only": "Only allow local network requests",
+            "sample_method": "Where should the example come from?",
+            "stale_after": "Mark readings unavailable after",
+            "local_only": "Local network only",
             "enabled": "Enable source",
-            "partial": "Keep missing fields until their own timeout",
-            "changes_only": "Timestamp attribute sensors only when their value changes"
+            "partial": "Keep the last value for missing fields"
           },
           "data_description": {
-            "source_name": "A friendly name for this external data source.",
-            "sample_method": "Capture a real test request, or paste an example JSON payload instead.",
-            "stale_after": "Seconds before readings expire. With partial updates each field has its own timer. Use 0 to keep the last values available indefinitely.",
-            "local_only": "Reject requests that do not come from the local network. Leave this off if an internet-hosted service needs to send data. When Home Assistant Cloud is available, HTTP Data Bridge automatically uses a Nabu Casa cloudhook.",
-            "enabled": "Disable this source without deleting its mappings, entities, or webhook ID."
+            "partial": "Otherwise, missing fields become unavailable. Sending `null` sets regular and binary sensors to Unknown.",
+            "stale_after": "Enter seconds or 0 for no expiry. Kept values expire from their own last update.",
+            "local_only": "Turn this off for remote senders. Home Assistant Cloud supplies the URL when available. Keep the URL private.",
+            "enabled": "Turn off to stop receiving requests and keep the source settings."
           }
         },
         "reconfigure": {
-          "title": "Reconfigure push source",
-          "description": "Change source settings or discover additional fields. Use Edit entities in the HTTP Data Bridge panel to edit or remove existing mappings.",
+          "title": "Source settings",
+          "description": "Keep your current entities or add fields from a new example. To rename or remove entities, use Edit entities in the HTTP Data Bridge panel.",
           "data": {
             "source_name": "Source name",
-            "sample_method": "Entity mappings",
-            "stale_after": "Mark unavailable after",
-            "local_only": "Only allow local network requests",
+            "sample_method": "Fields",
+            "stale_after": "Mark readings unavailable after",
+            "local_only": "Local network only",
             "enabled": "Enable source",
-            "partial": "Keep missing fields until their own timeout",
-            "changes_only": "Timestamp attribute sensors only when their value changes",
-            "rotate": "Regenerate webhook URL on save"
+            "partial": "Keep the last value for missing fields",
+            "changes_only": "Use the last change time for values stored in attributes",
+            "rotate": "Replace webhook URL"
           },
           "data_description": {
-            "sample_method": "Keep your mappings as they are or provide an example to discover more fields.",
-            "stale_after": "Seconds before readings expire. With partial updates each field has its own timer. Use 0 to disable expiry.",
-            "local_only": "Reject requests that do not come from the local network. When disabled and Home Assistant Cloud is available, the shown webhook URL is a Nabu Casa cloudhook.",
-            "enabled": "Disable this source without deleting its mappings, entities, or webhook ID.",
-            "rotate": "Retires the old address. Update every sender using Connect your sender after saving."
+            "partial": "Otherwise, missing fields become unavailable. Sending `null` sets regular and binary sensors to Unknown.",
+            "stale_after": "Enter seconds or 0 for no expiry. Kept values expire from their own last update.",
+            "local_only": "Turn this off for remote senders. Home Assistant Cloud supplies the URL when available. Keep the URL private.",
+            "enabled": "Turn off to stop receiving requests and keep the source settings.",
+            "changes_only": "Skips repeat readings in history. The source still shows when it last received an update.",
+            "rotate": "The old URL will stop working when you save. Update every sender."
           }
         },
         "sample": {
-          "title": "Paste example JSON",
-          "description": "Paste one representative payload. It is used only while this setup flow is open and is not saved in the source configuration.",
+          "title": "Paste JSON",
+          "description": "Include every field you want to add. The example is used only during setup.",
           "data": {
-            "sample_payload": "Example JSON payload"
-          },
-          "data_description": {
-            "sample_payload": "Objects and arrays are inspected recursively. You can expose individual values, a structured object/array, or the complete payload."
+            "sample_payload": "Example JSON"
           }
         },
         "capture": {
@@ -74,10 +70,10 @@
           "description": "Send one JSON POST to this temporary URL, then choose **Continue**.\n\n`{capture_url}`\n\nIf only a path is shown, prefix it with the Home Assistant address your sender can reach. The first valid POST supplies the sample. Another valid POST returns HTTP 409 while the URL remains registered. To replace the sample, close this flow and start again. After saving, switch to the permanent URL."
         },
         "select_fields": {
-          "title": "Choose values",
-          "description": "Select what should become Home Assistant entities. You can choose scalar values, nested objects/arrays, or `$` for the complete structured payload. When rediscovering, this list shows new fields and keeps your current mappings.",
+          "title": "Choose entities",
+          "description": "Select fields, groups or arrays. Choose `$` for the whole request. Existing mappings are kept.",
           "data": {
-            "fields": "Values to expose"
+            "fields": "Fields to add"
           }
         },
         "configure_field": {
@@ -90,12 +86,12 @@
             "conversion": "Binary sensor input"
           },
           "data_description": {
-            "platform": "Use a binary sensor for booleans or select an explicit binary input conversion. Binary options are ignored for ordinary sensors."
+            "platform": "Binary input settings only apply to binary sensors."
           }
         },
         "configure_sensor": {
           "title": "Sensor storage",
-          "description": "{storage_guidance}\n\nHome Assistant sensor states are limited to {state_limit} characters. With attribute storage enabled, the sensor state is the time the value was received and the complete JSON value is available in the `value` attribute.",
+          "description": "{storage_guidance}\n\nHome Assistant limits states to {state_limit} characters. With attribute storage, the state is a timestamp and the JSON is in the `value` attribute.",
           "data": {
             "store_in_attribute": "Store value in an attribute",
             "preset": "Measurement preset",
@@ -105,16 +101,22 @@
           "data_description": {
             "store_in_attribute": "Use this for long text, objects, arrays, or a complete JSON payload. The `value` attribute is excluded from Recorder history to avoid database growth.",
             "preset": "For measurements, enter the matching unit below. For an ISO 8601 timestamp, include the time zone in the input and leave the unit blank. An increasing energy counter treats a decrease as a meter reset.",
-            "unit": "Optional for a normal numeric sensor. Units are not available when the value is stored in an attribute because the sensor state becomes a timestamp."
+            "unit": "Use the unit in the JSON. Leave blank for values stored in attributes."
           }
         },
         "confirm": {
-          "title": "Review mappings and save",
-          "description": "{mapping_review}\n\nAfter saving, wait for the endpoint to become available in the HTTP Data Bridge panel. Then send a POST to the private permanent URL and check the mapping count and entity statuses. The address below can change while Cloud connects. Copy the ready URL from **Connect your sender**. Reachability depends on your network.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nThese examples use synthetic data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```"
+          "title": "Review changes",
+          "description": "{mapping_review}\n\nAfter saving, copy the private URL from **Webhook & examples** in the HTTP Data Bridge panel. The URL can change while Cloud connects. Send a POST and check which fields matched.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nThese examples use sample data. {example_note}\n\n### PowerShell\n```powershell\n{powershell_example}\n```\n\n### curl (Bash and Python 3)\n```bash\n{curl_example}\n```\n\n### Node.js\n```javascript\n{javascript_example}\n```\n\n### PHP CLI\n```php\n{php_example}\n```",
+          "data": {
+            "changes_only": "Use the last change time for values stored in attributes"
+          },
+          "data_description": {
+            "changes_only": "Skips repeat readings in history. The source still shows when it last received an update."
+          }
         },
         "confirm_existing": {
           "title": "Ready to save changes",
-          "description": "Saving retires the old URL only if you selected regeneration. Anyone who knows the URL and can reach it can submit data.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nIf only a path is shown, prefix it with a reachable Home Assistant address. The address shown here can change while Cloud connects. After saving, copy the ready address from **Connect your sender**."
+          "description": "If you selected **Replace webhook URL**, the old URL will stop working when you save. Keep the URL private.\n\n**Webhook URL**\n\n`{webhook_url}`\n\nThe URL can change while Cloud connects. Copy the full address from **Webhook & examples** after saving."
         }
       },
       "error": {

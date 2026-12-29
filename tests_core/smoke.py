@@ -488,8 +488,15 @@ async def check_browser(hass, session, base, rpc, call):
                 assert '"unavailable"' in feedback and "attribute storage" in feedback
                 assert hass.states.get(id_entity).state == "9007199254740993"
                 await click("preview-close")
-                from interactions import check_editor, check_sender, check_stale_delete
+                await page.locator("dialog [data-confirm]").click()
+                from interactions import (
+                    check_editor,
+                    check_sender,
+                    check_settings,
+                    check_stale_delete,
+                )
 
+                await check_settings(page, item)
                 await check_editor(page, item, session, base, call)
                 await check_sender(page, item, call)
                 await check_stale_delete(page, item, call)

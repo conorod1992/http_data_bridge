@@ -64,7 +64,7 @@ assert.equal(panel._mappingView()._friendlyPreview(byPath.get("/online")), "Yes"
 assert.deepEqual(panel._mappingView()._children("/details").map((node) => node.path), ["/details/room"]);
 
 const mappingHtml = panel._mappingsStep();
-assert.match(mappingHtml, /Choose what you want in Home Assistant/);
+assert.match(mappingHtml, /Select fields or keep a whole group or list/);
 assert.match(mappingHtml, /Group containing 1 value/);
 assert.match(mappingHtml, /List containing 1 item/);
 assert.match(mappingHtml, /Advanced options/);
@@ -380,6 +380,35 @@ assert.equal(pending.staleDuration, "180");
 assert.equal(pending.name, "Current settings");
 assert.equal(pending.revision, "latest");
 assert.equal(pending.draftId, "pending-draft");
+
+const settings = new Panel();
+settings._editor = settings._newEditor();
+assert.equal(settings._hasEdits(settings._editor), false);
+assert.match(settings._settingsStep(), /value="paste" checked/);
+assert.doesNotMatch(settings._settingsStep(), /data-key="changesOnly"/);
+assert.doesNotMatch(settings._settingsStep(), /data-key="rotate"/);
+settings._editor.sample = '{"private":true}';
+assert.equal(settings._hasEdits(settings._editor), true);
+settings._editor = settings._newEditor(source);
+assert.equal(settings._hasEdits(settings._editor), false);
+settings._editor.mappings.get("/online").name = "Edited";
+assert.equal(settings._hasEdits(settings._editor), true);
+settings._editor.mappings.get("/online").name = "Online";
+assert.equal(settings._hasEdits(settings._editor), false);
+settings._editor = settings._newEditor({
+  ...source, changes_only: true, partial: true,
+  fields: [{path:"/data", platform:"sensor", name:"Data", attribute_backed:true}],
+});
+assert.match(settings._settingsStep(), /value="changed" selected/);
+assert.match(settings._settingsStep(), /90 seconds after its own last update/);
+settings._editor.staleMode = "never";
+assert.match(settings._settingsStep(), /until you send it again/);
+settings._editor.staleMode = "duration";
+settings._editor.staleDuration = "3600";
+assert.match(settings._settingsStep(), /value="3600" selected>1 hour/);
+settings._editor.customDuration = true;
+assert.match(settings._settingsStep(), /value="duration" selected>Custom/);
+assert.match(settings._settingsStep(), /data-key="stale"[^>]+value="3600"/);
 
 const timeout = new Panel();
 timeout._editor = timeout._newEditor(source);

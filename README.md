@@ -18,9 +18,9 @@ Restart Home Assistant. If you have an older copy of the sidebar panel open afte
 ## Quick start
 
 1. Open **Settings → Devices & services → Add integration**. Search for **HTTP Data Bridge** and complete setup once.
-2. Home Assistant opens **Create a push source** automatically. You can finish there with a pasted example or test request, then open the **HTTP Data Bridge** sidebar and choose **Connect your sender** on the existing card. To use the sidebar for the whole process, close the source form, open the panel as an administrator and choose **Add source**. Only create a source once per sender.
-3. Give the source a name such as **Room A**. Use **Only allow local network requests** for a local sender. Set a timeout if the readings should become unavailable when updates stop. **Never** in the panel corresponds to `0` seconds in the native form.
-4. Choose **Paste example JSON** and enter `{"temperature":18.2,"online":true}`. In the panel, choose **Use these fields**. You can also build an example in the panel or [send a live test](#live-setup-and-drafts).
+2. Home Assistant opens **Add source** automatically. You can finish there with a pasted example or test request, then open the **HTTP Data Bridge** sidebar and choose **Connect your sender** on the existing card. To use the sidebar for the whole process, close the source form, open the panel as an administrator and choose **Add source**. Only create a source once per sender.
+3. Give the source a name such as **Room A**. Use **Local network only** for a local sender. In the panel, open **Update settings** to set a timeout, or use the default of **Never**. **Never** in the panel corresponds to `0` seconds in the native form.
+4. Choose **Paste JSON** and enter `{"temperature":18.2,"online":true}`. In the panel, choose **Use these fields**. You can also build an example in the panel or [send a live test](#live-setup-and-drafts).
 5. Select **Temperature** as a Sensor in °C and **Online** as a Binary sensor. Review the paths, types and units. Choose **Save source** in the panel. [See the review on a phone](docs/verification/review-mobile.png).
 6. In **Connect your sender**, wait for the permanent endpoint, choose your language and use **Copy with URL**. Run the example from the sender’s network. The setup sample alone does not populate the entities. Change the example to match your actual readings before using it regularly.
 7. Look for **Valid request received** and **Matched 2 of 2 mappings**. The card shows the current values and links to the Home Assistant entities. You can also find them on the source’s device under **Settings → Devices & services → HTTP Data Bridge**.
@@ -73,7 +73,7 @@ The bridge accepts up to **256 KiB (262,144 bytes)** inclusive and up to **128 l
 
 ### Partial updates and timeouts
 
-For senders that publish only changes, enable **Keep missing fields until their own timeout** in Source settings. For example, send `{"temperature":20,"online":true}` followed by `{"temperature":21}`. Temperature becomes 21. Online stays on until its own timeout. Sending `{"online":null}` explicitly changes Online to unknown. An incompatible value makes that field unavailable. A missing field without a previous value stays unavailable.
+For senders that publish only changes, choose **Source settings → When a field is missing → Keep its last value**. In the native form, enable **Keep the last value for missing fields**. For example, send `{"temperature":20,"online":true}` followed by `{"temperature":21}`. Temperature becomes 21. Online stays on until its own timeout. Sending `{"online":null}` explicitly changes Online to unknown. An incompatible value makes that field unavailable. A missing field without a previous value stays unavailable.
 
 Each field keeps its receive time across reloads. Older snapshots use the original source receive time. A timeout of zero keeps retained values indefinitely. Switching back to complete snapshots takes effect with the next POST.
 
@@ -145,14 +145,15 @@ For this JSON you can map `/backup/progress` as a percentage and `/online` as a 
 
 An attribute-backed sensor uses the receive timestamp as its state. The selected JSON is available as `state_attr('sensor.backup', 'value')` in a Home Assistant template. **View value** fetches it on demand in the panel. When the panel detects a change, choose **Refresh value** to fetch the latest JSON. The `value_changed_at` attribute identifies the last change, including nested JSON type changes such as `true` to `1`. Recorder keeps timestamp history and excludes both `value` and `value_changed_at`. The bridge stores the latest selected values for restart recovery. Selecting the entire request retains every field.
 
-Enable **Timestamp attribute sensors only when values change** to reduce history rows for repeated identical readings. This keeps the original change time even when a repeated reading renews its timeout. **Last received** remains precise. For high-frequency sources, consider excluding just the Last received entity from Recorder if its history is unnecessary.
+In **Source settings**, choose **Last changed** under **Timestamp for values stored in attributes** to reduce history rows for repeated identical readings. This option also appears at review when adding an attribute sensor. This keeps the original change time even when a repeated reading renews its timeout. **Last received** remains precise. For high-frequency sources, consider excluding just the Last received entity from Recorder if its history is unnecessary.
 
 The bridge schedules a disk checkpoint 10 seconds after the first unsaved change, even if updates keep arriving. A clean unload flushes the latest snapshot. Abrupt power loss can lose changes since the last completed write. Detailed request outcomes are in memory. After a reload the card shows the restored values and waits for a new request to report mapping results.
 
 ## Reconfiguring
 
 - **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID. If you create a source with **Enabled** off, the bridge waits until you enable it to request a permanent Cloud endpoint.
-- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Discover fields** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
+- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Add fields from JSON** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
+- **Close** or **Escape** asks before discarding edited settings, JSON or a temporary URL. Choose **Keep editing** to return to the draft.
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.
 
@@ -160,11 +161,11 @@ Live discovery uses a separate temporary webhook. Renaming a source, rotating it
 
 ### Replace a private URL
 
-In **Source settings**, select **Regenerate webhook URL on save** and save. This retires the old endpoint. Wait for the Cloud URL check to finish. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
+In **Source settings**, select **Replace webhook URL**, tick **Replace the URL when I save** and confirm the change. This retires the old endpoint. Wait for the Cloud URL check to finish. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
 
 ## Local and remote URLs
 
-Keep **Only allow local network requests** enabled for local senders. Use a host and port the sender can reach. If Home Assistant supplies only a path such as `/api/webhook/…`, the panel uses the browser address to complete it. A remote browser address may be unsuitable for a local device. Configure the internal Home Assistant URL or use your reachable local base address with that same path.
+Keep **Local network only** enabled for local senders. Use a host and port the sender can reach. If Home Assistant supplies only a path such as `/api/webhook/…`, the panel uses the browser address to complete it. A remote browser address may be unsuitable for a local device. Configure the internal Home Assistant URL or use your reachable local base address with that same path.
 
 On startup, the bridge registers webhooks before checking Cloud endpoints and retrying cleanup. Cloud reconciliation runs independently of unrelated local edits. Failed endpoint handovers retry automatically after 10 seconds. A save response can contain a provisional URL. WebSocket clients should refresh `http_data_bridge/sources` and wait for `endpoint_ready` before copying the URL.
 

@@ -80,12 +80,12 @@ export class MappingView {
     const warning = exampleWarning(mapping, node);
     if (structured && mapping.store_in_attribute) {
       return `<div class="mapping-editor structured-editor">
-        <label>Home Assistant entity name
+        <label>Entity name
           <input data-path="${escapeHtml(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
         </label>
-        <div class="info-box"><b>Creates a Sensor</b><span>The selected ${node.path === "" ? "request" : node.kind === "array" ? "list" : "group"} is stored in the sensor's <code>value</code> attribute. The sensor state shows when the data was last received.</span></div>
+        <div class="info-box"><b>Store JSON in an attribute</b><span>The selected ${node.path === "" ? "request" : node.kind === "array" ? "list" : "group"} is stored in the sensor's <code>value</code> attribute. Choose the sensor timestamp at review.</span></div>
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
-        ${this._technical ? `<small>Technical path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
+        ${this._technical ? `<small>JSON path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
       </div>`;
     }
 
@@ -93,7 +93,7 @@ export class MappingView {
     const requiredAttribute = !!node.requires_attribute;
     const canHaveUnit = sensor && !mapping.store_in_attribute && (node.is_number || !!mapping.unit || mapping.conversion === "number");
     return `<div class="mapping-editor">
-      <label>Home Assistant entity name
+      <label>Entity name
         <input data-path="${escapeHtml(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
       </label>
       <label>Entity type
@@ -101,14 +101,13 @@ export class MappingView {
           <option value="sensor" ${sensor ? "selected" : ""}>Sensor</option>
           ${node.is_boolean || !sensor || node.kind === "null" || node.validConversions?.some(key => key !== "number") ? `<option value="binary_sensor" ${!sensor ? "selected" : ""}>Binary sensor</option>` : ""}
         </select>
-        <small>${mapping.platform === "binary_sensor" ? "Binary sensors are designed for simple Yes/No or On/Off values." : "Sensors hold a value such as text, a number, or a timestamp."}</small>
       </label>
-      ${sensor ? `<label class="check attribute-option"><input data-path="${escapeHtml(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute instead of the sensor state</b><small>Home Assistant sensor states are limited to 255 characters. Use this for long text or structured data.${requiredAttribute ? ` Required for this example (${escapeHtml(friendly)} cannot fit in a normal sensor state).` : ""}</small></span></label>` : ""}
+      ${sensor ? `<label class="check attribute-option"><input data-path="${escapeHtml(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute</b><small>${requiredAttribute ? `Required for ${escapeHtml(friendly)}. Sensor states are limited to 255 characters.` : "For long text or JSON. The sensor state becomes a timestamp."}</small></span></label>` : ""}
       ${structured ? `<button data-action="remove-mapping" data-path="${escapeHtml(node.path)}">Remove mapping</button>` : ""}
       ${this._formatControls(mapping, node)}
       ${canHaveUnit ? this._measurementControls(mapping) : ""}
       ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
-      ${this._technical ? `<small>Technical path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
+      ${this._technical ? `<small>JSON path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
     </div>`;
   }
 
@@ -163,13 +162,13 @@ export class MappingView {
     if (!root || !this._structured(root)) return "";
     const selected = this._editor.mappings.has("");
     const mapping = this._editor.mappings.get("");
-    return `<details class="advanced" ${selected ? "open" : ""}>
+    return `<details class="advanced" data-section="root" ${selected ? "open" : ""}>
       <summary>Advanced options</summary>
       <div class="advanced-body">
-        <p>Most people should choose individual values above. You can instead keep the complete JSON request as one sensor.</p>
+        <p>Keep the entire JSON request in a single sensor’s <code>value</code> attribute.</p>
         <button class="secondary ${mapping?.store_in_attribute ? "selected" : ""}" data-action="select-whole" data-path="">${mapping?.store_in_attribute ? "Remove entire-request sensor" : "Use the entire request as one sensor"}</button>
         ${selected ? this._mappingEditor(root, mapping) : ""}
-        ${this._technical ? `<small>Technical JSON Pointer for the entire document: <code>$</code> (internally an empty pointer).</small>` : ""}
+        ${this._technical ? `<small>JSON path: <code>$</code></small>` : ""}
       </div>
     </details>`;
   }
@@ -185,8 +184,7 @@ export class MappingView {
     return `<div class="mapping-step">
       <div class="mapping-intro">
         <div>
-          <h3>Choose what you want in Home Assistant</h3>
-          <p class="lead">Select individual values below. Groups and lists can also be kept whole when you need the complete structured data.</p>
+          <p class="lead">Select fields or keep a whole group or list as one sensor.</p>
           <small>Found ${leafCount} individual ${leafCount === 1 ? "value" : "values"}${containerCount ? ` and ${containerCount} ${containerCount === 1 ? "group/list" : "groups/lists"}` : ""}.</small>
         </div>
         <button class="secondary" data-action="technical">${this._technical ? "Hide technical details" : "Show technical details"}</button>
@@ -265,7 +263,7 @@ export class MappingView {
     const editor = this._editor;
     return `<div class="mapping-step">
       <p class="lead">Rename entities, edit known numeric units, or remove mappings. To discover fields or check a new format, provide an example.</p>
-      <div><button data-action="discover">Discover fields</button>${editor.draftId ? '<button data-action="resume-mappings">Review discovered fields</button>' : ""}</div>
+      <div><button data-action="discover">Add fields from JSON</button>${editor.draftId ? '<button data-action="resume-mappings">Review discovered fields</button>' : ""}</div>
       ${visibleMappings(editor).map((old) => {
         const path = escapeHtml(old.path);
         const field = editor.mappings.get(old.path);
@@ -275,7 +273,7 @@ export class MappingView {
         return `<section class="tree-node">
           <div class="entity-heading"><b>${escapeHtml(field.name)}${pending ? " · Pending addition" : ""}</b><small>${escapeHtml(field.path || "$")} · ${this._entityType(field)}</small></div>
           <div class="mapping-editor">
-            <label>Home Assistant entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
+            <label>Entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
             ${this._formatControls(field, this._index.byPath.get(old.path))}
             ${numeric ? this._measurementControls(field) : ""}
             <div><button data-action="remove-mapping" data-path="${path}">Remove mapping</button></div>

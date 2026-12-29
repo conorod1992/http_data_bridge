@@ -95,12 +95,12 @@ _NEW_SAMPLE_METHOD_SELECTOR = selector.SelectSelector(
     selector.SelectSelectorConfig(
         options=[
             selector.SelectOptionDict(
-                value=SAMPLE_METHOD_LIVE,
-                label="Capture a live request",
+                value=SAMPLE_METHOD_PASTE,
+                label="Paste JSON",
             ),
             selector.SelectOptionDict(
-                value=SAMPLE_METHOD_PASTE,
-                label="Paste example JSON",
+                value=SAMPLE_METHOD_LIVE,
+                label="Send a test request",
             ),
         ]
     )
@@ -114,11 +114,11 @@ _RECONFIGURE_SAMPLE_METHOD_SELECTOR = selector.SelectSelector(
             ),
             selector.SelectOptionDict(
                 value=SAMPLE_METHOD_LIVE,
-                label="Capture a live request to discover new fields",
+                label="Send a test request to add fields",
             ),
             selector.SelectOptionDict(
                 value=SAMPLE_METHOD_PASTE,
-                label="Paste example JSON to discover new fields",
+                label="Paste JSON to add fields",
             ),
         ]
     )
@@ -153,17 +153,11 @@ def _requires_attribute_storage(value: JsonValue) -> bool:
 
 
 def _storage_guidance(value: JsonValue) -> str:
-    """Build novice-facing guidance for the sensor storage step."""
+    """Explain storage constraints for the selected value."""
     if isinstance(value, dict):
-        return (
-            "This example is a JSON object, so attribute storage is required. "
-            "The sensor state will be the time the object was received."
-        )
+        return "Store this object in the value attribute."
     if isinstance(value, list):
-        return (
-            "This example is a JSON array, so attribute storage is required. "
-            "The sensor state will be the time the array was received."
-        )
+        return "Store this array in the value attribute."
     if reserved_state_warning({FIELD_PLATFORM: PLATFORM_SENSOR}, value):
         return (
             f"Home Assistant reserves the state `{value}`. "
@@ -176,10 +170,7 @@ def _storage_guidance(value: JsonValue) -> str:
             f"sensor states are limited to {MAX_LENGTH_STATE_STATE} characters, "
             "so attribute storage is required."
         )
-    return (
-        "Leave attribute storage off for a normal sensor state. Enable it when you "
-        "want the complete value kept in the sensor's value attribute instead."
-    )
+    return "Leave attribute storage off to use the value as the sensor state."
 
 
 class HttpDataBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -224,7 +215,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
     def __init__(self) -> None:
         """Initialize flow state."""
-        self._source_name = "Push source"
+        self._source_name = ""
         self._source_id = ""
         self._options = {}
         self._rotate = False
@@ -357,11 +348,21 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             errors=errors,
         )
 
+    @staticmethod
+    def _uses_attributes(fields: list[dict[str, Any]]) -> bool:
+        """Only attribute sensors use a timestamp as the state."""
+        return any(field.get(FIELD_STORE_IN_ATTRIBUTE) for field in fields)
+
+    @staticmethod
+    def _history_option(values: dict[str, Any]) -> dict:
+        key = vol.Optional("changes_only", default=values.get("changes_only", False))
+        return {key: selector.BooleanSelector()}
+
     def _source_schema(
         self, values: dict[str, Any], *, reconfigure: bool
     ) -> vol.Schema:
         """Build source settings schema."""
-        method_default = SAMPLE_METHOD_KEEP if reconfigure else SAMPLE_METHOD_LIVE
+        method_default = SAMPLE_METHOD_KEEP if reconfigure else SAMPLE_METHOD_PASTE
         method_selector = (
             _RECONFIGURE_SAMPLE_METHOD_SELECTOR
             if reconfigure
@@ -372,7 +373,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             {
                 vol.Required(
                     CONF_SOURCE_NAME,
-                    default=values.get(CONF_SOURCE_NAME, "Push source"),
+                    default=values.get(CONF_SOURCE_NAME, ""),
                 ): _TEXT_SELECTOR,
                 vol.Required(
                     CONF_SAMPLE_METHOD,
@@ -383,7 +384,7 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
                     default=values.get(CONF_STALE_AFTER, DEFAULT_STALE_AFTER),
                 ): _STALE_SELECTOR,
                 vol.Optional("partial", default=values.get("partial", False)): selector.BooleanSelector(),
-                vol.Optional("changes_only", default=values.get("changes_only", False)): selector.BooleanSelector(),
+                **(self._history_option(values) if self._uses_attributes(self._existing_fields()) else {}),
                 **({vol.Optional("rotate", default=values.get("rotate", False)): selector.BooleanSelector()} if reconfigure else {}),
                 vol.Required(
                     CONF_LOCAL_ONLY,
@@ -597,10 +598,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
             )
 
         type_guidance = (
-            "Binary sensor is recommended for JSON true/false and represents an "
-            "on/off state. Sensor stores the value as ordinary sensor data."
-            if is_boolean
-            else "This JSON value can be exposed as a Home Assistant sensor."
+            "Choose Binary sensor to display this as on or off."
+            if is_boolean else ""
         )
 
         return self.async_show_form(
@@ -711,6 +710,8 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
     ) -> SubentryFlowResult:
         """Show sender examples before saving a mapped source."""
         if user_input is not None:
+            if "changes_only" in user_input:
+                self._options["changes_only"] = user_input["changes_only"]
             return await self._finish_flow()
 
         assert self._sample_available
@@ -725,6 +726,12 @@ class HttpDataBridgeSourceFlow(ConfigSubentryFlow):
 
         return self.async_show_form(
             step_id="confirm",
+            # Existing attribute sources already saw this on the settings step.
+            data_schema=vol.Schema(
+                self._history_option(self._options)
+                if self._uses_attributes(fields) and not self._uses_attributes(self._existing_fields())
+                else {}
+            ),
             description_placeholders={
                 "webhook_url": url,
                 **await self.hass.async_add_executor_job(sender_examples, example_url, payload),
