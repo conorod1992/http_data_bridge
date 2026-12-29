@@ -1035,7 +1035,6 @@ class HttpDataBridgePanel extends HTMLElement {
       const result = await this._ws("source/save", data);
       editor.draftId = null;
       this._stopCapture();
-      this._editor = null;
       const previous = this._source(result.source_id);
       const source = {
         ...previous,
@@ -1059,9 +1058,11 @@ class HttpDataBridgePanel extends HTMLElement {
       else if (settingsOnly && data.local_only !== !!editor.baseline.local_only) {
         this._notice = "Network access changed. Check the URL in Webhook & examples before sending updates.";
       }
-      if (result.created || data.rotate) this._openSender(source, result);
-      this._render();
+      // Keep the disabled editor visible until the list can accept clicks.
+      // The saved snapshot above remains available if the refresh fails.
       await this._refreshAfterWrite();
+      this._editor = null;
+      if (result.created || data.rotate) this._openSender(source, result);
     } catch (error) {
       this._error = this._err(error);
       if (error?.code === "source_changed") editor.revisionConflict = true;
@@ -1084,7 +1085,8 @@ class HttpDataBridgePanel extends HTMLElement {
       "Enable entity", "Cancel", false)) return;
     this._busy = true;
     this._requestNumber += 1;
-    this._notice = "";
+    this._notice = `Enabling ${field.name}…`;
+    this._render();
     try {
       // Another admin can change a source between polls while confirmation is open.
       const refreshed = await this._fetchSources();
@@ -1127,15 +1129,14 @@ class HttpDataBridgePanel extends HTMLElement {
     try {
       await this._ws("source/delete", { source_id: id, revision: this._delete.revision });
       this._data = { ...this._data, sources: (this._data?.sources || []).filter((source) => source.source_id !== id) };
-      this._delete = null;
       this._notice = "Source deleted.";
       for (const set of this._cardToggles.values()) set.delete(id);
-      this._render();
       await this._refreshAfterWrite();
+      this._delete = null;
     } catch (error) {
       if (error?.code === "source_changed" || error?.code === "not_found") {
-        this._delete = null;
         await this._refreshAfterWrite();
+        this._delete = null;
         const latest = this._source(id);
         if (this._refreshError) {
           this._notice = "Deletion stopped. Refresh the list and review the current source.";
@@ -1752,7 +1753,7 @@ class HttpDataBridgePanel extends HTMLElement {
     let right = "";
     if (step === "settings" || step === "discover") {
       const saving = step === "settings" && this._editor.mode === "edit";
-      const saveLabel = this._editor.rotate ? "Save and replace URL" : "Save changes";
+      const saveLabel = this._busy ? "Saving…" : this._editor.rotate ? "Save and replace URL" : "Save changes";
       right = `<button class="primary" data-action="next" ${disabled}>${saving ? saveLabel : "Continue"}</button>`;
     }
     if (step === "sample") right = `<button class="primary" data-action="analyze" ${disabled}>Use these fields</button>`;
@@ -2004,7 +2005,7 @@ class HttpDataBridgePanel extends HTMLElement {
       <div class="modal-head"><h2 id="dialog-title" tabindex="-1">Delete source?</h2></div>
       ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
       <div class="modal-body"><p>This will remove <b>${escapeHtml(this._delete.name)}</b>, its webhook, ${this._delete.fields.length} mapping${this._delete.fields.length === 1 ? "" : "s"} and its HTTP Data Bridge entities. This cannot be undone.</p></div>
-      <div class="modal-footer"><button data-action="delete-cancel" data-initial>Cancel</button><button class="danger" data-action="delete-go" ${this._busy ? "disabled" : ""}>${this._busy ? "Deleting…" : "Delete source"}</button></div>
+      <div class="modal-footer"><button data-action="delete-cancel" data-initial ${this._busy ? "disabled" : ""}>Cancel</button><button class="danger" data-action="delete-go" ${this._busy ? "disabled" : ""}>${this._busy ? "Deleting…" : "Delete source"}</button></div>
     </section></div>`;
   }
 
@@ -2158,6 +2159,11 @@ class HttpDataBridgePanel extends HTMLElement {
         </footer>`);
     this._setMenuContext();
     page.inert = !!dialogKey;
+    if (this._busy && !dialogKey) {
+      // Enabling an entity runs directly on the source list.
+      for (const button of page.querySelectorAll("button")) button.disabled = true;
+      page.renderedHtml = null;
+    }
     if (background && sameDialog && !this._view) {
       this._renderSenderLive();
       return;

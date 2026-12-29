@@ -483,6 +483,12 @@ async def check_browser(hass, session, base, rpc, call):
                         await page.locator('[role="dialog"]').wait_for(state="hidden")
                         await page.wait_for_function("() => !panel._busy")
                         assert await item.locator('[data-action="preview"]').is_disabled()
+                        async with session.post(
+                            base + urlsplit(url).path, json={"temp": 99}
+                        ) as response:
+                            assert response.status == 503
+                            assert await response.json() == {"ok": False, "error": "source_changed"}
+                        record("Pending source edit rejected a POST with retryable 503")
                     finally:
                         release.set()
                 await hass.async_block_till_done()

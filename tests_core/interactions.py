@@ -202,7 +202,22 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[data-field="conversion"][data-path="/door"]').select_option("on_off")
     await page.locator('[data-field="preset"][data-path="/door"]').select_option("door")
     await click("review")
+    # Keep the second round trip open after HA has acknowledged the save.
+    # The source list should never invite clicks that the panel will ignore.
+    await page.evaluate("""() => {
+        const refresh = panel._refreshAfterWrite;
+        panel._refreshAfterWrite = async () => {
+            panel._refreshAfterWrite = refresh;
+            await new Promise(resolve => { window.finishRefresh = resolve; });
+            await refresh.call(panel);
+        };
+    }""")
     await click("save")
+    await page.wait_for_function("() => !!window.finishRefresh")
+    assert await page.locator('[data-action="save"]').is_disabled()
+    assert await page.locator('[data-action="back"]').is_disabled()
+    assert await item.evaluate("el => el.closest('[data-page]').inert")
+    await page.evaluate("() => { window.finishRefresh(); delete window.finishRefresh; }")
     await item.get_by_text("Humid", exact=True).wait_for()
     await discover("build")
     await page.locator('[data-builder-field="name"]').fill("speed")
@@ -312,8 +327,11 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[data-key="changesOnly"]').select_option("changed")
     await click("save")
     await page.locator('[role="dialog"]').wait_for(state="hidden")
+    # Save closes the dialog before Home Assistant finishes replacing the
+    # binary sensor. During that handover the webhook returns source_changed.
+    await item.locator('[data-action="preview"]:enabled').wait_for()
     updated = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
-    assert updated["changes_only"]
+    assert updated["changes_only"] and updated["preview_ready"] and updated["endpoint_ready"]
     await item.locator('[data-action="edit"]').click()
     assert await page.locator('[data-key="changesOnly"]').input_value() == "changed"
     await click("editor-cancel")
@@ -321,12 +339,14 @@ async def check_editor(page, item, session, base, call):
     assert door["attribute_backed"] and not door["conversion"] and not door["preset"]
 
     async with session.post(url, json={"door": {"state": "first"}}) as reply:
-        assert (await reply.json())["matched"] == 1
+        result = await reply.json()
+        assert reply.status == 200 and result.get("matched") == 1, (reply.status, result)
     await page.evaluate("() => panel._load(true)")
     await item.locator('[data-action="view"][data-path="/door"]').click()
     await page.locator(".value-view").filter(has_text="first").wait_for()
     async with session.post(url, json={"door": {"state": "second"}}) as reply:
-        assert (await reply.json())["matched"] == 1
+        result = await reply.json()
+        assert reply.status == 200 and result.get("matched") == 1, (reply.status, result)
     await page.evaluate("() => panel._load(true)")
     await page.locator(".modal").filter(has_text="A newer value").wait_for()
     assert not await page.locator(".value-view").count()

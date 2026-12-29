@@ -370,7 +370,14 @@ assert.deepEqual(requests, ["source/save", "sources"]);
 assert.equal(write._data.sources[0].endpoint_ready, true);
 assert.equal(write._notice, "Changes saved.");
 write._delete = source;
+const refreshList = write._refreshAfterWrite.bind(write);
+write._refreshAfterWrite = async () => {
+  assert.equal(write._delete, source, "keep the confirmation visible through the refresh");
+  assert.match(write._deleteModal(), /data-action="delete-cancel"[^>]+disabled/);
+  await refreshList();
+};
 await write._deleteSource();
+assert.equal(write._delete, null);
 assert.deepEqual(requests, ["source/save", "sources", "source/delete", "sources"]);
 assert.deepEqual(write._data.sources, []);
 assert.equal(write._notice, "Source deleted.");
