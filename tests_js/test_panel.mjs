@@ -64,7 +64,7 @@ assert.equal(panel._mappingView()._friendlyPreview(byPath.get("/online")), "Yes"
 assert.deepEqual(panel._mappingView()._children("/details").map((node) => node.path), ["/details/room"]);
 
 const mappingHtml = panel._mappingsStep();
-assert.match(mappingHtml, /Choose what you want in Home Assistant/);
+assert.match(mappingHtml, /Select fields or keep a whole group or list/);
 assert.match(mappingHtml, /Group containing 1 value/);
 assert.match(mappingHtml, /List containing 1 item/);
 assert.match(mappingHtml, /Advanced options/);
@@ -234,17 +234,192 @@ edits._editor.nodes = [{ path: "/online", kind: "string", preview: "yes" }];
 edits._primeMappings();
 assert.equal(edits._editor.mappings.size, 2, "sparse samples must retain existing mappings");
 assert.equal(edits._editor.mappings.get("/online").platform, "binary_sensor");
-assert.equal(edits._mappingError(), "", "an incompatible example does not invalidate a retained mapping");
+assert.equal(edits._mappingIssue(), null, "an incompatible example does not invalidate a retained mapping");
 edits._editor.reviewBack = "mappings";
 assert.match(edits._reviewStep(), /Missing from this example/);
 assert.match(edits._reviewStep(), /Incompatible example/);
 edits._editor.mappings.delete("/online");
 assert.match(edits._reviewStep(), /Remove<\/b>/);
 
+// Review and conflict detection should describe what is actually saved.
+{
+  const review = new Panel();
+  const field = { path: "/room", name: "Room temperature", platform: "sensor", unit: "°C" };
+  const editor = review._editor = review._newEditor({ ...source, fields: [field] }, "review");
+  const pending = editor.mappings.get(field.path);
+  pending.unit = " °C ";
+  pending.name = " Room temperature ";
+  assert.doesNotMatch(review._reviewStep(), /Unit from|Name from|will be unavailable/);
+  assert.match(review._reviewStep(), /<b>Keep<\/b>/);
+  assert.equal(review._hasEdits(editor), false);
+  assert.equal(pending.unit, " °C ", "review must not rewrite the editable draft");
+  pending.unit = " °F ";
+  assert.equal(review._hasEdits(editor), true);
+  assert.match(review._reviewStep(), /Unit from °C to °F\. This reading will be unavailable/);
+  pending.unit = "   ";
+  assert.match(review._reviewStep(), /Unit from °C to none\./);
+  let submitted;
+  review._ws = async (type, data) => {
+    if (type === "sources") return { sources: [] };
+    submitted = data.fields;
+    return { source_id: source.source_id };
+  };
+  await review._save();
+  assert.deepEqual(submitted, [{ path: "/room", name: "Room temperature", platform: "sensor" }]);
+}
+
 const generated = {
   ...source, enabled: true, endpoint_ready: true,
   example: { body: { lesson: { start: "example" } } },
 };
+// A late clipboard result must not confirm an updated webhook URL.
+{
+  const dashboard = new Panel();
+  dashboard._data = { sources: [generated] };
+  dashboard._updateFeedback = () => {};
+  const key = `source-copy:${generated.source_id}`;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let finish;
+  const clipboard = { writeText: () => new Promise(resolve => { finish = resolve; }) };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard } });
+  try {
+    const pending = dashboard._copy(generated.webhook_url, key, "Copied", generated.source_id);
+    const updated = { ...generated, webhook_url: "https://example.test/next" };
+    dashboard._ws = async () => ({ sources: [updated] });
+    await dashboard._fetchSources();
+    finish();
+    await pending;
+    assert.equal(dashboard._feedback.has(key), false);
+    clipboard.writeText = async () => {};
+    await dashboard._copy(updated.webhook_url, key, "Copied", updated.source_id);
+    await dashboard._fetchSources();
+    assert.equal(dashboard._feedbackText(key), "Copied", "an unchanged refresh preserves feedback");
+    dashboard._ws = async () => ({ sources: [] });
+    await dashboard._fetchSources();
+    assert.equal(dashboard._feedback.has(key), false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  }
+}
+
+// A waiting source can expose a copy action, never the secret in the card.
+{
+  const dashboard = new Panel();
+  const waiting = { ...generated, status: "waiting", name: "Study <test>" };
+  const button = /<button data-action="copy"[^>]*>/;
+  const card = dashboard._card(waiting);
+  assert.match(card, /Copy webhook URL for Study &lt;test&gt;/);
+  assert.doesNotMatch(card, /WEBHOOK_PLACEHOLDER|<test>/);
+  assert.doesNotMatch(card.match(button)[0], /disabled/);
+  const pending = { ...waiting, endpoint_ready: false, url_provisional: true };
+  assert.doesNotMatch(dashboard._card(pending), button);
+  assert.equal(dashboard._senderUrl(pending), "");
+  dashboard._refreshError = "Offline";
+  assert.match(dashboard._card(waiting).match(button)[0], /disabled/);
+  dashboard._refreshError = "";
+
+  const last_received = new Date(Date.now() - 180000).toISOString();
+  const empty = { ...waiting, status: "available", fields: [], last_received,
+    last_request: { at: last_received, result: "no_matches", total: 0, applied: 0 } };
+  const noFields = dashboard._card(empty);
+  assert.match(noFields, /Choose Edit entities to add fields/);
+  assert.match(noFields, /data-action="preview"[^>]+disabled/);
+  assert.doesNotMatch(noFields, /Check fields|Check the JSON paths/);
+  assert.match(dashboard._observation(empty, true), /Request received at/);
+  assert.doesNotMatch(dashboard._observation(empty, true), /0 of 0|No configured fields/);
+  const stale = dashboard._card({ ...waiting, status: "stale", last_received, overdue: true,
+    last_request: { result: "rejected", reason: "payload_too_large" } });
+  assert.equal(stale.match(/Update overdue/g).length, 1);
+  assert.match(stale, /Latest request rejected/);
+  assert.match(stale, /Expected within 90 seconds/);
+  assert.match(dashboard._card({ ...waiting, enabled: false, status: "disabled", endpoint_ready: false }),
+    /Turn this source back on in Source settings/);
+  const disabled = dashboard._card({ ...pending, preview_ready: false, integration_status: "disabled" });
+  assert.match(disabled, /Enable the integration to test JSON/);
+  assert.match(disabled, /Open integration in Home Assistant/);
+
+  dashboard._hass = { states: { "sensor.study": { attributes: { unit_of_measurement: "°F" } } } };
+  const active = { ...waiting, status: "available", last_received,
+    fields: [{ ...source.fields[0], unit: "°C", entity_id: "sensor.study", value: 18.2, available: true },
+      { ...source.fields[1], value: false, available: true }] };
+  assert.match(dashboard._card(active), /Sent in °C. Home Assistant shows °F/);
+  assert.match(dashboard._card(active), />Off</);
+  const large = {...active, fields:Array.from({length:10}, (_, i) => ({
+    ...active.fields[0], path:`/v${i}`, name:`Reading ${i}`,
+  })), last_request:{result:"partial", applied:8, total:10, retained:1,
+    unmatched:{6:"retained", 9:"expected_number"}}};
+  assert.match(dashboard._card(large), /Show all 10 readings · Check Reading 9/);
+  dashboard._cardToggles.get("all-readings").add(large.source_id);
+  assert.match(dashboard._card(large), /<tr data-reveal[^>]*data-path="\/v9"/);
+  dashboard._cardToggles.get("all-readings").clear();
+  large.last_request.warnings = {7:"reserved_unknown"};
+  assert.match(dashboard._card(large), /Show all 10 readings · 2 more to check/);
+
+  // The card and backend must agree on age despite an incorrect client clock.
+  const skew = new Panel();
+  skew._ws = async () => ({sources:[], server_time:"2020-12-01T00:02:00Z"});
+  await skew._fetchSources();
+  const elapsed = new Intl.RelativeTimeFormat(undefined, {numeric:"always"}).format(-2, "minute");
+  assert.equal(skew._elapsed("2020-12-01T00:00:00Z"), elapsed);
+  assert.doesNotMatch(dashboard._card(active), /<code>|data-action="copy-id"/);
+  dashboard._cardToggles.get("details").add(source.source_id);
+  const details = dashboard._card(active);
+  assert.match(details, /<code>sensor.study<\/code>/);
+  assert.match(details, /Copy ID for Next lesson/);
+  assert.match(details, /<code>false<\/code>/);
+}
+
+// Re-check ownership and the disabling reason after the administrator confirms.
+{
+  const dashboard = new Panel();
+  const field = { ...source.fields[1], disabled: true, can_enable: true, entity_id: "binary_sensor.online" };
+  dashboard._data = { entry_id: "bridge", sources: [{ ...generated, fields: [field] }] };
+  const entry = { config_entry_id: "bridge", platform: "http_data_bridge",
+    unique_id: "lesson:/online", disabled_by: "user" };
+  const calls = [];
+  let current = entry;
+  dashboard._hass = { connection: { sendMessagePromise: async (request) => {
+    calls.push(request);
+    return request.type.endsWith("/get") ? current : {};
+  } } };
+  dashboard._render = () => {};
+  dashboard.shadowRoot.querySelector = () => null;
+  const originalSources = dashboard._data;
+  let latestSources = originalSources;
+  dashboard._ws = async type => {
+    assert.equal(type, "sources");
+    return latestSources;
+  };
+  dashboard._refreshAfterWrite = async () => {};
+  dashboard._confirm = async () => false;
+  await dashboard._enableEntity("lesson", "/online");
+  assert.equal(calls.length, 0);
+  dashboard._confirm = async () => true;
+  for (const edit of [{revision: "changed"}, {fields: [{...field, can_enable: false}]},
+    {fields: [{...field, entity_id: "binary_sensor.renamed"}]}]) {
+    const changed = {...originalSources.sources[0], ...edit};
+    latestSources = {...originalSources, sources: [changed]};
+    await dashboard._enableEntity("lesson", "/online");
+    assert.match(dashboard._notice, /entity or source changed/);
+    assert.equal(calls.length, 0, "source changed before the registry check");
+    dashboard._data = originalSources;
+  }
+  latestSources = originalSources;
+  for (const change of [{ config_entry_id: "other" }, { platform: "other" },
+    { unique_id: "lesson:/other" }, { disabled_by: "device" }, { disabled_by: null }]) {
+    current = { ...entry, ...change };
+    await dashboard._enableEntity("lesson", "/online");
+    assert.match(dashboard._notice, /Could not enable/);
+  }
+  assert.ok(calls.every((request) => request.type === "config/entity_registry/get"));
+  current = entry;
+  await dashboard._enableEntity("lesson", "/online");
+  assert.deepEqual(calls.at(-1), {
+    type: "config/entity_registry/update", entity_id: field.entity_id, disabled_by: null,
+  });
+  assert.match(dashboard._notice, /Online enabled/);
+}
 edits._openSender(generated);
 assert.ok(edits._sender.builder.generatedJson);
 const shareable = edits._builderCode(edits._sender.builder, "WEBHOOK_URL", edits._sender.syntheticJson);
@@ -253,7 +428,7 @@ assert.doesNotMatch(shareable.code, /Next lesson|WEBHOOK_PLACEHOLDER/);
 assert.match(edits._builderCode(edits._sender.builder, generated.webhook_url).code, /WEBHOOK_PLACEHOLDER/);
 edits._openSender({ ...generated, example: { body: null, inferred: true } });
 assert.equal(edits._sender.builder.json, "null");
-assert.match(edits._senderModal(), /shapes or types in the synthetic example were inferred/);
+assert.match(edits._senderModal(), /Some were inferred from existing fields/);
 
 const write = new Panel();
 write._hass = {};
@@ -270,10 +445,52 @@ assert.deepEqual(requests, ["source/save", "sources"]);
 assert.equal(write._data.sources[0].endpoint_ready, true);
 assert.equal(write._notice, "Changes saved.");
 write._delete = source;
+const refreshList = write._refreshAfterWrite.bind(write);
+write._refreshAfterWrite = async () => {
+  assert.equal(write._delete, source, "keep the confirmation visible through the refresh");
+  assert.match(write._deleteModal(), /data-action="delete-cancel"[^>]+disabled/);
+  await refreshList();
+};
 await write._deleteSource();
+assert.equal(write._delete, null);
 assert.deepEqual(requests, ["source/save", "sources", "source/delete", "sources"]);
 assert.deepEqual(write._data.sources, []);
 assert.equal(write._notice, "Source deleted.");
+
+const network = new Panel();
+network._data = {sources:[generated]};
+network._editor = network._newEditor(generated, "settings");
+network._editor.localOnly = false;
+network._ws = async type => type === "sources"
+  ? {sources:[{...generated, local_only:false}]}
+  : {source_id:generated.source_id, created:false};
+await network._save();
+assert.match(network._notice, /Network access changed.*Webhook & examples/);
+
+// A committed change and the list refresh are separate operations. A lost
+// refresh cannot establish whether the webhook or any reading is available.
+const interrupted = new Panel();
+interrupted._hass = {};
+const other = {...generated, source_id:"other"};
+interrupted._data = {sources:[generated, other]};
+interrupted._editor = interrupted._newEditor(generated, "settings");
+interrupted._editor.name = "Renamed";
+interrupted._ws = async type => {
+  if (type === "sources") throw Error("Offline");
+  return {source_id:generated.source_id, created:false, revision:"saved"};
+};
+await interrupted._save();
+const [pendingSource, unchangedSource] = interrupted._data.sources;
+assert.equal(unchangedSource, other);
+assert.equal(pendingSource.name, "Renamed");
+assert.match(interrupted._card(pendingSource), /Refresh to see/);
+assert.doesNotMatch(interrupted._card(pendingSource), /Unavailable|Starting|No entities|Delete source/);
+assert.equal(interrupted._observation(pendingSource), "");
+const committed = {...generated, revision:"saved", name:"Renamed"};
+interrupted._ws = async () => ({sources:[committed, other]});
+await interrupted._load();
+assert.equal(interrupted._data.sources[0], committed);
+assert.doesNotMatch(interrupted._card(committed), /Refresh to see/);
 
 async function requestBody(tab, code) {
   if (tab === "javascript") {
@@ -352,8 +569,30 @@ await senderAction("sender-restore");
 swapping._data.sources[0].revision = "third";
 await senderAction("sender-review");
 assert.equal(swapping._sender.previousJson, payload);
-assert.doesNotMatch(restoredDescription, /This example uses synthetic values/);
+assert.doesNotMatch(restoredDescription, /Uses sample values/);
 assert.match(restoredDescription, /private values/);
+
+// Two independently edited versions need an explicit choice on the next review.
+swapping._sender.builder.json = '{"edited":true}';
+swapping._data.sources[0].revision = "fourth";
+swapping._confirm = async () => false;
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, payload);
+assert.equal(swapping._sender.builder.json, '{"edited":true}');
+assert.ok(swapping._senderBlocked());
+swapping._copy = async text => assert.equal(text, payload);
+await senderAction("sender-copy-previous");
+swapping._confirm = async () => {
+  swapping._data.sources = [{...exactSource, revision:"fifth"}];
+  return true;
+};
+await senderAction("sender-review");
+assert.ok(swapping._senderBlocked(), "another change during confirmation requires fresh review");
+assert.equal(swapping._sender.previousJson, payload);
+swapping._confirm = async () => true;
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, '{"edited":true}');
+assert.equal(swapping._senderBlocked(), false);
 
 const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
 exactRows.rows = [{ name: "id", type: "number", value: "9007199254740993" }];
@@ -380,6 +619,35 @@ assert.equal(pending.staleDuration, "180");
 assert.equal(pending.name, "Current settings");
 assert.equal(pending.revision, "latest");
 assert.equal(pending.draftId, "pending-draft");
+
+const settings = new Panel();
+settings._editor = settings._newEditor();
+assert.equal(settings._hasEdits(settings._editor), false);
+assert.match(settings._settingsStep(), /value="paste" checked/);
+assert.doesNotMatch(settings._settingsStep(), /data-key="changesOnly"/);
+assert.doesNotMatch(settings._settingsStep(), /data-key="rotate"/);
+settings._editor.sample = '{"private":true}';
+assert.equal(settings._hasEdits(settings._editor), true);
+settings._editor = settings._newEditor(source);
+assert.equal(settings._hasEdits(settings._editor), false);
+settings._editor.mappings.get("/online").name = "Edited";
+assert.equal(settings._hasEdits(settings._editor), true);
+settings._editor.mappings.get("/online").name = "Online";
+assert.equal(settings._hasEdits(settings._editor), false);
+settings._editor = settings._newEditor({
+  ...source, changes_only: true, partial: true,
+  fields: [{path:"/data", platform:"sensor", name:"Data", attribute_backed:true}],
+});
+assert.match(settings._settingsStep(), /value="changed" selected/);
+assert.match(settings._settingsStep(), /90 seconds after its own last update/);
+settings._editor.staleMode = "never";
+assert.match(settings._settingsStep(), /until you send it again/);
+settings._editor.staleMode = "duration";
+settings._editor.staleDuration = "3600";
+assert.match(settings._settingsStep(), /value="3600" selected>1 hour/);
+settings._editor.customDuration = true;
+assert.match(settings._settingsStep(), /value="duration" selected>Custom/);
+assert.match(settings._settingsStep(), /data-key="stale"[^>]+value="3600"/);
 
 const timeout = new Panel();
 timeout._editor = timeout._newEditor(source);
@@ -425,6 +693,35 @@ const cancelled = [];
 replacement._ws = async (type) => cancelled.push(type);
 await replacement._closeEditor();
 assert.deepEqual(cancelled, ["source/draft/cancel"]);
+async function resumeHidden(panel, user = "owner", entry_id = "one") {
+  panel._data = {entry_id: "one"};
+  panel._hass = oldTab._hass;
+  document.hidden = true;
+  panel.disconnectedCallback();
+  document.hidden = false;
+  const next = new Panel();
+  next.isConnected = true;
+  next._hass = {user: {id: user}};
+  next._ws = async () => ({entry_id, sources:[{...generated, revision:"new"}]});
+  await next._load();
+  return next;
+}
+
+const testDraft = new Panel();
+testDraft._preview = {source: generated, raw: '{"a":1}', outcomes:[{action:"update"}]};
+const restoredTest = await resumeHidden(testDraft);
+assert.equal(restoredTest._preview.raw, '{"a":1}');
+assert.equal(restoredTest._preview.outcomes, undefined);
+assert.match(restoredTest._preview.notice, /Source changed/);
+const senderDraft = new Panel();
+senderDraft._openSender(generated);
+senderDraft._sender.builder.json = '{"a":2}';
+const restoredSender = await resumeHidden(senderDraft);
+assert.equal(restoredSender._sender.builder.json, '{"a":2}');
+assert.ok(restoredSender._senderBlocked(), "review is needed before copying after a source change");
+assert.equal((await resumeHidden(restoredSender, "other"))._sender, null);
+assert.equal((await resumeHidden(restoredTest, "owner", "two"))._preview, null);
+
 const offline = new Panel();
 let attempts = 0;
 offline._ws = async () => { attempts++; throw Error("offline"); };
@@ -478,6 +775,23 @@ function liveEditor() {
   return view;
 }
 
+// Leaving live capture must not let a late cancellation navigate a newer draft.
+const leaving = liveEditor();
+let finishCancel;
+leaving._ws = (type, {draft_id}) => {
+  assert.equal(type, "source/draft/cancel");
+  assert.equal(draft_id, "temporary");
+  return new Promise(resolve => { finishCancel = resolve; });
+};
+leaving._back();
+assert.equal(leaving._editor.step, "settings");
+assert.equal(leaving._editor.captureId, null);
+assert.equal(leaving._editor.builder.url, "");
+leaving._editor.step = "sample";
+finishCancel();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(leaving._editor.step, "sample");
+
 const manual = liveEditor();
 const discarded = [];
 manual._ws = async (type, data) => {
@@ -489,7 +803,7 @@ await manual._prepareSample('{"temp":21}');
 assert.deepEqual(discarded, ["temporary"], "a manual example should retire its unused setup URL");
 assert.equal(manual._editor.draftId, "manual");
 assert.equal(manual._editor.captureUrl, null);
-await manual._back();
+manual._back();
 assert.equal(manual._editor.step, "build");
 
 const racing = liveEditor();
@@ -508,6 +822,14 @@ rejectSample(new Error("Connection interrupted"));
 await prepare;
 assert.ok(racing._captureTimer, "a failed manual example must resume polling");
 racing._stopCapture();
+racing._ws = async () => { throw new Error("Status offline"); };
+await racing._pollCapture();
+assert.match(racing._captureStatus(), /Status offline/);
+racing._ws = async () => ({captured: false, expires_in: 35});
+await racing._pollCapture();
+assert.doesNotMatch(racing._captureStatus(), /Status offline/);
+assert.match(racing._draftStatus(), /1 min/);
+assert.equal(racing._error, "Connection interrupted", "poll recovery cannot erase the manual submission error");
 racing._ws = async () => ({captured: true, nodes: []});
 await racing._pollCapture();
 assert.equal(racing._editor.draftId, "temporary", "a successful capture should keep its own draft");
@@ -590,9 +912,43 @@ changed._editor = changed._newEditor({
 }, "mappings");
 changed._editor.nodes = [{path:"/door", kind:"string", validConversions:["on_off"]}];
 changed._editor.mappings.get("/door").conversion = "";
-assert.match(changed._mappingError(), /true or false/);
+assert.match(changed._mappingIssue().message, /true or false/);
 changed._editor.nodes = [];
-assert.equal(changed._mappingError(), "", "settings edits still work without a sample");
+assert.equal(changed._mappingIssue(), null, "settings edits still work without a sample");
+
+const numericText = new Panel();
+numericText._editor = numericText._newEditor({
+  ...source, fields:[{path:"/flow", name:"Flow", platform:"sensor", example_kind:"string"}],
+}, "entities");
+const flow = numericText._editor.mappings.get("/flow");
+Object.assign(flow, {conversion:"number", unit:"m³"});
+assert.equal(numericText._mappingIssue(), null);
+flow.conversion = "";
+assert.equal(numericText._mappingIssue().field, "unit");
+assert.match(numericText._mappingIssue().message, /Numeric text/);
+flow.unit = " ";
+assert.equal(numericText._mappingIssue(), null);
+flow.unit = "m³";
+numericText._editor.nodes = [{path:"/flow", kind:"number", is_number:true}];
+assert.equal(numericText._mappingIssue(), null);
+
+const formats = new Panel();
+formats._data = {presets:{temperature:{label:"Temperature", units:["°C"]}}};
+formats._editor = formats._newEditor({
+  ...source, fields:[{path:"/reading", name:"Reading", platform:"sensor", preset:"timestamp", example_kind:"string"}],
+}, "mappings");
+formats._editor.nodes = [{path:"/reading", kind:"number", is_number:true, preview:"42"}];
+const reading = formats._editor.mappings.get("/reading");
+for (const render of [() => formats._mappingsStep(), () => formats._entitiesStep()]) {
+  reading.preset = "timestamp";
+  assert.equal(render().match(/data-field="preset"/g)?.length, 1);
+  assert.match(render(), /Time format/);
+  reading.preset = "";
+  assert.match(render(), /Measurement preset/);
+}
+reading.name = " ";
+assert.equal(formats._mappingIssue().field, "name");
+assert.equal(formats._mappingIssue().path, "/reading");
 
 // A background refresh must invalidate old mapping results without losing input.
 const inspector = new Panel();
@@ -605,7 +961,7 @@ const revised = {...source, revision:"next", name:"Revised", partial:true, field
 inspector._ws = async () => ({sources:[revised]});
 await inspector._load(true);
 assert.equal(inspector._preview.raw, proposed);
-assert.doesNotMatch(inspector._previewModal(), /Would update|Paste a complete/);
+assert.doesNotMatch(inspector._previewModal(), /Would update|Missing fields would become unavailable/);
 assert.match(inspector._previewModal(), /Revised/);
 assert.match(inspector._previewModal(), /Source changed/);
 inspector._ws = async () => ({outcomes:[{action:"update"}]});

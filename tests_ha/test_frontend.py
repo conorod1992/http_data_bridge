@@ -58,6 +58,7 @@ async def test_admin_sources_api_reports_selected_values_only(
     assert source["local_only"] is True
     assert source["stale_after"] == 120
     assert source["last_received"] is not None
+    assert result["server_time"] >= source["last_received"]
     assert "test-http-data-bridge-webhook" in source["webhook_url"]
 
     by_path = {field["path"]: field for field in source["fields"]}

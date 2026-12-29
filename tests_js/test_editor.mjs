@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  acceptSample, exampleProblem, exampleWarning, backStep, changeBuilderMode, draftTimeLeft,
+  acceptSample, exampleProblem, exampleWarning, backStep, changeBuilderMode, draftDeadline, draftTimeLeft,
   newBuilder, newEditor, savedMappings, visibleMappings,
 } from "../custom_components/http_data_bridge/frontend/editor.js";
 import {
@@ -41,6 +41,12 @@ assert.equal(exampleProblem({conversion:"number"}, {kind:"number", is_number:tru
 assert.equal(exampleProblem({preset:"timestamp"}, {kind:"null"}), "");
 assert.match(exampleProblem({preset:"energy_increasing", conversion:"number"},
   {kind:"string", preview:"-2", validConversions:["number"]}), /non-negative/);
+const longNumber = {kind:"string", preview:"-0.00…", truncated:true, requires_attribute:true, validConversions:["number"]};
+const counter = {preset:"energy_increasing", conversion:"number", unit:"kWh"};
+assert.equal(exampleProblem(counter, longNumber), "");
+assert.match(exampleProblem(counter, {...longNumber, negative_number:true}), /non-negative/);
+assert.match(exampleProblem({}, longNumber), /Numeric text/);
+assert.equal(exampleProblem({preset:"timestamp"}, {...longNumber, timestamp:true, validConversions:[]}), "");
 
 const nodes = [{ path: "", kind: "object" }];
 for (let index = 0; index < 4000; index++) nodes.push({ path: `/key_${index}`, kind: "number" });
@@ -73,12 +79,22 @@ for (const method of ["paste", "build", "live"]) {
 }
 assert.equal(draftTimeLeft(expires, Date.parse(expires) - 1000), 1);
 assert.equal(draftTimeLeft(expires, Date.parse(expires) + 10), 0);
+// A browser clock ahead of the server must not block a newly prepared example.
+const deadline = draftDeadline({expires_at: "2001-01-01T00:00:00Z", expires_in: 900});
+assert.equal(draftTimeLeft(deadline), 900);
+assert.equal(draftTimeLeft(deadline, deadline - 1200), 2);
+assert.equal(draftTimeLeft(deadline, deadline), 0);
+assert.equal(draftDeadline({expires_at: expires}), expires);
 const tree = treeIndex(nodes);
 assert.equal(tree, treeIndex(editor.nodes));
 assert.equal(tree.leaves, 4000);
 assert.equal(tree.children.get("").length, 4000);
 assert.equal(tree.byPath.get("/key_3999"), nodes.at(-1));
 assert.deepEqual(searchNodes(nodes, "KEY_3999"), [nodes.at(-1)]);
+const exact = {path: "/key", kind: "number"};
+const similar = searchNodes([...nodes, exact], "/key");
+assert.equal(similar[0], exact, "an exact pointer must be reachable before Show more");
+assert.deepEqual(similar.slice(1), nodes.slice(1), "keep the other matches in payload order");
 const first = visibleGroup(editor, "", tree.children.get(""));
 assert.ok(first.visible.length < 100);
 assert.equal(first.more + first.visible.length, 4000);

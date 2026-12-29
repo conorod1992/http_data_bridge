@@ -325,8 +325,9 @@ async def check_browser(hass, session, base, rpc, call):
     listing = (await rpc({"type": "get_panels"}))["result"]["http-data-bridge"]
     assert listing["require_admin"]
     module = listing["config"]["_panel_custom"]["module_url"]
-    record("Admin panel with versioned URL", "?v=" in module)
-    assert module.startswith("/http_data_bridge_static/") and "?v=" in module
+    parent, version, name = module.rsplit("/", 2)
+    assert parent == "/http_data_bridge_static" and version and name == "http-data-bridge-panel.js"
+    record("Admin panel with versioned asset directory", True)
     fixture = """<!doctype html><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>body{margin:0;--primary-text-color:#202124;--secondary-text-color:#555;--primary-color:#007fab;
@@ -351,6 +352,14 @@ async def check_browser(hass, session, base, rpc, call):
                 )
                 await page.goto(base + "/audit-fixture")
                 await page.expose_function("hdbCall", rpc)
+                # Simulate the old module still in a tab's module cache after
+                # upgrading. A query on the entry script alone won't isolate it.
+                legacy = base + "/http_data_bridge_static/mapping-view.js"
+                await page.route(legacy, lambda route: route.fulfill(
+                    content_type="text/javascript", body="export const legacy = true;",
+                ))
+                assert await page.evaluate("url => import(url).then(m => m.legacy)", legacy)
+                await page.unroute(legacy)
                 await page.add_script_tag(url=base + module, type="module")
                 await page.wait_for_function("() => !!customElements.get('http-data-bridge-panel')")
                 await page.evaluate("""() => {
@@ -405,6 +414,15 @@ async def check_browser(hass, session, base, rpc, call):
                     and "not-selected" not in private
                 )
                 assert urlsplit(url).path.startswith("/api/webhook/")
+                # The waiting card and the sender dialog each have a URL action.
+                item = page.locator("section.card").filter(has_text="Office")
+                await page.locator('.url [data-action="copy"]').click()
+                assert await page.evaluate("window.copied") == url
+                await page.keyboard.press("Escape")
+                await page.evaluate("window.copied = ''")
+                await item.locator('[data-action="copy"]').click()
+                assert await page.evaluate("window.copied") == url
+                await item.locator('[data-action="sender"]').click()
                 async with session.post(
                     base + urlsplit(url).path,
                     data='{"temp":22,"online":true,"order_id":9007199254740993}',
@@ -415,7 +433,7 @@ async def check_browser(hass, session, base, rpc, call):
                 assert "3 of 3" in observation, observation
                 await page.keyboard.press("Escape")
                 await page.locator('[role="dialog"]').wait_for(state="hidden")
-                item = page.locator("section.card").filter(has_text="Office")
+                assert not await item.locator('[data-action="copy"]').count()
                 panel_value = (
                     await item.locator("tbody tr")
                     .filter(has_text="Order")
@@ -428,6 +446,12 @@ async def check_browser(hass, session, base, rpc, call):
                 id_entity = er.async_get(hass).async_get_entity_id(
                     "sensor", DOMAIN, source["source_id"] + ":/order_id"
                 )
+                await item.locator('[data-action="details"]').click()
+                await item.locator('tbody tr').filter(has_text="Order").locator(
+                    '[data-action="copy-id"]'
+                ).click()
+                assert await page.evaluate("window.copied") == id_entity
+                await item.locator('[data-action="details"]').click()
                 record(
                     "First POST applied 3/3, shareable and private copy checks passed.",
                     "Unit in review",
@@ -468,6 +492,12 @@ async def check_browser(hass, session, base, rpc, call):
                         await page.locator('[role="dialog"]').wait_for(state="hidden")
                         await page.wait_for_function("() => !panel._busy")
                         assert await item.locator('[data-action="preview"]').is_disabled()
+                        async with session.post(
+                            base + urlsplit(url).path, json={"temp": 99}
+                        ) as response:
+                            assert response.status == 503
+                            assert await response.json() == {"ok": False, "error": "source_changed"}
+                        record("Pending source edit rejected a POST with retryable 503")
                     finally:
                         release.set()
                 await hass.async_block_till_done()
@@ -488,8 +518,15 @@ async def check_browser(hass, session, base, rpc, call):
                 assert '"unavailable"' in feedback and "attribute storage" in feedback
                 assert hass.states.get(id_entity).state == "9007199254740993"
                 await click("preview-close")
-                from interactions import check_editor, check_sender, check_stale_delete
+                await page.locator("dialog [data-confirm]").click()
+                from interactions import (
+                    check_editor,
+                    check_sender,
+                    check_settings,
+                    check_stale_delete,
+                )
 
+                await check_settings(page, item)
                 await check_editor(page, item, session, base, call)
                 await check_sender(page, item, call)
                 await check_stale_delete(page, item, call)
@@ -499,7 +536,7 @@ async def check_browser(hass, session, base, rpc, call):
                 await page.locator('[role="dialog"]').wait_for(state="hidden")
                 await hass.async_block_till_done()
                 assert len((await call("sources"))["sources"]) == 1
-                await page.evaluate("asset=>import(asset)", base + module + "&second=1")
+                await page.evaluate("asset=>import(asset)", base + module + "?second=1")
                 await page.locator('[data-action="reload-panel"]').wait_for()
                 record("Browser JS errors", len(errors))
                 assert not errors, errors[:1]

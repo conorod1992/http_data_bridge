@@ -404,6 +404,24 @@ async def test_prepare_pasted_sample_returns_mapping_metadata(
     assert cancel["success"] is True
 
 
+def test_numeric_text_metadata_uses_full_values():
+    """Preview length and HA's raw state limit do not apply after conversion."""
+    sample = {
+        "negative": "-0." + "0" * 100 + "1",
+        "positive": "3." + "1" * 300,
+        "zero": "-1." + "9" * 100 + "e-700",
+        "invalid": "3." + "1" * 300 + "text",
+    }
+    nodes = {node["path"]: node for node in management._sample_nodes(sample)}
+    for path in ("/negative", "/positive", "/zero"):
+        assert nodes[path]["truncated"]
+        assert nodes[path]["validConversions"] == ["number"]
+    assert nodes["/negative"]["negative_number"]
+    assert nodes["/positive"]["requires_attribute"]
+    assert "negative_number" not in nodes["/zero"]
+    assert "validConversions" not in nodes["/invalid"]
+
+
 async def test_prepare_null_root_sample_is_not_confused_with_missing_sample(
     hass: HomeAssistant,
     hass_ws_client,
@@ -662,6 +680,13 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
     draft_id = started["result"]["draft_id"]
     assert "panel-capture-webhook" in started["result"]["capture_url"]
     assert started["result"]["expires_at"]
+    assert 0 < started["result"]["expires_in"] <= 900
+    with patch.object(management, "monotonic", return_value=management.monotonic() + 120):
+        waiting = await _ws_call(ws_client, {
+            "type": f"{DOMAIN}/source/capture/status", "draft_id": draft_id,
+        })
+    assert not waiting["result"]["captured"]
+    assert 0 < waiting["result"]["expires_in"] <= 780
     assert "panel-capture-webhook" in await _webhook_ids(ws_client)
 
     client: TestClient = await hass_client()
@@ -688,6 +713,8 @@ async def test_panel_live_capture_uses_temporary_endpoint_and_cancel_removes_it(
         "type": f"{DOMAIN}/source/draft/renew", "draft_id": draft_id,
     })
     assert renewed["result"]["expires_at"] >= status["result"]["expires_at"]
+    for result in (status["result"], renewed["result"]):
+        assert waiting["result"]["expires_in"] < result["expires_in"] <= 900
     assert {node["path"] for node in status["result"]["nodes"]} >= {
         "",
         "/message",

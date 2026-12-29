@@ -40,7 +40,7 @@ export function newEditor(source, step, builder) {
     revision: source?.revision,
     baseline: source,
     step,
-    name: source?.name || "Push source",
+    name: source?.name || "",
     partial: !!source?.partial,
     changesOnly: !!source?.changes_only,
     rotate: false,
@@ -49,8 +49,8 @@ export function newEditor(source, step, builder) {
     staleMode: source?.stale_after ? "duration" : "never",
     staleDuration: String(source?.stale_after || 300),
     durationError: "",
-    method: source ? "paste" : "build",
-    sample: '{\n  "temperature": 21.4,\n  "online": true\n}',
+    method: "paste",
+    sample: "",
     draftId: null,
     expiresAt: null,
     expired: false,
@@ -66,6 +66,8 @@ export function newEditor(source, step, builder) {
     visibleCounts: new Map(),
     search: "",
     existing,
+    openFields: new Set(existing.length === 1 ? [existing[0].path] : []),
+    entitySearch: "",
     mappings: new Map(existing.map((field) => [field.path, { ...field }])),
     builder,
   };
@@ -85,7 +87,7 @@ export function changeBuilderMode(builder, mode) {
 
 export function acceptSample(editor, result) {
   editor.draftId = result.draft_id;
-  editor.expiresAt = result.expires_at;
+  editor.expiresAt = draftDeadline(result);
   editor.expired = false;
   editor.renewError = "";
   editor.renewing = false;
@@ -126,11 +128,23 @@ export function backStep(editor) {
   return editor.mode === "edit" ? "discover" : "settings";
 }
 
-export function draftTimeLeft(expiresAt, now = Date.now()) {
-  if (!expiresAt) return null;
-  return Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000));
+// Compare elapsed time on the same clock. Older servers only supply an ISO date.
+export function draftDeadline(result) {
+  return Number.isFinite(result.expires_in)
+    ? performance.now() + result.expires_in * 1000 : result.expires_at;
 }
 
+export function draftTimeLeft(expiresAt, now) {
+  if (expiresAt == null) return null;
+  const ms = typeof expiresAt === "number"
+    ? expiresAt - (now ?? performance.now()) : Date.parse(expiresAt) - (now ?? Date.now());
+  return Math.max(0, Math.ceil(ms / 1000));
+}
+
+// Compare and review the same text that Save sends, without changing the draft.
+export function normalizedMapping(field) {
+  return { ...field, name: field.name.trim(), unit: (field.unit || "").trim() };
+}
 
 export function typeChanged(mapping, old) {
   return mapping.platform !== old.platform || mapping.store_in_attribute !== old.store_in_attribute;
@@ -158,14 +172,18 @@ export function exampleWarning(mapping, node) {
 export function exampleProblem(mapping, node) {
   if (!node) return "Missing from this example";
   if (node.kind === "null") return "";
-  if (mapping.preset === "timestamp" && !node.timestamp) return "Incompatible example. Send an ISO 8601 timestamp with a time zone.";
-  if (mapping.preset === "energy_increasing" && !node.truncated && Number(node.preview) < 0) {
+  if (mapping.preset === "timestamp") return node.timestamp ? "" : "Incompatible example. Send an ISO 8601 timestamp with a time zone.";
+  if (mapping.preset === "energy_increasing" && (node.negative_number || (!node.truncated && Number(node.preview) < 0))) {
     return "Incompatible example. An increasing energy meter needs a non-negative reading.";
   }
   if (mapping.conversion && node.validConversions?.includes(mapping.conversion)) return "";
   if (mapping.conversion === "number" && !node.is_number) return "Incompatible example. Send a number or a numeric string.";
   if (mapping.platform === "binary_sensor" && !node.is_boolean) return "Incompatible example. This entity needs true or false.";
-  if (node.requires_attribute && !mapping.store_in_attribute) return "Incompatible example. This value needs attribute storage.";
+  if (node.requires_attribute && !mapping.store_in_attribute) {
+    if (node.validConversions?.includes("number")) return "Choose Numeric text or store the full text in an attribute.";
+    if (node.timestamp) return "Choose the ISO 8601 time format or store the full text in an attribute.";
+    return "Incompatible example. This value needs attribute storage.";
+  }
   if (mapping.unit && !node.is_number) return "Incompatible example. A sensor with a unit needs a number.";
   if (mapping.exampleKind && mapping.exampleKind !== node.kind) return `Example type changed to ${technicalType(node)}.`;
   return "";

@@ -72,6 +72,9 @@ async def _enter_pasted_sample(
 ) -> dict:
     """Enter source settings and one pasted setup sample."""
     result = await _start_source_flow(hass, parent)
+    schema = result["data_schema"].schema
+    assert "changes_only" not in schema
+    assert next(key for key in schema if key == CONF_SAMPLE_METHOD).default() == SAMPLE_METHOD_PASTE
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"],
         user_input={
@@ -173,6 +176,7 @@ async def test_pasted_sample_creates_native_mapping_subentry(
             },
         )
         assert result["step_id"] == "confirm"
+        assert "changes_only" not in result["data_schema"].schema
         assert "generated-webhook-id" in result["description_placeholders"]["webhook_url"]
 
         result = await hass.config_entries.subentries.async_configure(
@@ -252,11 +256,13 @@ async def test_structured_root_can_be_stored_in_sensor_attribute(
             result["flow_id"], user_input={FIELD_STORE_IN_ATTRIBUTE: True}
         )
         assert result["step_id"] == "confirm"
+        assert "changes_only" in result["data_schema"].schema
         result = await hass.config_entries.subentries.async_configure(
-            result["flow_id"], user_input={}
+            result["flow_id"], user_input={"changes_only": True}
         )
 
     source = next(iter(parent.subentries.values()))
+    assert source.data["changes_only"]
     assert source.data[CONF_FIELDS] == [
         {
             FIELD_PATH: "",
@@ -778,7 +784,10 @@ async def test_native_examples_need_a_host_and_integral_timeout(hass, entry_fact
 
 
 async def test_native_rotation_is_opt_in(hass, entry_factory):
-    parent = entry_factory(local_only=True)
+    parent = entry_factory(local_only=True, fields=[{
+        FIELD_PATH: "/data", FIELD_NAME: "Data", FIELD_PLATFORM: PLATFORM_SENSOR,
+        FIELD_STORE_IN_ATTRIBUTE: True,
+    }])
     source = parent.subentries["test-source-subentry"]
     original = source.data[CONF_WEBHOOK_ID]
     flow = await parent.start_subentry_reconfigure_flow(hass, source.subentry_id)

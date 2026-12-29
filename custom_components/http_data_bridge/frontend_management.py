@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 import json
+from time import monotonic
 from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
@@ -49,6 +50,7 @@ from .examples import field_shape, mapped_sample_json, sender_example
 from .helpers import (
     IntegerOutOfRange,
     JsonValue,
+    converted_value,
     get_by_pointer,
     iter_json_nodes,
     json_kind,
@@ -93,15 +95,20 @@ class FrontendDraft:
     capture_error: str | None = None
     cancel_expiry: Callable[[], None] | None = None
     expires_at: str = ""
+    deadline: float = 0
     nodes: list[dict[str, Any]] | None = None
     save_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def expiry(self) -> dict[str, str | float]:
+        """Keep the original timestamp and a countdown independent of wall clocks."""
+        return {"expires_at": self.expires_at, "expires_in": max(0.0, self.deadline - monotonic())}
 
     def metadata(self) -> dict[str, Any]:
         """Build the mapping tree only once, regardless of polling or retries."""
         if self.nodes is None:
             self.nodes = _sample_nodes(self.sample)
         return {
-            "draft_id": self.draft_id, "expires_at": self.expires_at, "nodes": self.nodes,
+            "draft_id": self.draft_id, **self.expiry(), "nodes": self.nodes,
         }
 
 
@@ -170,13 +177,19 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
         is_boolean = isinstance(value, bool)
         is_number = isinstance(value, (int, float)) and not is_boolean
         formats = []
-        if isinstance(value, str) and len(value) <= 255:
-            if value.lower() in ("on", "off"):
+        negative_text = False
+        if isinstance(value, str):
+            if value.casefold() in ("on", "off"):
                 formats.append("on_off")
-            elif value.lower() in ("true", "false"):
+            elif value.casefold() in ("true", "false"):
                 formats.append("true_false")
-            elif not mapping_value_problem({"platform":"sensor", "conversion":"number"}, value):
-                formats.append("number")
+            else:
+                # The preview may be shortened. Check the original text with
+                # the same conversion that will run on incoming requests.
+                number = converted_value({"conversion": "number"}, value)
+                if isinstance(number, (int, float)):
+                    formats.append("number")
+                    negative_text = number < 0
         elif isinstance(value, int) and not is_boolean and value in (0, 1):
             formats.append("zero_one")
         nodes.append(
@@ -189,6 +202,7 @@ def _sample_nodes(sample: JsonValue) -> list[dict[str, Any]]:
                 "kind": json_kind(value),
                 "is_boolean": is_boolean,
                 **({"validConversions": formats} if formats else {}),
+                **({"negative_number": True} if negative_text else {}),
                 **({"timestamp": True} if timestamp_value(value) else {}),
                 **({"reserved_state": True} if reserved_state_warning({FIELD_PLATFORM: PLATFORM_SENSOR}, value) else {}),
                 "is_number": is_number,
@@ -222,6 +236,7 @@ def _renew_draft(hass: HomeAssistant, draft: FrontendDraft) -> None:
     """Only explicit admin activity extends a mapping session."""
     if draft.cancel_expiry:
         draft.cancel_expiry()
+    draft.deadline = monotonic() + _DRAFT_TTL_SECONDS
     draft.expires_at = (
         dt_util.utcnow() + timedelta(seconds=_DRAFT_TTL_SECONDS)
     ).isoformat()
@@ -507,7 +522,7 @@ async def websocket_capture_start(
             msg["id"],
             {
                 "draft_id": draft.draft_id,
-                "expires_at": draft.expires_at,
+                **draft.expiry(),
                 "capture_url": url,
                 "endpoint_kind": "local" if local_only else "cloud" if cloudhook_url else "home_assistant",
             },
@@ -537,7 +552,7 @@ async def websocket_capture_status(
         connection.send_result(
             msg["id"], {
                 "captured": False, "rejection": draft.capture_error,
-                "expires_at": draft.expires_at,
+                **draft.expiry(),
             }
         )
         return
@@ -592,7 +607,7 @@ async def websocket_draft_renew(
         connection.send_error(msg["id"], "not_found", "Example expired")
         return
     _renew_draft(hass, draft)
-    connection.send_result(msg["id"], {"expires_at": draft.expires_at})
+    connection.send_result(msg["id"], draft.expiry())
 
 
 @websocket_api.websocket_command(
@@ -701,7 +716,7 @@ async def _async_save(
     source_id_arg = str(msg.get("source_id", "")).strip()
     old_subentry = _source_by_id(entry, source_id_arg) if source_id_arg else None
     if source_id_arg and old_subentry is None:
-        connection.send_error(msg["id"], "not_found", "Push source not found")
+        connection.send_error(msg["id"], "not_found", "Source not found")
         return
     expected_revision = msg.get("revision")
     if old_subentry and expected_revision != source_revision(old_subentry.title, old_subentry.data):
@@ -740,7 +755,7 @@ async def _async_save(
         private_json = mapped_sample_json(draft.sample, fields)
         sample_fields = (
             {"sample_json": private_json} if private_json is not None
-            else {"sample_warning": "The selected setup values could not fit in a usable example. The working example uses synthetic values."}
+            else {"sample_warning": "The selected values did not fit. This example uses sample values instead."}
         )
 
     options = {key: msg[key] for key in ("partial", "changes_only") if key in msg}
@@ -813,7 +828,7 @@ async def _async_save(
                 _parent_entry(hass) is not entry
                 or entry.subentries.get(old_subentry.subentry_id) is not old_subentry
             ):
-                connection.send_error(msg["id"], "not_found", "Push source not found")
+                connection.send_error(msg["id"], "not_found", "Source not found")
                 return
             if draft is not None and _drafts(hass).get(draft.draft_id) is not draft:
                 connection.send_error(msg["id"], "sample_required", "Example expired")
@@ -889,7 +904,7 @@ async def websocket_source_delete(
 
     subentry = _source_by_id(entry, str(msg["source_id"]))
     if subentry is None:
-        connection.send_error(msg["id"], "not_found", "Push source not found")
+        connection.send_error(msg["id"], "not_found", "Source not found")
         return
 
     if msg["revision"] != source_revision(subentry.title, subentry.data):

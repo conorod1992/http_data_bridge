@@ -28,8 +28,8 @@ python tests_core/smoke.py --history --browser --shell
 The script copies the integration into a temporary directory, starts Core on loopback and uses disposable credentials and synthetic readings. It needs no running Home Assistant installation, real device or Cloud subscription. Run without options for the basic setup, POST, reload and removal check. Add any of these options for more coverage.
 
 - `--history` verifies that Recorder stores timestamps and omits the large attribute value.
-- `--browser` exercises the installed panel in Chromium, Firefox and WebKit through a test page connected to the real Home Assistant WebSocket. It covers discovery, drafts, copying, preview, multiple admins and narrow screens.
-- `--shell` loads the Home Assistant dashboard in Chromium, including the mobile sidebar, entity details, preview, live capture, webhook feedback and removal. Set `BRIDGE_SCREENSHOTS` to an output directory for screenshots of synthetic data.
+- `--browser` exercises the installed panel in Chromium, Firefox and WebKit through a test page connected to the real Home Assistant WebSocket. It checks text contrast for the primary and source settings actions in light and dark themes. It covers all three setup methods, custom timeouts, missing fields, draft recovery, keyboard navigation, entity editing and search, copying URLs and entity IDs, JSON testing, multiple admins and narrow screens. It also checks module loading after an upgrade, clock differences, long numeric text and focus when a new reading resolves a warning.
+- `--shell` loads the Home Assistant dashboard in Chromium, including the mobile sidebar, first-screen readings and setup choices at 360 px, entity details, re-enabling a disabled sensor, JSON testing, live capture, webhook feedback and removal. Set `BRIDGE_SCREENSHOTS` to an output directory for screenshots of synthetic data.
 
 ## JavaScript and sender checks
 
