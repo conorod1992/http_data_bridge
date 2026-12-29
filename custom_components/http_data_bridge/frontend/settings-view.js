@@ -74,6 +74,7 @@ export function historySetting(editor) {
 
 export function settingsView(editor) {
   const add = editor.mode === "add";
+  const accessChanged = !add && editor.localOnly !== !!editor.baseline?.local_only;
   return `<div class="form">
     <label>Source name
       <input data-key="name" required value="${escapeHtml(editor.name)}" placeholder="e.g. Garden weather station">
@@ -82,7 +83,7 @@ export function settingsView(editor) {
     <div class="options">
       ${add ? "" : `<label class="check"><input data-key="enabled" type="checkbox" ${editor.enabled ? "checked" : ""}>Enable source</label>`}
       <label class="check"><input data-key="local" type="checkbox" aria-describedby="access-hint" ${editor.localOnly ? "checked" : ""}>Local network only</label>
-      <small id="access-hint" class="indented">${editor.localOnly ? "Only senders on your local network can use this URL." : "Anyone who can reach the webhook and knows the URL can send updates. Keep the URL private."}</small>
+      <small id="access-hint" class="indented">${editor.localOnly ? "Only senders on your local network can use this URL." : "Anyone who can reach the webhook and knows the URL can send updates. Keep the URL private."}${accessChanged ? " The webhook URL may change. Check Webhook &amp; examples after saving." : ""}</small>
     </div>
     ${add ? `<details data-section="updates" class="settings-section" ${editor.durationError ? "open" : ""}>
       <summary>Update settings</summary>

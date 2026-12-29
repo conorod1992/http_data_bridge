@@ -60,18 +60,46 @@ async def check_settings(page, item):
     await item.locator('[data-action="edit"]').click()
     name = page.locator('[data-key="name"]')
     original = await name.input_value()
+    access = page.locator('[data-key="local"]')
+    await access.click()
+    assert "URL may change" in await page.locator("#access-hint").inner_text()
+    await access.click()
+    assert "URL may change" not in await page.locator("#access-hint").inner_text()
     await name.fill("Unfinished name")
     await page.keyboard.press("Escape")
     await page.locator("dialog [data-confirm]").wait_for()
     await page.keyboard.press("Escape")
     await page.locator("dialog").wait_for(state="detached")
     assert await name.input_value() == "Unfinished name"
+
+    # A slow save must not accept further edits and silently drop them. On
+    # failure the draft should be intact and ready for another attempt.
+    await page.evaluate("""() => {
+        const original = panel._ws;
+        panel._ws = (type, data) => {
+            if (type !== "source/save") return original.call(panel, type, data);
+            panel._ws = original;
+            return new Promise((_, reject) => {
+                window.failSave = () => reject(new Error("Retry this save"));
+            });
+        };
+    }""")
+    await page.locator('[data-action="next"]').click()
+    await page.locator('[data-key="name"]:disabled').wait_for()
+    assert await page.locator('[data-key="enabled"]').is_disabled()
+    await page.evaluate("() => { window.failSave(); delete window.failSave; }")
+    await page.locator("#editor-error").filter(has_text="Retry this save").wait_for()
+    assert await name.is_editable() and await name.input_value() == "Unfinished name"
     await name.fill(original)
     await page.keyboard.press("Escape")
     await page.locator('[role="dialog"]').wait_for(state="hidden")
 
     await page.locator('[data-action="add"]').first.click()
+    await page.locator('[data-action="next"]').click()
+    assert await name.get_attribute("aria-invalid") == "true"
+    assert await name.get_attribute("aria-describedby") == "editor-error"
     await name.fill("Long name " * 30)
+    assert not await page.locator("#editor-error").count()
     await page.locator('details[data-section="updates"] summary').click()
     mode = page.locator('[data-key="stale-mode"]')
     await mode.select_option("3600")
@@ -92,7 +120,7 @@ async def check_settings(page, item):
     footer = await page.locator(".modal-footer").bounding_box()
     assert body["height"] >= 120 and footer["y"] + footer["height"] <= 360
     await page.set_viewport_size({"width": 360, "height": 780})
-    raw = '{"id":"00001","energy":23}'
+    raw = '\n{"id":"00001","energy":23}'
     await sample.fill(raw)
     await page.locator('[data-action="editor-cancel"]').click()
     await page.locator('dialog [value="cancel"]').click()
@@ -100,6 +128,8 @@ async def check_settings(page, item):
     await page.locator('[data-action="back"]').click()
     await page.locator('details[data-section="updates"] summary').click()
     assert await seconds.input_value() == "75"
+    await page.locator('[data-action="next"]').click()
+    assert await sample.input_value() == raw
     await page.keyboard.press("Escape")
     await page.locator("dialog [data-confirm]").click()
     await page.locator('[role="dialog"]').wait_for(state="hidden")
@@ -225,6 +255,16 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[data-key="entity-search"]').fill("speed")
     assert await page.locator(".entity-heading").count() == 1
     await page.locator(".entity-heading").click()
+    entity_name = page.locator('[data-path="/speed"][data-field="name"]')
+    await entity_name.fill("")
+    await page.locator(".entity-heading").click()
+    await page.locator('[data-key="entity-search"]').fill("online")
+    await click("review")
+    assert await entity_name.evaluate("el => el.matches(':focus')")
+    assert await entity_name.get_attribute("aria-invalid") == "true"
+    assert "/speed" in await page.locator("#editor-error").inner_text()
+    await entity_name.fill("Speed")
+    assert not await page.locator("#editor-error").count()
     await page.locator('[data-path="/speed"][data-field="unit"]').select_option("W")
     await click("review")
     await page.locator(".review-list").filter(has_text="next compatible update").wait_for()
@@ -241,7 +281,18 @@ async def check_editor(page, item, session, base, call):
     await click("builder-toggle")
     await page.locator('[data-mode="json"]').click()
     nested = '{"door":{"open":true}}'
-    await page.locator("[data-builder-json]").fill(nested)
+    draft = page.locator("[data-builder-json]")
+    # Editing and then undoing the edit must not leave the newly generated
+    # code (or the same validation error) hidden by an earlier render.
+    for raw, output in [("{", "[data-builder-error]"), (nested, "[data-builder-output] pre")]:
+        await draft.fill(raw)
+        await click("builder-generate")
+        await page.locator(output).first.wait_for()
+        await draft.fill("{}")
+        assert not await page.locator(output).first.is_visible()
+        await draft.fill(raw)
+        await click("builder-generate")
+        await page.locator(output).first.wait_for()
     await click("builder-use")
     await page.locator('[data-key="search"]').wait_for()
     status = await page.evaluate(
@@ -342,7 +393,7 @@ async def check_editor(page, item, session, base, call):
     # long token and verify that the text fits the selection column.
     await page.set_viewport_size({"width": 360, "height": 780})
     await discover("paste")
-    payload = {f"x{i}": i for i in range(4000)}
+    payload = {f"x3999_{i}" if i < 100 else f"x{i}": i for i in range(4000)}
     payload["x3999"] = "LongToken" * 24
     await analyze_large("Flat", payload)
     await page.locator('[data-action="show-more"]').first.wait_for()
@@ -357,14 +408,53 @@ async def check_editor(page, item, session, base, call):
       return measurements.sort((a,b)=>a-b)[3];
     }""")
     print("4,000 fields, median visible HTML render (ms)", timing, flush=True)
-    await page.locator('[data-key="search"]').fill("x3999")
+    await page.locator('[data-key="search"]').fill("/x3999")
     await click("expand-value")
     preview = page.locator(".leaf-select span").first
     await preview.filter(has_text=payload["x3999"]).wait_for()
     assert await preview.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     assert await page.locator(".modal-body").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     await click("technical")
-    await page.locator(".technical").filter(has_text="/x3999").wait_for()
+    assert await page.locator(".technical code").first.inner_text() == "/x3999"
+    await page.locator('[data-field="selected"][data-path="/x3999"]').check()
+    end_name = page.locator('[data-field="name"][data-path="/x3999"]')
+    await end_name.fill(" ")
+    await page.locator('[data-key="search"]').fill("")
+    assert not await end_name.count()
+    await click("review")
+    assert await end_name.evaluate("el => el.matches(':focus')")
+    await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
+
+    # CR/LF and NUL/replacement-character keys must stay distinct across
+    # HTML parsing, selection and editing. Use a real server-produced tree.
+    await discover("paste")
+    unusual = {"a\rb": 1, "a\nb": 2, "c\0d": 3, "c\ufffdd": 4}
+    await analyze_large("Special keys", unusual)
+    for i in range(len(unusual)):
+        await page.locator('[data-field="selected"]').nth(i).check()
+        await page.locator('[data-field="name"]').nth(i).fill(f"Field {i}")
+    selected = await page.evaluate("""() => panel._editor.nodes
+        .filter(node => node.path)
+        .map(({path}) => [path, panel._editor.mappings.get(path)?.name])""")
+    assert selected == [[f"/{key}", f"Field {i}"] for i, key in enumerate(unusual)], selected
+    await click("review")
+    await page.locator(".review-list").filter(has_text="Field 3").wait_for()
+    await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
+
+    # Expanding a deep tree should not consume the entire input width.
+    await discover("paste")
+    deep = {"reading": 42}
+    for _ in range(120):
+        deep = {"g": deep}
+    await analyze_large("Deep", deep)
+    await page.locator('[data-key="search"]').fill("reading")
+    await page.locator('[data-field="selected"]').check()
+    await page.locator('[data-key="search"]').fill("")
+    leaf = page.locator('.depth-5 [data-field="name"]')
+    assert (await leaf.bounding_box())["width"] >= 160
+    assert await page.locator(".modal-body").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     await click("editor-cancel")
     await page.locator("dialog [data-confirm]").click()
 
@@ -392,7 +482,7 @@ async def check_sender(page, item, call):
     await page.keyboard.press("Tab")
     assert await page.locator("[data-sender-code]").evaluate("el => el.matches(':focus')")
     await page.locator("[data-sender-edit] summary").click()
-    raw = '{"working_copy":9007199254740993}'
+    raw = '\n{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
     description = page.locator("[data-sender-description]")
     assert "private values" in await description.inner_text()

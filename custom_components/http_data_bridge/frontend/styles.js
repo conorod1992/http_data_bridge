@@ -255,7 +255,9 @@ export function panelStyles() {
     .selected-node { border-color: var(--accent); }
     .container-head { display: flex; gap: 6px; padding: 8px; flex-wrap: wrap; }
     .container-title { flex: 1; display: flex; gap: 10px; border: 0; padding: 5px; text-align: start; }
-    .children { display: grid; gap: 8px; padding: 0 10px 10px 28px; }
+    .children { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 0 10px 10px 28px; }
+    /* Stop both padding and borders accumulating in deeply nested JSON. */
+    .container-node.depth-5 { border-inline: 0; border-radius: 0; }
     .depth-5>.children { padding-inline: 0; }
     .empty-child { padding: 12px; color: var(--muted); }
     .mapping-editor {
@@ -324,7 +326,7 @@ export function panelStyles() {
       .mapping-list .row { align-items: flex-start; }
       .mapping-editor { grid-template-columns: minmax(0, 1fr); }
       .container-head>.secondary { margin-inline-start: 20px; }
-      .children { padding-inline: 8px; }
+      .children { padding-inline: 5px; }
       .builder-labels { display: none; }
       .builder-row { grid-template-columns: 1fr 1fr 44px; }
       .builder-row>input:first-child { grid-column: 1/-1; }

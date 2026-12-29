@@ -1,9 +1,9 @@
 // Source summaries and readings. Keep private webhook URLs out of this markup.
-import { escapeHtml as html } from "./mapping-view.js";
+import { escapeHtml as html, escapePath } from "./mapping-view.js";
 import { durationLabel } from "./settings-view.js";
 
 export function previewHelp(source) {
-  if (source.preview_ready !== false) return "";
+  if (source.preview_ready !== false) return source.fields?.length === 0 ? "Choose Edit entities to add fields before testing JSON." : "";
   if (source.integration_status === "disabled") return "Enable the integration to test JSON.";
   if (source.endpoint_failed || source.integration_status === "not_loaded") return "Load the integration to test JSON.";
   return "You can test JSON once Home Assistant finishes applying the settings.";
@@ -14,7 +14,7 @@ function badge(source, status) {
   if (source.endpoint_ready && (source.status === "available" || source.status === "waiting")) {
     if (source.overdue) return ["Update overdue", "attention"];
     if (request?.result === "rejected") return ["Request rejected", "attention"];
-    if (request?.result === "no_matches") return ["Check fields", "attention"];
+    if (request?.result === "no_matches" && request.total !== 0) return ["Check fields", "attention"];
     if (request?.warnings || (request?.result === "partial" && request.applied + request.retained < request.total)) {
       return ["Check fields", "attention"];
     }
@@ -46,14 +46,14 @@ function reading(source, field, view) {
   const name = html(field.name);
   if (field.disabled) {
     if (field.can_enable) {
-      return `<button data-action="enable-entity" data-id="${id}" data-path="${html(field.path)}"
+      return `<button data-action="enable-entity" data-id="${id}" data-path="${escapePath(field.path)}"
         aria-label="Enable entity ${name} in ${html(source.name)}" ${view.offline ? "disabled" : ""}>Enable entity</button>`;
     }
     return '<span class="muted">Disabled in Home Assistant</span>';
   }
   if (!field.available) return '<span class="muted">Unavailable</span>';
   if (field.attribute_backed) {
-    return `<button data-action="view" data-id="${id}" data-path="${html(field.path)}"
+    return `<button data-action="view" data-id="${id}" data-path="${escapePath(field.path)}"
       aria-label="View value for ${name} in ${html(source.name)}">View value</button>`;
   }
   if (field.value === null) return '<span class="muted">Unknown</span>';
@@ -73,7 +73,7 @@ function details(field, source, view) {
   const conversion = data?.conversions?.[field.conversion] || field.conversion;
   const description = [type, preset, conversion].filter(Boolean).map(html).join(" · ");
   return `<small class="field-meta">
-    <code>${html(field.path || "Entire request")}</code>
+    <code>${escapePath(field.path || "Entire request")}</code>
     ${field.entity_id ? `<code>${html(field.entity_id)}</code>
       <button data-action="copy-id" class="quiet" data-id="${html(field.entity_id)}"
         data-feedback="copy-id:${html(field.entity_id)}" data-label="Copy ID"
@@ -117,7 +117,7 @@ function guidance(source, view) {
   let message = "";
   if (request?.result === "rejected") {
     message = `${source.overdue ? "Latest request rejected. " : ""}${view.rejection}`;
-  } else if (request?.result === "no_matches") {
+  } else if (request?.result === "no_matches" && request.total !== 0) {
     message = "No configured fields matched this request. Check the JSON paths and value types.";
   } else if (source.overdue && source.last_received) {
     message = "Check that your sender is using the URL in Webhook &amp; examples.";
@@ -155,7 +155,7 @@ export function sourceCard(source, view) {
         <caption class="sr-only">${name} · Latest readings in the sender’s units</caption>
         <thead class="sr-only"><tr><th>Entity</th><th>Latest reading</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>` : '<p>No entities yet. Choose Edit entities to add fields.</p>'}
+      </table>` : '<p>No entities yet.</p>'}
       ${fields.length > 6 ? button("all-readings", view.all ? "Show fewer readings" : `Show all ${fields.length} readings`, `aria-expanded="${view.all}" class="quiet"`) : ""}
       <div class="source-actions">
         ${button("edit", "Source settings")}

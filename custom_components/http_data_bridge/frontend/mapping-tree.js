@@ -33,7 +33,7 @@ export function treeIndex(nodes) {
 export function searchNodes(nodes, query, expanded = new Set()) {
   const term = query.trim().toLowerCase();
   const openGroups = new Set();
-  return nodes.filter((node) => {
+  const results = nodes.filter((node) => {
     if (!node.path && ["object", "array"].includes(node.kind)) return false;
     // Nodes arrive in parent-first order. An expanded result already renders
     // its children, so those controls must not also appear at the top level.
@@ -43,6 +43,10 @@ export function searchNodes(nodes, query, expanded = new Set()) {
     if ((nested || matches) && expanded.has(node.path)) openGroups.add(node.path);
     return matches && !nested;
   });
+  // An exact pointer should stay on the first page even with many similar keys.
+  const exact = results.findIndex((node) => node.path === query);
+  if (exact > 0) results.unshift(...results.splice(exact, 1));
+  return results;
 }
 
 export function visibleGroup(editor, key, nodes) {

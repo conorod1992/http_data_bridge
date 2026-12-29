@@ -11,6 +11,17 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
+// HTML parsing replaces NUL and normalizes line endings. Preserve those keys
+// as JSON strings. A normal JSON pointer is empty or begins with a slash.
+export function escapePath(path) {
+  return escapeHtml(/[\0\r\n]/.test(path) ? JSON.stringify(path) : path);
+}
+
+export function controlPath(element) {
+  const path = element.dataset.path;
+  return path?.startsWith('"') ? JSON.parse(path) : path;
+}
+
 export class MappingView {
   constructor(editor, expanded = new Set(), technical = false, presets = {}, options = {}) {
     this._editor = editor;
@@ -81,40 +92,38 @@ export class MappingView {
     if (structured && mapping.store_in_attribute) {
       return `<div class="mapping-editor structured-editor">
         <label>Entity name
-          <input data-path="${escapeHtml(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
+          <input data-path="${escapePath(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
         </label>
         <div class="info-box"><b>Store JSON in an attribute</b><span>The selected ${node.path === "" ? "request" : node.kind === "array" ? "list" : "group"} is stored in the sensor's <code>value</code> attribute. Choose the sensor timestamp at review.</span></div>
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
-        ${this._technical ? `<small>JSON path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
+        ${this._technical ? `<small>JSON path: <code>${escapePath(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
       </div>`;
     }
 
     const sensor = mapping.platform === "sensor";
     const requiredAttribute = !!node.requires_attribute;
-    const canHaveUnit = sensor && !mapping.store_in_attribute && (node.is_number || !!mapping.unit || mapping.conversion === "number");
     return `<div class="mapping-editor">
       <label>Entity name
-        <input data-path="${escapeHtml(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
+        <input data-path="${escapePath(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
       </label>
       <label>Entity type
-        <select data-path="${escapeHtml(node.path)}" data-field="platform">
+        <select data-path="${escapePath(node.path)}" data-field="platform">
           <option value="sensor" ${sensor ? "selected" : ""}>Sensor</option>
           ${node.is_boolean || !sensor || node.kind === "null" || node.validConversions?.some(key => key !== "number") ? `<option value="binary_sensor" ${!sensor ? "selected" : ""}>Binary sensor</option>` : ""}
         </select>
       </label>
-      ${sensor ? `<label class="check attribute-option"><input data-path="${escapeHtml(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute</b><small>${requiredAttribute ? `Required for ${escapeHtml(friendly)}. Sensor states are limited to 255 characters.` : "For long text or JSON. The sensor state becomes a timestamp."}</small></span></label>` : ""}
-      ${structured ? `<button data-action="remove-mapping" data-path="${escapeHtml(node.path)}">Remove mapping</button>` : ""}
+      ${sensor ? `<label class="check attribute-option"><input data-path="${escapePath(node.path)}" data-field="store" type="checkbox" ${mapping.store_in_attribute ? "checked" : ""} ${requiredAttribute && mapping.store_in_attribute ? "disabled" : ""}><span><b>Store value in an attribute</b><small>${requiredAttribute ? `Required for ${escapeHtml(friendly)}. Sensor states are limited to 255 characters.` : "For long text or JSON. The sensor state becomes a timestamp."}</small></span></label>` : ""}
+      ${structured ? `<button data-action="remove-mapping" data-path="${escapePath(node.path)}">Remove mapping</button>` : ""}
       ${this._formatControls(mapping, node)}
-      ${canHaveUnit ? this._measurementControls(mapping) : ""}
       ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}
-      ${this._technical ? `<small>JSON path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
+      ${this._technical ? `<small>JSON path: <code>${escapePath(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>` : ""}
     </div>`;
   }
 
   _nodeGroup(key, nodes, depth = 0) {
     const { visible, more } = visibleGroup(this._editor, key, nodes);
     const rows = visible.map((node) => this._nodeHtml(node, depth)).join("");
-    return rows + (more > 0 ? `<button data-action="show-more" data-path="${escapeHtml(key)}">Show more (${more} remaining)</button>` : "");
+    return rows + (more > 0 ? `<button data-action="show-more" data-path="${escapePath(key)}">Show more (${more} remaining)</button>` : "");
   }
 
   _nodeHtml(node, depth = 0) {
@@ -126,7 +135,7 @@ export class MappingView {
     const expandedText = full?.path === node.path;
     const preview = expandedText ? full.value : this._friendlyPreview(node);
     const technical = this._technical || this._editor.search?.trim()
-      ? `<small class="technical">Path: <code>${escapeHtml(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>`
+      ? `<small class="technical">Path: <code>${escapePath(node.path || "$")}</code> · ${escapeHtml(technicalType(node))}</small>`
       : "";
 
     if (structured) {
@@ -137,10 +146,10 @@ export class MappingView {
         : "";
       return `<div class="tree-node container-node depth-${Math.min(depth, 5)}">
         <div class="container-head">
-          <button class="container-title" data-action="toggle-node" data-path="${escapeHtml(node.path)}" aria-expanded="${expanded}">
+          <button class="container-title" data-action="toggle-node" data-path="${escapePath(node.path)}" aria-expanded="${expanded}">
             <span aria-hidden="true">${expanded ? "▾" : "▸"}</span><span><b>${escapeHtml(name)}</b><small>${escapeHtml(preview)}</small>${technical}</span>
           </button>
-          <button class="secondary ${mapping?.store_in_attribute ? "selected" : ""}" data-action="select-whole" data-path="${escapeHtml(node.path)}">${mapping?.store_in_attribute ? `Remove whole ${noun} sensor` : `Use entire ${noun} as one sensor`}</button>
+          <button class="secondary ${mapping?.store_in_attribute ? "selected" : ""}" data-action="select-whole" data-path="${escapePath(node.path)}">${mapping?.store_in_attribute ? `Remove whole ${noun} sensor` : `Use entire ${noun} as one sensor`}</button>
         </div>
         ${selected ? this._mappingEditor(node, mapping) : ""}
         ${expanded ? `<div class="children">${children || '<div class="empty-child">This group is empty.</div>'}</div>` : ""}
@@ -149,10 +158,10 @@ export class MappingView {
 
     return `<div class="tree-node leaf-node depth-${Math.min(depth, 5)} ${selected ? "selected-node" : ""}">
       <label class="leaf-select">
-        <input type="checkbox" data-path="${escapeHtml(node.path)}" data-field="selected" ${selected ? "checked" : ""}>
+        <input type="checkbox" data-path="${escapePath(node.path)}" data-field="selected" ${selected ? "checked" : ""}>
         <span><b>${escapeHtml(name)}</b><small>Example value · ${escapeHtml(preview)}</small>${technical}</span>
       </label>
-      ${node.truncated ? `<button data-action="expand-value" data-path="${escapeHtml(node.path)}">${expandedText ? "Shorten preview" : "Show full value"}</button>` : ""}
+      ${node.truncated ? `<button data-action="expand-value" data-path="${escapePath(node.path)}">${expandedText ? "Shorten preview" : "Show full value"}</button>` : ""}
       ${selected ? this._mappingEditor(node, mapping) : ""}
     </div>`;
   }
@@ -177,7 +186,7 @@ export class MappingView {
     const root = this._index.byPath.get("");
     const topLevel = root && !this._structured(root) ? [root] : this._children("");
     const query = this._editor.search?.trim();
-    const matches = query ? searchNodes(this._editor.nodes, query, this._expanded) : topLevel;
+    const matches = query ? searchNodes(this._editor.nodes, this._editor.search, this._expanded) : topLevel;
     const leafCount = this._leafCount();
     const containerCount = this._containerCount();
     const selectedCount = this._editor.mappings.size;
@@ -210,15 +219,15 @@ export class MappingView {
         const kept = mappings.has(field.path);
         const action = kept ? "remove-mapping" : "restore-mapping";
         const label = kept ? (savedPaths.has(field.path) ? "Remove mapping" : "Deselect field") : "Keep mapping";
-        return `<div class="row"><span><b>${escapeHtml(field.name)}</b> <code>${escapeHtml(field.path || "$")}</code>${kept ? "" : " · Will be removed"}</span>
-          <button data-action="${action}" data-path="${escapeHtml(field.path)}">${label}</button></div>`;
+        return `<div class="row"><span><b>${escapeHtml(field.name)}</b> <code>${escapePath(field.path || "$")}</code>${kept ? "" : " · Will be removed"}</span>
+          <button data-action="${action}" data-path="${escapePath(field.path)}">${label}</button></div>`;
       }).join("")}
     </section>`;
   }
 
-  _formatControls(field, node) {
+  _formatControls(field, node, savedKind) {
     if (field.store_in_attribute) return "";
-    const path = escapeHtml(field.path);
+    const path = escapePath(field.path);
     const binary = field.platform === "binary_sensor";
     const choices = Object.entries(this._options.conversions || {}).filter(([key]) =>
       binary === (key !== "number") && (!node || node.validConversions?.includes(key) || key === field.conversion)
@@ -232,12 +241,16 @@ export class MappingView {
       <option value="">Generic</option>${options((this._options.binary_classes || []).map(k => [k, k.charAt(0).toUpperCase()+k.slice(1)]), field.preset)}</select></label>`;
     const timestamp = field.preset === "timestamp" || (!field.conversion && !field.unit &&
       (node?.timestamp || (!node && field.exampleKind === "string")));
-    return conversion + (timestamp ? `<label>Time format<select data-field="preset" data-path="${path}">
-      <option value="">Plain text</option>${options([["timestamp", "ISO 8601 with time zone"]], field.preset)}</select></label>` : "");
+    // A replacement example can differ from the saved type. Only one control
+    // should own the preset, even when both types would normally offer one.
+    if (timestamp) return conversion + `<label>Time format<select data-field="preset" data-path="${path}">
+      <option value="">${node?.is_number ? "Generic sensor" : "Plain text"}</option>${options([["timestamp", "ISO 8601 with time zone"]], field.preset)}</select></label>`;
+    const numeric = node?.is_number || savedKind === "number" || field.conversion === "number" || field.unit;
+    return conversion + (numeric ? this._measurementControls(field) : "");
   }
 
   _measurementControls(field) {
-    const path = escapeHtml(field.path);
+    const path = escapePath(field.path);
     const presets = this._presets;
     const preset = presets[field.preset];
     const suggestions = Object.entries(presets).filter(([key, item]) =>
@@ -281,27 +294,24 @@ export class MappingView {
 
   _entityRow(old) {
     const editor = this._editor;
-    const path = escapeHtml(old.path);
+    const path = escapePath(old.path);
     const field = editor.mappings.get(old.path);
     if (!field) return `<div class="info-box"><b>${escapeHtml(old.name)} will be removed</b>
       <div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
     const pending = !savedMappings(editor).has(old.path);
     const expanded = editor.openFields.has(old.path);
     const node = this._index.byPath.get(old.path);
-    const numeric = field.platform === "sensor" && !field.store_in_attribute &&
-      (node?.is_number || old.exampleKind === "number" || field.conversion === "number" || field.unit);
-    const title = escapeHtml(field.name || old.name || old.path || "Entire request");
+    const title = escapeHtml(field.name.trim() || old.name.trim() || old.path || "Entire request");
     return `<section class="tree-node">
       <button class="entity-heading" data-action="toggle-entity" data-path="${path}" aria-expanded="${expanded}">
         <span aria-hidden="true">${expanded ? "▾" : "▸"}</span>
         <span><b>${title}${pending ? " · Pending addition" : ""}</b>
-          <small>${escapeHtml(field.path || "Entire request")} · ${this._entityType(field)}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
+          <small>${escapePath(field.path || "Entire request")} · ${this._entityType(field)}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
         </span>
       </button>
       ${expanded ? `<div class="mapping-editor">
         <label>Entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
-        ${this._formatControls(field, node)}
-        ${numeric ? this._measurementControls(field) : ""}
+        ${this._formatControls(field, node, old.exampleKind)}
         <div><button class="dangerText" data-action="remove-mapping" data-path="${path}"
           aria-label="${pending ? "Deselect field" : "Remove mapping"} for ${title}">${pending ? "Deselect field" : "Remove mapping"}</button></div>
       </div>` : ""}
@@ -331,7 +341,7 @@ export class MappingView {
       if (changedType && before.platform !== after.platform) details.push("A different entity ID will be created.");
       const action = !before ? "Add" : !after ? "Remove" : details.length ? "Change" : "Keep";
       const warning = (editor.draftId || editor.reviewBack === "mappings") && after && exampleWarning(after, this._index.byPath.get(path));
-      return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapeHtml(path || "$")}</code> · ${this._entityType(field)}${field.conversion ? ` · ${escapeHtml(this._options.conversions?.[field.conversion] || field.conversion)}` : ""}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
+      return `<li><b>${action}</b><div><strong>${escapeHtml(field.name)}</strong><small><code>${escapePath(path || "$")}</code> · ${this._entityType(field)}${field.conversion ? ` · ${escapeHtml(this._options.conversions?.[field.conversion] || field.conversion)}` : ""}${field.preset ? ` · ${escapeHtml(presetLabel(field))}` : ""}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
         ${details.map((detail) => `<small>${escapeHtml(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}</div></li>`;
     });

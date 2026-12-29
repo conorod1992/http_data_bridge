@@ -117,6 +117,16 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 "18.2" in await card.inner_text(),
             )
 
+            async def rebuild_panel():
+                # Exercise the actual HA wrapper's hidden-tab teardown and rebuild.
+                wrapper = page.locator("ha-panel-custom").first
+                await wrapper.evaluate("""el => {
+                    const parent = el.parentNode;
+                    Object.defineProperty(document, 'hidden', {value:true, configurable:true});
+                    try { el.remove(); } finally { delete document.hidden; }
+                    parent.appendChild(el);
+                }""")
+
             async def screenshot(name):
                 # Prevent inclusion of any endpoint URL, including a test hook.
                 visible = await panel.inner_text()
@@ -148,12 +158,29 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await feedback.filter(has_text="Would become unavailable").wait_for()
             assert "Would update" in await feedback.inner_text()
             await screenshot("preview")
+            await rebuild_panel()
+            proposed = panel.locator('[data-key="preview"]')
+            await proposed.wait_for()
+            assert await proposed.input_value() == '{"temperature": 20.5}'
+            assert not await feedback.inner_text()
             await panel.locator('[data-action="preview-close"]').click()
             await panel.locator("dialog [data-confirm]").click()
             assert "18.2" in await card.inner_text()
             after = (await call("sources"))["sources"][0]
             assert after["last_received"] == before["last_received"]
             assert after["last_request"] == before["last_request"]
+
+            await card.locator('[data-action="sender"]').click()
+            await panel.locator("[data-sender-edit] summary").click()
+            working = panel.locator("[data-builder-json]")
+            await working.fill('{"temperature": 22.7}')
+            await rebuild_panel()
+            await working.wait_for()
+            assert await working.input_value() == '{"temperature": 22.7}'
+            assert await panel.locator('[data-action="builder-copy-url"]').is_enabled()
+            await panel.locator('[data-action="sender-close"]').click()
+            await panel.locator("dialog [data-confirm]").click()
+            record("Temporary test and sender JSON survived panel recreation")
             await page.set_viewport_size({"width": 360, "height": 780})
             await page.wait_for_timeout(750)
             record(
@@ -215,14 +242,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await click("next")
             capture = await panel.locator("#capture-url").input_value()
             assert capture.startswith(base + "/api/webhook/")
-            # Exercise the actual HA wrapper's hidden-tab teardown and rebuild.
-            wrapper = page.locator("ha-panel-custom").first
-            await wrapper.evaluate("""el => {
-                const parent = el.parentNode;
-                Object.defineProperty(document, 'hidden', {value:true, configurable:true});
-                try { el.remove(); } finally { delete document.hidden; }
-                parent.appendChild(el);
-            }""")
+            await rebuild_panel()
             await panel.locator("#capture-url").wait_for()
             assert await panel.locator("#capture-url").input_value() == capture
             record("Temporary URL survived panel recreation")
