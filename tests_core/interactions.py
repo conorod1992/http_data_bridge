@@ -606,8 +606,22 @@ async def check_sender(page, item, call):
     await page.keyboard.press("Tab")
     assert await page.locator("[data-sender-code]").evaluate("el => el.matches(':focus')")
     await page.locator("[data-sender-edit] summary").click()
+    # A copy confirmation must refer to the current content, even after a
+    # language switch, a JSON edit, or a second copy.
+    code = page.locator('[data-action="builder-copy-url"]')
+    await code.click()
+    assert await code.inner_text() == "Copied"
+    await page.locator('[data-tab="php"]').click()
+    assert await code.inner_text() == "Copy with URL"
+    await code.click()
+    assert await code.inner_text() == "Copied"
     raw = '\n{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
+    assert await code.inner_text() == "Copy with URL"
+    await code.click()
+    await page.locator('[data-action="sender-copy-draft"]').click()
+    assert await page.evaluate("window.copied") == raw
+    assert await code.inner_text() == "Copy with URL"
     description = page.locator("[data-sender-description]")
     assert "private values" in await description.inner_text()
     await page.locator('[data-tab="curl"]').click()

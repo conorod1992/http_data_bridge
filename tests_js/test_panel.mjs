@@ -245,6 +245,37 @@ const generated = {
   ...source, enabled: true, endpoint_ready: true,
   example: { body: { lesson: { start: "example" } } },
 };
+// A late clipboard result must not confirm an updated webhook URL.
+{
+  const dashboard = new Panel();
+  dashboard._data = { sources: [generated] };
+  dashboard._updateFeedback = () => {};
+  const key = `source-copy:${generated.source_id}`;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let finish;
+  const clipboard = { writeText: () => new Promise(resolve => { finish = resolve; }) };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard } });
+  try {
+    const pending = dashboard._copy(generated.webhook_url, key, "Copied", generated.source_id);
+    const updated = { ...generated, webhook_url: "https://example.test/next" };
+    dashboard._ws = async () => ({ sources: [updated] });
+    await dashboard._fetchSources();
+    finish();
+    await pending;
+    assert.equal(dashboard._feedback.has(key), false);
+    clipboard.writeText = async () => {};
+    await dashboard._copy(updated.webhook_url, key, "Copied", updated.source_id);
+    await dashboard._fetchSources();
+    assert.equal(dashboard._feedbackText(key), "Copied", "an unchanged refresh preserves feedback");
+    dashboard._ws = async () => ({ sources: [] });
+    await dashboard._fetchSources();
+    assert.equal(dashboard._feedback.has(key), false);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  }
+}
+
 // A waiting source can expose a copy action, never the secret in the card.
 {
   const dashboard = new Panel();

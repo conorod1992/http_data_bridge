@@ -101,6 +101,7 @@ class HttpDataBridgePanel extends HTMLElement {
     this._pagePress?.abort();
     this._timer = null;
     this._stopCapture();
+    this._clearCopy();
     for (const timer of this._feedbackTimers.values()) clearTimeout(timer);
     this._feedbackTimers.clear();
     if (document.hidden && this._hass?.user?.id && this._data?.entry_id && !this._busy) {
@@ -192,7 +193,14 @@ class HttpDataBridgePanel extends HTMLElement {
       throw error;
     }
     if (request !== this._requestNumber) return false;
+    const copiedSource = this._copyFeedback?.sourceId;
+    const previous = copiedSource && this._source(copiedSource);
     this._data = data;
+    if (previous) {
+      const current = this._source(copiedSource);
+      if (!current?.endpoint_ready || current.revision !== previous.revision ||
+          this._senderUrl(current) !== this._senderUrl(previous)) this._clearCopy();
+    }
     // Use HA's clock for the age of a reading, just as HA does for expiry.
     this._serverEpoch = Date.parse(data.server_time) - performance.now();
     this._retryAt = this._retryDelay = 0;
@@ -210,6 +218,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _invalidateBuilder(builder) {
     if (!builder) return;
+    this._clearCopy();
     builder.generatedJson = null;
     builder.generationError = "";
 
@@ -454,6 +463,7 @@ class HttpDataBridgePanel extends HTMLElement {
       if (this._feedback.get(key)?.token === token) {
         this._feedback.delete(key);
         this._feedbackTimers.delete(key);
+        if (this._copyFeedback?.key === key) this._copyFeedback = null;
         this._updateFeedback(key);
       }
     }, duration);
@@ -557,7 +567,7 @@ class HttpDataBridgePanel extends HTMLElement {
       if (this._refreshError || this._senderBlocked() || !this._source(id)?.endpoint_ready) return;
       return void await this._copy(
         this._senderUrl(this._source(id)),
-        `source-copy:${id}`,
+        `source-copy:${id}`, "✓ Copied", id,
       );
     }
     if (action === "sender") {
@@ -748,6 +758,7 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "builder-tab" && builder) {
+      this._clearCopy();
       builder.tab = button.dataset.tab || "powershell";
       this._render();
       return;
@@ -776,7 +787,7 @@ class HttpDataBridgePanel extends HTMLElement {
         this._flash(key, result.error);
         return;
       }
-      return void await this._copy(result.code, key, "Copied");
+      return void await this._copy(result.code, key, "Copied", source?.source_id);
     }
   }
 
@@ -955,8 +966,10 @@ class HttpDataBridgePanel extends HTMLElement {
       editor.captureExpired = error?.code === "not_found";
       editor.retryDelay = Math.min(15000, editor.retryDelay * 2);
       editor.capturePollError = editor.captureExpired ? "" : `Connection interrupted. Retrying automatically. ${this._err(error)}`;
-      if (editor.captureExpired) this._render();
-      else this._updateCaptureStatus();
+      if (editor.captureExpired) {
+        this._clearCopy();
+        this._render();
+      } else this._updateCaptureStatus();
     } finally {
       if (editor.polling === poll) {
         editor.polling = null;
@@ -1465,10 +1478,24 @@ class HttpDataBridgePanel extends HTMLElement {
     if (this._view === view) this._render();
   }
 
-  async _copy(text, feedbackKey, successText = "✓ Copied") {
+  // Only the most recent copy can describe the clipboard. Don't retain a
+  // private URL or payload just to decide when its confirmation is stale.
+  _clearCopy() {
+    if (!this._copyFeedback) return;
+    const { key } = this._copyFeedback;
+    this._copyFeedback = null;
+    clearTimeout(this._feedbackTimers.get(key));
+    this._feedbackTimers.delete(key);
+    if (this._feedback.delete(key)) this._updateFeedback(key);
+  }
+
+  async _copy(text, feedbackKey, successText = "✓ Copied", sourceId) {
+    this._clearCopy();
+    const copy = this._copyFeedback = { key: feedbackKey, sourceId };
     try {
       await navigator.clipboard.writeText(text);
     } catch (_error) {
+      if (this._copyFeedback !== copy) return;
       const active = this.shadowRoot.activeElement;
       let textarea;
       try {
@@ -1486,7 +1513,7 @@ class HttpDataBridgePanel extends HTMLElement {
         active?.focus({ preventScroll: true });
       }
     }
-    this._flash(feedbackKey, successText);
+    if (this._copyFeedback === copy) this._flash(feedbackKey, successText);
   }
 
   _nodeMap() {
@@ -1897,6 +1924,7 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _openSender(source, saved = {}) {
+    this._clearCopy();
     const builder = this._newBuilder();
     const example = source.example || {};
     const { body = {} } = example;
@@ -1913,6 +1941,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _builderEdited(builder) {
     if (builder !== this._sender?.builder) return this._invalidateBuilder(builder);
+    this._clearCopy();
     builder.manualJson = true;
     const parsed = this._builderPayload(builder);
     builder.generatedJson = parsed.json ?? null;
@@ -2230,6 +2259,7 @@ class HttpDataBridgePanel extends HTMLElement {
     // A routine refresh must not replace the target of an in-progress click.
     // The click or next poll will render the latest data.
     if (background && !dialogKey && this._pagePress && !this._pagePress.signal.aborted) return;
+    if (dialogKey !== previousKey) this._clearCopy();
     const sameDialog = !!dialogKey && dialogKey === previousKey;
     const body = modal.querySelector(".modal-body");
     const scroll = body?.scrollTop || 0;
