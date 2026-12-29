@@ -57,6 +57,8 @@ async def test_exact_live_numbers_and_disabled_entities(
     source = await _source(ws)
     assert source["last_request"]["applied"] == 2
     assert source["fields"][1]["disabled"] and not source["fields"][1]["available"]
+    assert source["fields"][1]["can_enable"]
+    assert not source["fields"][0]["can_enable"]
     assert source["fields"][0]["available"] and not source["fields"][0]["disabled"]
     assert (await _call(ws, "attribute_value", source_id="test-source-id", path="/meta"))[
         "result"

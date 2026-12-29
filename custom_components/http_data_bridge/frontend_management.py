@@ -701,7 +701,7 @@ async def _async_save(
     source_id_arg = str(msg.get("source_id", "")).strip()
     old_subentry = _source_by_id(entry, source_id_arg) if source_id_arg else None
     if source_id_arg and old_subentry is None:
-        connection.send_error(msg["id"], "not_found", "Push source not found")
+        connection.send_error(msg["id"], "not_found", "Source not found")
         return
     expected_revision = msg.get("revision")
     if old_subentry and expected_revision != source_revision(old_subentry.title, old_subentry.data):
@@ -740,7 +740,7 @@ async def _async_save(
         private_json = mapped_sample_json(draft.sample, fields)
         sample_fields = (
             {"sample_json": private_json} if private_json is not None
-            else {"sample_warning": "The selected setup values could not fit in a usable example. The working example uses synthetic values."}
+            else {"sample_warning": "The selected values did not fit. This example uses sample values instead."}
         )
 
     options = {key: msg[key] for key in ("partial", "changes_only") if key in msg}
@@ -813,7 +813,7 @@ async def _async_save(
                 _parent_entry(hass) is not entry
                 or entry.subentries.get(old_subentry.subentry_id) is not old_subentry
             ):
-                connection.send_error(msg["id"], "not_found", "Push source not found")
+                connection.send_error(msg["id"], "not_found", "Source not found")
                 return
             if draft is not None and _drafts(hass).get(draft.draft_id) is not draft:
                 connection.send_error(msg["id"], "sample_required", "Example expired")
@@ -889,7 +889,7 @@ async def websocket_source_delete(
 
     subentry = _source_by_id(entry, str(msg["source_id"]))
     if subentry is None:
-        connection.send_error(msg["id"], "not_found", "Push source not found")
+        connection.send_error(msg["id"], "not_found", "Source not found")
         return
 
     if msg["revision"] != source_revision(subentry.title, subentry.data):

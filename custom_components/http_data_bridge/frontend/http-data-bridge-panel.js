@@ -3,6 +3,7 @@ import { builderPayload, senderCode } from "./senders.js";
 import { escapeHtml, MappingView } from "./mapping-view.js";
 import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
 import { reviewSettings, sampleMethods, settingsView, updateHint } from "./settings-view.js";
+import { previewHelp, sourceCard } from "./source-view.js";
 import { panelStyles } from "./styles.js";
 import { bridgeRequest, endpointUrl } from "./transport.js";
 
@@ -33,6 +34,9 @@ class HttpDataBridgePanel extends HTMLElement {
     this._sender = null;
     this._expanded = new Set();
     this._technical = false;
+    this._cardToggles = new Map(
+      ["collapse", "details", "more", "all-readings"].map((action) => [action, new Set()]),
+    );
     this._feedback = new Map();
     this._feedbackTimers = new Map();
     this._timer = null;
@@ -236,6 +240,11 @@ class HttpDataBridgePanel extends HTMLElement {
       hint.textContent = updateHint(this._editor);
     }
     if (key === "sample") this._editor.sample = target.value;
+    if (key === "entity-search") {
+      this._editor.entitySearch = target.value;
+      this._render();
+      this.shadowRoot.querySelector(".modal-body").scrollTop = 0;
+    }
     if (key === "search") {
       this._editor.search = target.value;
       this._editor.visibleCounts.delete("search");
@@ -399,6 +408,15 @@ class HttpDataBridgePanel extends HTMLElement {
       this._error = "";
     }
 
+    const set = this._cardToggles.get(action);
+    if (set) {
+      if (set.has(id)) set.delete(id);
+      else set.add(id);
+      this._render();
+      return;
+    }
+    if (action === "copy-id") return void await this._copy(id, `copy-id:${id}`);
+    if (action === "enable-entity") return void await this._enableEntity(id, button.dataset.path);
     if (action === "reload-panel") return void location.reload();
     if (action === "refresh") return void await this._load();
     if (action === "entity-info" || action === "menu") {
@@ -452,7 +470,7 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (action === "delete-go") return void await this._deleteSource();
     if (action === "copy") {
-      if (this._senderBlocked() || !this._source(id)?.endpoint_ready) return;
+      if (this._refreshError || this._senderBlocked() || !this._source(id)?.endpoint_ready) return;
       return void await this._copy(
         this._senderUrl(this._source(id)),
         `source-copy:${id}`,
@@ -524,6 +542,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (action === "back") return void await this._back();
     if (action === "review-latest") return void await this._reviewLatest();
     if (action === "discover") {
+      this._editor.entitySearch = "";
       this._editor.step = "discover";
       this._render();
       return;
@@ -553,6 +572,14 @@ class HttpDataBridgePanel extends HTMLElement {
       return;
     }
     if (action === "save") return void await this._save();
+    if (action === "toggle-entity") {
+      const { path } = button.dataset;
+      const fields = this._editor.openFields;
+      if (fields.has(path)) fields.delete(path);
+      else fields.add(path);
+      this._render();
+      return;
+    }
     if (action === "toggle-node") {
       const path = button.dataset.path ?? "";
       this._expanded.has(path) ? this._expanded.delete(path) : this._expanded.add(path);
@@ -957,6 +984,41 @@ class HttpDataBridgePanel extends HTMLElement {
     }
   }
 
+  async _enableEntity(id, path) {
+    const source = this._source(id);
+    const field = source?.fields.find((item) => item.path === path);
+    if (!field?.can_enable || !field.entity_id || this._refreshError) return;
+    if (!await this._confirm("Enable entity?",
+      `Home Assistant may briefly reload HTTP Data Bridge to enable “${field.name}” (${field.entity_id}).`,
+      "Enable entity", "Cancel", false)) return;
+    this._busy = true;
+    this._requestNumber += 1;
+    this._notice = "";
+    try {
+      // An administrator may have moved or renamed the entity during confirmation.
+      const registry = (method, options = {}) => this._hass.connection.sendMessagePromise({
+        type: `config/entity_registry/${method}`, entity_id: field.entity_id, ...options,
+      });
+      const entry = await registry("get");
+      if (this._refreshError || this._source(id)?.revision !== source.revision ||
+          entry.config_entry_id !== this._data.entry_id || entry.platform !== "http_data_bridge" ||
+          entry.unique_id !== `${id}:${path}` || !["user", "integration"].includes(entry.disabled_by)) {
+        throw new Error("The entity or source changed. Check its current settings.");
+      }
+      const result = await registry("update", { disabled_by: null });
+      this._notice = result.require_restart
+        ? `Restart Home Assistant to finish enabling ${field.name}.`
+        : `${field.name} enabled. It may take a moment for readings to appear.`;
+    } catch (error) {
+      this._notice = `Could not enable ${field.name}. ${this._err(error)}`;
+    } finally {
+      await this._refreshAfterWrite();
+      this._busy = false;
+      this._render();
+      this.shadowRoot.querySelector("[data-notice]")?.focus();
+    }
+  }
+
   async _deleteSource() {
     if (!this._delete || this._busy) return;
     const id = this._delete.source_id;
@@ -970,6 +1032,7 @@ class HttpDataBridgePanel extends HTMLElement {
       this._data = { ...this._data, sources: (this._data?.sources || []).filter((source) => source.source_id !== id) };
       this._delete = null;
       this._notice = "Source deleted.";
+      for (const set of this._cardToggles.values()) set.delete(id);
       this._render();
       await this._refreshAfterWrite();
     } catch (error) {
@@ -1097,7 +1160,7 @@ class HttpDataBridgePanel extends HTMLElement {
     return this._confirm("Discard changes?", message, "Discard changes", "Keep editing");
   }
 
-  _confirm(title, message, action, cancel) {
+  _confirm(title, message, action, cancel, destructive = true) {
     // A native modal keeps the editor, focus and temporary capture intact on cancel.
     const dialog = document.createElement("dialog");
     dialog.className = "confirm";
@@ -1107,7 +1170,7 @@ class HttpDataBridgePanel extends HTMLElement {
       <p id="confirm-message">${escapeHtml(message)}</p>
       <form method="dialog" class="actions">
         <button value="cancel" autofocus>${escapeHtml(cancel)}</button>
-        <button class="danger" data-confirm value="confirm">${escapeHtml(action)}</button>
+        <button class="${destructive ? "danger" : "primary"}" data-confirm value="confirm">${escapeHtml(action)}</button>
       </form>`;
     this.shadowRoot.append(dialog);
     return new Promise((resolve) => {
@@ -1297,7 +1360,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _rejection(reason) {
     if (reason === "integer_out_of_range") return "Quote large identifiers as JSON strings.";
-    return reason === "payload_too_large" ? "Send a JSON body smaller than 256 KiB." : "Check that the request body contains valid UTF-8 JSON.";
+    return reason === "payload_too_large" ? "Send up to 256 KiB of JSON." : "Check that the request body contains valid UTF-8 JSON.";
   }
 
   _unmatched(reason, field) {
@@ -1337,11 +1400,11 @@ class HttpDataBridgePanel extends HTMLElement {
       if (source.enabled && source.endpoint_failed) {
         return '<div class="observation problem"><b>Endpoint unavailable</b><small>Check HTTP Data Bridge in Home Assistant Settings for the setup error.</small></div>';
       }
-      return `<div class="observation"><b>${source.enabled ? "Endpoint is loading" : "Source is disabled"}</b><small>${source.enabled ? "Wait for Home Assistant to register the endpoint." : "Enable this source in Source settings to receive requests."}</small></div>`;
+      return `<div class="observation"><b>${source.enabled ? "Starting…" : "Source is disabled"}</b><small>${source.enabled ? "Waiting for Home Assistant to register the webhook." : "Enable this source in Source settings to receive requests."}</small></div>`;
     }
     const request = source.last_request;
     if (!request) {
-      return `<div class="observation"><b>${source.last_received ? "Waiting for a new request" : "No request received"}</b><small>${source.last_received ? "The last snapshot was restored. The next POST will show new per-mapping results." : "Send a POST from your app to test this endpoint."}</small></div>`;
+      return `<div class="observation"><b>${source.last_received ? "Waiting for a new request" : "No request received"}</b><small>${source.last_received ? "Saved readings were restored. Send a POST to see which fields match." : "Send a POST from your app to test this endpoint."}</small></div>`;
     }
     const time = escapeHtml(new Date(request.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
     if (request.result === "rejected") {
@@ -1355,8 +1418,8 @@ class HttpDataBridgePanel extends HTMLElement {
     const retainedOnly = request.retained && request.retained + request.applied === request.total;
     const warning = request.warnings || noMatches || (request.result === "partial" && !retainedOnly);
     return `<div class="observation ${warning ? "problem" : "received"}">
-      <b>${noMatches ? "No configured fields matched this request" : retainedOnly ? "Valid partial update received" : request.result === "partial" ? "Valid request received with missing or incompatible values" : "Valid request received"}</b>
-      <small>Received at ${time} · Matched ${request.applied} of ${request.total} mappings${request.retained ? ` · Kept ${request.retained}` : ""}</small>
+      <b>${noMatches ? "No configured fields matched this request" : retainedOnly ? "Partial update received" : request.result === "partial" ? "Check missing or incompatible fields" : "Update received"}</b>
+      <small>Received at ${time} · Matched ${request.applied} of ${request.total} fields${request.retained ? ` · Kept ${request.retained}` : ""}</small>
       ${problems.length ? `<ul>${problems.join("")}</ul>` : ""}
     </div>`;
   }
@@ -1371,7 +1434,7 @@ class HttpDataBridgePanel extends HTMLElement {
       stale: "Update overdue",
       waiting: "Waiting for data",
       disabled: "Disabled",
-      unloaded: "Endpoint loading",
+      unloaded: "Starting…",
     })[status] || status;
   }
 
@@ -1385,57 +1448,25 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _card(source) {
-    const fields = source.fields
-      .map((field, index) => {
-        const current = !field.available
-          ? `<span class="muted">${field.disabled ? "Disabled in Home Assistant" : "Unavailable"}</span>`
-          : field.attribute_backed
-            ? `<button data-action="view" data-id="${escapeHtml(source.source_id)}" data-path="${escapeHtml(field.path)}">View value</button>`
-            : field.value === null ? "Unknown" : escapeHtml(typeof field.value === "string" ? field.value : JSON.stringify(field.value));
-        const type = field.attribute_backed
-          ? "Sensor · value stored in attribute"
-          : field.platform === "binary_sensor"
-            ? "Binary sensor"
-            : `Sensor${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}`;
-        return `<tr>
-          <td><b>${escapeHtml(field.name)}</b><small>${escapeHtml(field.path || "Entire request")}</small>${field.entity_id ? `<small>${field.disabled ? escapeHtml(field.entity_id) : `<button class="entity-link" data-action="entity-info" data-id="${escapeHtml(field.entity_id)}">${escapeHtml(field.entity_id)}</button>`}</small>` : ""}</td>
-          <td>${type}${field.conversion ? `<small>${escapeHtml(this._data?.conversions?.[field.conversion] || field.conversion)}</small>` : ""}
-            ${field.preset ? `<small>${escapeHtml(this._data?.presets?.[field.preset]?.label || field.preset)}</small>` : ""}</td>
-          <td>${current}${source.last_request?.unmatched?.[index] ? `<small>${this._unmatched(source.last_request.unmatched[index], field)}</small>` : ""}</td>
-        </tr>`;
-      })
-      .join("");
-    return `<section class="card">
-      <div class="row card-title">
-        <div>
-          <h2>${escapeHtml(source.name)}</h2>
-          <small>${this._endpointLabel(this._endpointKind(source))}</small>
-        </div>
-        <div class="actions">
-          ${source.partial ? "<small>Partial updates</small>" : ""}
-          ${source.overdue ? "<small>Update overdue</small>" : ""}
-          <span class="status ${escapeHtml(source.status)}">${escapeHtml(this._status(source.status, source))}</span>
-          <button data-action="entities" data-id="${escapeHtml(source.source_id)}">Edit entities</button>
-          <button data-action="edit" data-id="${escapeHtml(source.source_id)}">Source settings</button>
-          <button class="dangerText" data-action="delete" data-id="${escapeHtml(source.source_id)}">Delete</button>
-        </div>
-      </div>
-      <div class="stats">
-        <div><small>Last update</small><b title="${this._time(source.last_received)}">${source.last_received ? escapeHtml(this._elapsed(source.last_received)) : "Never"}</b></div>
-        <div><small>Mark unavailable after</small><b>${source.stale_after ? `${source.stale_after} seconds` : "Never"}</b></div>
-        <div><small>Home Assistant entities</small><b>${source.fields.length}</b></div>
-      </div>
-      ${this._observation(source)}
-      ${source.cloud_fallback ? '<p class="warning">Cloud is unavailable. The displayed Home Assistant URL must be reachable from the sender. Cloud will retry automatically.</p>' : ""}
-      <div class="row secondary-row">
-        <button data-action="sender" data-id="${escapeHtml(source.source_id)}">Connect your sender</button>
-        <button data-action="preview" data-id="${escapeHtml(source.source_id)}" ${this._busy || source.preview_ready === false ? "disabled" : ""}>Preview an update</button>
-      </div>
-      <div class="table"><table>
-        <thead><tr><th>Entity</th><th>Type</th><th>Current</th></tr></thead>
-        <tbody>${fields}</tbody>
-      </table></div>
-    </section>`;
+    const id = source.source_id;
+    return sourceCard(source, {
+      data: this._data,
+      status: this._status(source.status, source),
+      endpoint: this._endpointLabel(this._endpointKind(source)),
+      elapsed: source.last_received && this._elapsed(source.last_received),
+      time: this._time(source.last_received),
+      unmatched: (reason, field) => this._unmatched(reason, field),
+      rejection: this._rejection(source.last_request?.reason),
+      offline: !!this._refreshError,
+      copyReady: !this._refreshError && !!this._senderUrl(source),
+      copyText: this._feedbackText(`source-copy:${id}`, "Copy webhook URL"),
+      entityUnit: (entityId) => this._hass?.states?.[entityId]?.attributes?.unit_of_measurement,
+      copyIdText: (entityId) => this._feedbackText(`copy-id:${entityId}`, "Copy ID"),
+      collapsed: this._cardToggles.get("collapse").has(id),
+      details: this._cardToggles.get("details").has(id),
+      more: this._cardToggles.get("more").has(id),
+      all: this._cardToggles.get("all-readings").has(id),
+    });
   }
 
   _settingsStep() {
@@ -1577,10 +1608,10 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _builderHtml(builder, { collapsible = false, title = "Build an example request", setupOnly = false } = {}) {
     const generated = builder.generatedJson
-      ? `<div class="request-preview"><small>JSON request preview</small><pre>${escapeHtml(builder.generatedJson)}</pre></div>
+      ? `<div class="request-preview"><small>JSON request preview</small><pre tabindex="0" role="region" aria-label="JSON request">${escapeHtml(builder.generatedJson)}</pre></div>
         <h4>Ready-to-use code</h4>
         ${this._codeTabs(builder)}
-        <div class="code-box"><pre>${escapeHtml(this._builderCode(builder, "WEBHOOK_URL").code)}</pre></div>
+        <div class="code-box"><pre tabindex="0" role="region" aria-label="Test request code">${escapeHtml(this._builderCode(builder, "WEBHOOK_URL").code)}</pre></div>
         ${this._copyButtons(builder)}`
       : "";
     const generateButton = setupOnly ? "" : `<button class="primary" data-action="builder-generate" data-builder="${builder.id}">${builder.generatedJson ? "Generate again" : "Generate"}</button>`;
@@ -1593,8 +1624,8 @@ class HttpDataBridgePanel extends HTMLElement {
     const content = `<div class="builder-content" data-builder-shell="${builder.id}">
       <p>Use the incoming keys and sample values your app sends. Direct JSON edits and simple values are kept separately. Quote large identifiers as strings.</p>
       <div class="segmented">
-        <button data-action="builder-mode" data-builder="${builder.id}" data-mode="fields" class="${builder.mode === "fields" ? "active" : ""}">Simple values</button>
-        <button data-action="builder-mode" data-builder="${builder.id}" data-mode="json" class="${builder.mode === "json" ? "active" : ""}">Edit JSON directly</button>
+        <button data-action="builder-mode" data-builder="${builder.id}" data-mode="fields" aria-pressed="${builder.mode === "fields"}" class="${builder.mode === "fields" ? "active" : ""}">Simple values</button>
+        <button data-action="builder-mode" data-builder="${builder.id}" data-mode="json" aria-pressed="${builder.mode === "json"}" class="${builder.mode === "json" ? "active" : ""}">Edit JSON directly</button>
       </div>
       ${editor}
       <div class="inline-error" role="alert" data-builder-error ${builder.generationError ? "" : "hidden"}>${escapeHtml(builder.generationError)}</div>
@@ -1604,7 +1635,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
     if (!collapsible) return `<section class="builder"><h3>${escapeHtml(title)}</h3>${content}</section>`;
     return `<section class="builder ${builder.open ? "open" : ""}">
-      <button class="builder-toggle" data-action="builder-toggle" data-builder="${builder.id}">
+      <button class="builder-toggle" data-action="builder-toggle" aria-expanded="${builder.open}" data-builder="${builder.id}">
         <span><b>${escapeHtml(title)}</b><small>Build a test payload, then generate ready-to-copy PowerShell, cURL, JavaScript, or PHP code.</small></span><span>${builder.open ? "▴" : "▾"}</span>
       </button>
       ${builder.open ? content : ""}
@@ -1643,7 +1674,7 @@ class HttpDataBridgePanel extends HTMLElement {
       review: () => ["Review changes", this._reviewStep()],
     })[step]();
     return `<div class="overlay"><section class="modal ${["settings", "discover", "sample"].includes(step) ? "compact" : "large"}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${title}</h2>${step === "settings" ? "" : `<small>${escapeHtml(this._editor.name)}</small>`}</div><button data-action="editor-cancel" ${this._busy ? "disabled" : ""}>Close</button></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${title}</h2>${step === "settings" ? "" : `<small title="${escapeHtml(this._editor.name)}">${escapeHtml(this._editor.name)}</small>`}</div><button data-action="editor-cancel" ${this._busy ? "disabled" : ""}>Close</button></div>
       ${this._error ? `<div class="error" role="alert">${escapeHtml(this._error)}</div>` : ""}
       <div class="modal-body"><div data-draft-status>${this._draftStatus()}</div>${this._editor.revisionConflict ? `<p><button data-action="review-latest" ${this._busy ? "disabled" : ""}>Review against latest</button></p>` : ""}${body}</div>
       ${this._editorFooter()}
@@ -1662,12 +1693,12 @@ class HttpDataBridgePanel extends HTMLElement {
     if (shareable) actions.unshift(["builder-copy", "Copy shareable code"]);
     return `<div class="actions">${actions.map(([action, label]) => {
       const key = `${action}:${builder.id}`;
-      return `<button data-action="${action}" data-builder="${builder.id}" data-feedback="${key}" data-label="${label}">${escapeHtml(this._feedbackText(key, label))}</button>`;
+      return `<button ${shareable ? 'aria-describedby="code-help"' : ""} data-action="${action}" data-builder="${builder.id}" data-feedback="${key}" data-label="${label}">${escapeHtml(this._feedbackText(key, label))}</button>`;
     }).join("")}</div>`;
   }
 
   _senderUrl(source) {
-    return endpointUrl(source.webhook_url);
+    return source.url_provisional ? "" : endpointUrl(source.webhook_url);
   }
 
   _openSender(source, saved = {}) {
@@ -1709,13 +1740,13 @@ class HttpDataBridgePanel extends HTMLElement {
         <p>Review the latest mappings before copying code. Your current JSON will remain available.</p>
         <ul>${fields.join("")}</ul><button data-action="sender-review">Review updated mappings</button></div>`;
     }
-    return source.cloud_fallback ? '<div class="notice">Cloud is unavailable. Check that the sender can reach the displayed Home Assistant URL.</div>' : "";
+    return source.cloud_fallback ? '<div class="warning">Cloud is unavailable. Check that the sender can reach the displayed Home Assistant URL.</div>' : "";
   }
 
   _senderDescription() {
     return this._sender.builder.json === this._sender.syntheticJson
-      ? "This example uses synthetic values based on your mappings. Edit the JSON to try other values."
-      : "This preview uses your working JSON and may contain private values. Use Copy shareable code to share a synthetic example.";
+      ? "Uses sample values for your selected fields."
+      : "Your JSON may contain private values. Copy shareable code uses sample values instead.";
   }
 
   _updateSenderCode() {
@@ -1728,7 +1759,6 @@ class HttpDataBridgePanel extends HTMLElement {
     if (description.textContent !== text) description.textContent = text;
     const code = this._builderCode(builder, "WEBHOOK_URL");
     if (preview.textContent !== code.code) preview.textContent = code.code;
-    preview.parentElement.hidden = !builder.generatedJson;
     const error = this.shadowRoot.querySelector("[data-sender-error]");
     error.hidden = !builder.generationError;
     if (error.textContent !== builder.generationError) error.textContent = builder.generationError;
@@ -1736,40 +1766,42 @@ class HttpDataBridgePanel extends HTMLElement {
     const blocked = this._senderBlocked();
     this.shadowRoot.querySelector('[data-action="builder-copy"]').disabled = blocked;
     this.shadowRoot.querySelector('[data-action="builder-copy-url"]').disabled = blocked || !builder.generatedJson || !source?.endpoint_ready || !this._senderUrl(source);
-    preview.parentElement.hidden = blocked || !builder.generatedJson;
+    preview.closest("details").hidden = blocked || !builder.generatedJson;
   }
 
   _senderModal() {
     if (!this._sender) return "";
     const { builder, example, name, saved, sampleWarning } = this._sender;
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Connect your sender</h2><small>${escapeHtml(name)}${saved ? " · Source saved" : ""}</small></div><button data-action="sender-close">Close</button></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Webhook &amp; examples</h2><small title="${escapeHtml(name)}">${escapeHtml(name)}${saved ? " · Source saved" : ""}</small></div><button data-action="sender-close">Close</button></div>
       <div class="modal-body">
-        <div class="form">
+        <div class="form sender-form">
           <div data-sender-notice></div>
           <div>
-            <label for="sender-url">Permanent webhook URL</label> <small data-sender-kind></small>
-            <div class="url"><input id="sender-url" readonly><button data-action="copy" data-id="${escapeHtml(this._sender.sourceId)}" data-feedback="source-copy:${escapeHtml(this._sender.sourceId)}" data-label="Copy URL">Copy URL</button></div>
-            <small>Keep this URL private. Check that your sender can reach this host. Local-only senders need a local address.</small>
+            <label for="sender-url"><b>Webhook URL</b></label> · <small data-sender-kind></small>
+            <div class="url"><input id="sender-url" aria-describedby="sender-help" readonly><button data-action="copy" data-id="${escapeHtml(this._sender.sourceId)}" data-feedback="source-copy:${escapeHtml(this._sender.sourceId)}" data-label="Copy URL">Copy URL</button></div>
+            <small id="sender-help">Keep this URL private. Use an address your sender can reach.</small>
           </div>
           <div data-sender-observation role="status"></div>
           <section class="sender-example">
-            <h3>Sender code</h3>
+            <h3>Example request</h3>
             <p class="lead" data-sender-description>${this._senderDescription()}</p>
             ${sampleWarning ? `<p class="problem">${escapeHtml(sampleWarning)}</p>` : ""}
-            ${example.inferred ? '<p class="problem">Some shapes or types in the synthetic example were inferred. Check numeric keys, arrays, and value types against your sender.</p>' : ""}
-            ${example.illustrative ? '<p class="problem">Whole-group examples are illustrative. Fill in any other fields your app sends.</p>' : ""}
-            ${example.omitted ? '<p class="problem">Some paths could not fit in the synthetic example because of a large array position or size.</p>' : ""}
-            ${example.conflicts?.length ? `<p class="problem">No single example can match all these shapes. The synthetic example omits conflicting paths: ${example.conflicts.map((path) => `<code>${escapeHtml(path || "$")}</code>`).join(", ")}.</p>` : ""}
-            ${this._codeTabs(builder)}
-            <div class="code-box"><pre data-sender-code></pre></div>
-            <div class="inline-error" data-sender-error role="alert" hidden></div>
-            ${this._copyButtons(builder, true)}
-            <small>Shareable code always uses synthetic data and WEBHOOK_URL. Copy with URL uses the working JSON and the private endpoint.</small>
-            <details class="advanced" data-section="working" data-sender-edit><summary>Edit example JSON</summary>
+            ${example.inferred ? '<p class="problem">Check numeric keys, arrays and value types. Some were inferred from existing fields.</p>' : ""}
+            ${example.illustrative ? '<p class="problem">Add any missing fields to the example group before sending it.</p>' : ""}
+            ${example.omitted ? '<p class="problem">Some fields were left out to keep the example within the size limit.</p>' : ""}
+            ${example.conflicts?.length ? `<p class="problem">The example omits these conflicting paths: ${example.conflicts.map((path) => `<code>${escapeHtml(path || "$")}</code>`).join(", ")}.</p>` : ""}
+            <details class="advanced" data-section="working" data-sender-edit><summary>View or edit JSON</summary>
               <label>Example JSON<textarea class="builder-json" data-builder="${builder.id}" data-builder-json spellcheck="false">${escapeHtml(builder.json)}</textarea></label>
+              <button data-action="sender-copy-draft" data-feedback="sender-draft" data-label="Copy JSON">Copy JSON</button>
             </details>
-            <button data-action="sender-copy-draft" data-feedback="sender-draft" data-label="Copy working JSON">Copy working JSON</button>
+            <div class="inline-error" data-sender-error role="alert" hidden></div>
+            ${this._codeTabs(builder)}
+            <small id="code-help"><b>Copy with URL</b> includes your private URL and the current JSON. Shareable code uses sample values and <code>WEBHOOK_URL</code>.</small>
+            ${this._copyButtons(builder, true)}
+            <details class="advanced" data-section="code"><summary>View code without the URL</summary>
+              <div class="code-box"><pre data-sender-code tabindex="0" role="region" aria-label="Example code"></pre></div>
+            </details>
             ${this._sender.previousJson == null ? "" : `<details class="advanced" data-section="previous"><summary>Previous working JSON</summary><pre>${escapeHtml(this._sender.previousJson)}</pre>
               <button data-action="sender-restore">Swap with working JSON</button></details>`}
           </section>
@@ -1830,29 +1862,32 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!preview) return "";
     const labels = {
       retain: "Would keep previous value", retain_unavailable: "Would stay unavailable",
-      unchanged: "Value unchanged · receipt time would refresh",
+      unchanged: "Value unchanged · last received would refresh",
       update: "Would update", unknown: "Would become unknown",
       unavailable: "Would become unavailable", disabled: "Disabled in Home Assistant",
       unregistered: "Entity is not registered", source_disabled: "Source is disabled",
     };
     const rows = preview.outcomes?.map((result, index) => {
       const field = preview.source.fields[index];
-      return `<li><b>${escapeHtml(field.name)}</b> · ${labels[result.action]}
-        <small>${escapeHtml(field.path || "Entire request")}${result.reason ? ` · ${this._unmatched(result.reason, field)}` : ""}</small></li>`;
+      const issue = ["unavailable", "disabled", "unregistered", "source_disabled"].includes(result.action);
+      return `<li><div><b>${escapeHtml(field.name)}</b><small><code>${escapeHtml(field.path || "Entire request")}</code></small></div>
+        <div class="${issue ? "caution" : ""}">${labels[result.action]}
+          ${result.reason && result.reason !== "retained" ? `<small>${this._unmatched(result.reason, field)}</small>` : ""}
+        </div></li>`;
     }).join("");
     return `<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Preview an update</h2><small>${escapeHtml(preview.source.name)}</small></div>
+      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">Test JSON</h2><small title="${escapeHtml(preview.source.name)}">${escapeHtml(preview.source.name)}</small></div>
         <button data-action="preview-close">Close</button></div>
       <div class="modal-body">
         ${this._refreshError ? '<p class="notice" role="alert">Source refresh failed. Results may be out of date. <button data-action="refresh">Retry</button></p>' : ""}
         ${preview.notice ? `<p class="notice" role="status">${preview.notice}</p>` : ""}
-        ${!preview.removed && preview.source.preview_ready === false ? '<p role="status">Waiting for the source to become ready.</p>' : ""}
-        ${preview.removed ? "" : `<p>${preview.source.partial ? "Paste an update. Omitted values keep their original timeout." : "Paste a complete JSON snapshot. Missing fields would become unavailable."} This check leaves live readings and timestamps unchanged.</p>`}
-        <label>Proposed snapshot<textarea data-key="preview" data-initial rows="6" spellcheck="false">\n${escapeHtml(preview.raw)}</textarea></label>
-        <button data-action="preview-run" class="primary" ${preview.loading || preview.removed || preview.source.preview_ready === false ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check snapshot"}</button>
+        ${!preview.removed && previewHelp(preview.source) ? `<p role="status">${previewHelp(preview.source)}</p>` : ""}
+        ${preview.removed ? "" : `<p id="preview-hint">Live readings won’t change. ${preview.source.partial ? "Missing fields keep their last values and expiry times." : "Missing fields would become unavailable."}</p>`}
+        <label>JSON to test<textarea data-key="preview" ${preview.removed ? "" : 'aria-describedby="preview-hint"'} data-initial rows="6" spellcheck="false">\n${escapeHtml(preview.raw)}</textarea></label>
+        <button data-action="preview-run" class="primary" ${preview.loading || preview.removed || preview.source.preview_ready === false ? "disabled" : ""}>${preview.loading ? "Checking…" : "Check JSON"}</button>
         <div data-preview-result aria-live="polite">${preview.error ? `<p class="error" role="alert">${escapeHtml(preview.error)}</p>` : ""}
           ${rows && preview.outdated ? '<p class="notice">Readings or availability changed. Check again for current results.</p>' : ""}
-          ${rows ? `<h3>${preview.outdated ? "Earlier results" : "Expected changes"}</h3><ul>${rows}</ul>` : ""}</div>
+          ${rows ? `<h3>${preview.outdated ? "Earlier results" : "Expected changes"}</h3><ul class="preview-list">${rows}</ul>` : ""}</div>
       </div>
     </section></div>`;
   }
@@ -1887,7 +1922,7 @@ class HttpDataBridgePanel extends HTMLElement {
       body += '<button data-action="view-refresh">Refresh value</button>';
     }
     return `<div class="overlay"><section class="modal large" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="modal-head"><div><h2 id="dialog-title" tabindex="-1">${escapeHtml(this._view.title)}</h2><small>${escapeHtml(this._view.source)} · ${escapeHtml(this._view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
+      <div class="modal-head"><div><h2 id="dialog-title" class="value-title" title="${escapeHtml(view.title)}" tabindex="-1">${escapeHtml(view.title)}</h2><small title="${escapeHtml(view.source)} · ${escapeHtml(view.path || "Entire request")}">${escapeHtml(view.source)} · ${escapeHtml(view.path || "Entire request")}</small></div><button data-action="view-close">Close</button></div>
       <div class="modal-body">
         ${this._refreshError ? '<p class="notice" role="alert">Source refresh failed. The value may be out of date. <button data-action="refresh">Retry</button></p>' : ""}
         ${body}
@@ -1908,7 +1943,8 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!element) return null;
     const data = element.dataset;
     return JSON.stringify([
-      element.tagName, element.id, data.action, data.id, data.key, data.path, data.field,
+      element.tagName, element.id, element.tagName === "PRE" ? element.getAttribute("aria-label") : null,
+      data.action, data.id, data.key, data.path, data.field,
       data.section || element.parentElement?.dataset.section,
       data.tab, data.builder, data.builderIndex, data.builderField, data.mode,
       element.type === "radio" ? element.value : undefined,
@@ -1930,7 +1966,7 @@ class HttpDataBridgePanel extends HTMLElement {
       dialog.querySelector('[data-action="editor-cancel"],[data-action="sender-close"],[data-action="delete-cancel"],[data-action="view-close"],[data-action="preview-close"]')?.click();
     }
     if (event.key !== "Tab") return;
-    const controls = Array.from(dialog.querySelectorAll("button,input,textarea,select,summary"))
+    const controls = Array.from(dialog.querySelectorAll('button,input,textarea,select,summary,[tabindex="0"]'))
       .filter((element) => !element.disabled && element.getClientRects().length && (element.type !== "radio" || element.checked));
     const active = this.shadowRoot.activeElement;
     const edge = event.shiftKey ? controls[0] : controls.at(-1);
@@ -1955,8 +1991,8 @@ class HttpDataBridgePanel extends HTMLElement {
     this._replaceRegion(this.shadowRoot.querySelector("[data-sender-notice]"), this._senderNotice(source));
     const value = ready ? this._senderUrl(source) : "";
     if (url.value !== value) url.value = value;
-    url.placeholder = ready ? "" : "Endpoint unavailable";
-    this.shadowRoot.querySelector('[data-action="copy"]').disabled = !value;
+    url.placeholder = ready ? "" : "URL unavailable";
+    url.parentElement.querySelector('[data-action="copy"]').disabled = !value;
     const kind = source ? this._endpointLabel(this._endpointKind(source)) : "";
     const label = this.shadowRoot.querySelector("[data-sender-kind]");
     if (label.textContent !== kind) label.textContent = kind;
@@ -1983,22 +2019,26 @@ class HttpDataBridgePanel extends HTMLElement {
     const selection = active?.selectionStart == null ? null : [active.selectionStart, active.selectionEnd];
     this._previousDialogKey = dialogKey;
     const sources = this._data?.sources || [];
-    const cards = sources.length
-      ? sources.map((source) => this._card(source)).join("")
-      : `<div class="card empty"><h2>No push sources yet</h2><p>Add a source to turn incoming JSON into Home Assistant entities.</p><button class="primary" data-action="add">Add source</button></div>`;
+    const cards = sources.length ? sources.map((source) => this._card(source)).join("")
+      : !this._data ? (this._refreshError ? "" : '<p role="status">Loading sources…</p>')
+      : `<div class="card empty"><h2>No sources yet</h2><p>Paste JSON, send a test request or build an example to create your first entities.</p></div>`;
     this._replaceRegion(page, `
         <div class="page-head">
           <div class="page-title">
             <ha-menu-button><button data-action="menu" aria-label="Toggle sidebar">☰</button></ha-menu-button>
-            <div><h1>HTTP Data Bridge</h1><small>Turn incoming JSON into native Home Assistant entities.</small></div>
+            <h1>HTTP Data Bridge</h1>
           </div>
-          <div class="actions"><button data-action="refresh">${this._loading ? "Refreshing…" : "Refresh"}</button><button data-action="settings">HA settings</button><button class="primary" data-action="add">Add source</button></div>
+          <button class="primary" data-action="add" ${this._data ? "" : "disabled"}>Add source</button>
         </div>
         ${this.constructor.needsReload ? '<p class="notice" role="status">HTTP Data Bridge was updated. Finish any edits, then <button data-action="reload-panel">Reload page</button>.</p>' : ""}
-        ${this._notice ? `<p class="notice" role="status">${escapeHtml(this._notice)}</p>` : ""}
+        ${this._notice ? `<p class="notice" data-notice tabindex="-1" role="status">${escapeHtml(this._notice)}</p>` : ""}
         ${this._cleanupNotice()}
         ${this._refreshError ? `<div class="error" role="alert">Could not refresh sources. ${escapeHtml(this._refreshError)} Retrying automatically. <button data-action="refresh">Retry now</button></div>` : ""}
-        ${cards}`);
+        ${cards}
+        <footer class="panel-footer">
+          ${this._refreshError ? "" : `<button class="quiet" data-action="refresh">${this._loading ? "Refreshing…" : "Refresh"}</button>`}
+          <button class="quiet" data-action="settings">Open integration in Home Assistant ↗</button>
+        </footer>`);
     this._setMenuContext();
     page.inert = !!dialogKey;
     if (background && sameDialog && !this._view) {

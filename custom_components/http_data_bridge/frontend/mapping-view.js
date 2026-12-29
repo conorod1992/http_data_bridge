@@ -255,32 +255,57 @@ export class MappingView {
       ${preset
         ? `<select data-path="${path}" data-field="unit">${preset.units.map((unit) => `<option ${unit === field.unit ? "selected" : ""}>${escapeHtml(unit)}</option>`).join("")}</select>`
         : `<input data-path="${path}" data-field="unit" value="${escapeHtml(field.unit || "")}" placeholder="Optional, e.g. °C, %, W">`}
-      <small>Use the unit sent in your JSON.</small>
+      <small>${savedMappings(this._editor).has(field.path) ? "Changing the unit clears the old reading until the next compatible update." : "Use the unit in your JSON."}</small>
     </label>`;
   }
 
   entities() {
     const editor = this._editor;
+    const all = visibleMappings(editor);
+    const query = editor.entitySearch?.trim().toLowerCase();
+    const matches = query ? all.filter((old) =>
+      [old.path, old.name, editor.mappings.get(old.path)?.name].some((text) => text?.toLowerCase().includes(query))
+    ) : all;
     return `<div class="mapping-step">
-      <p class="lead">Rename entities, edit known numeric units, or remove mappings. To discover fields or check a new format, provide an example.</p>
-      <div><button data-action="discover">Add fields from JSON</button>${editor.draftId ? '<button data-action="resume-mappings">Review discovered fields</button>' : ""}</div>
-      ${visibleMappings(editor).map((old) => {
-        const path = escapeHtml(old.path);
-        const field = editor.mappings.get(old.path);
-        if (!field) return `<div class="info-box"><b>${escapeHtml(old.name)} will be removed</b><div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
-        const pending = !savedMappings(editor).has(old.path);
-        const numeric = field.platform === "sensor" && !field.store_in_attribute && (this._index.byPath.get(old.path)?.is_number || old.exampleKind === "number" || field.conversion === "number" || field.unit);
-        return `<section class="tree-node">
-          <div class="entity-heading"><b>${escapeHtml(field.name)}${pending ? " · Pending addition" : ""}</b><small>${escapeHtml(field.path || "$")} · ${this._entityType(field)}</small></div>
-          <div class="mapping-editor">
-            <label>Entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
-            ${this._formatControls(field, this._index.byPath.get(old.path))}
-            ${numeric ? this._measurementControls(field) : ""}
-            <div><button data-action="remove-mapping" data-path="${path}">Remove mapping</button></div>
-          </div>
-        </section>`;
-      }).join("") || '<p class="lead">No entities mapped yet.</p>'}
+      <div class="actions"><button data-action="discover">Add fields from JSON</button>
+        ${editor.draftId ? '<button data-action="resume-mappings">Review discovered fields</button>' : ""}
+      </div>
+      <small>Expand an entity to edit it. To change the entity type or check a new format, supply an example with Add fields from JSON.</small>
+      ${all.length > 6 || query ? `<label>Find an entity<input type="search" data-key="entity-search"
+        value="${escapeHtml(editor.entitySearch || "")}" placeholder="Name or JSON path"></label>` : ""}
+      <div class="tree">
+        ${matches.map((old) => this._entityRow(old)).join("") || (query ? "No matching entities." : "No entities yet.")}
+      </div>
     </div>`;
+  }
+
+  _entityRow(old) {
+    const editor = this._editor;
+    const path = escapeHtml(old.path);
+    const field = editor.mappings.get(old.path);
+    if (!field) return `<div class="info-box"><b>${escapeHtml(old.name)} will be removed</b>
+      <div><button data-action="restore-mapping" data-path="${path}">Keep mapping</button></div></div>`;
+    const pending = !savedMappings(editor).has(old.path);
+    const expanded = editor.openFields.has(old.path);
+    const node = this._index.byPath.get(old.path);
+    const numeric = field.platform === "sensor" && !field.store_in_attribute &&
+      (node?.is_number || old.exampleKind === "number" || field.conversion === "number" || field.unit);
+    const title = escapeHtml(field.name || old.name || old.path || "Entire request");
+    return `<section class="tree-node">
+      <button class="entity-heading" data-action="toggle-entity" data-path="${path}" aria-expanded="${expanded}">
+        <span aria-hidden="true">${expanded ? "▾" : "▸"}</span>
+        <span><b>${title}${pending ? " · Pending addition" : ""}</b>
+          <small>${escapeHtml(field.path || "Entire request")} · ${this._entityType(field)}${field.unit ? ` · ${escapeHtml(field.unit)}` : ""}</small>
+        </span>
+      </button>
+      ${expanded ? `<div class="mapping-editor">
+        <label>Entity name<input data-path="${path}" data-field="name" value="${escapeHtml(field.name)}"></label>
+        ${this._formatControls(field, node)}
+        ${numeric ? this._measurementControls(field) : ""}
+        <div><button class="dangerText" data-action="remove-mapping" data-path="${path}"
+          aria-label="${pending ? "Deselect field" : "Remove mapping"} for ${title}">${pending ? "Deselect field" : "Remove mapping"}</button></div>
+      </div>` : ""}
+    </section>`;
   }
 
   _entityType(field) {
@@ -300,7 +325,7 @@ export class MappingView {
       if (before && after && before.conversion !== after.conversion) details.push("Input conversion changed");
       if (before && after && before.preset !== after.preset) details.push(`Preset from ${presetLabel(before)} to ${presetLabel(after)}`);
       if (before && after && before.name !== after.name) details.push(`Name from ${before.name} to ${after.name}`);
-      if (before && after && before.unit !== after.unit) details.push(`Unit from ${before.unit || "none"} to ${after.unit || "none"}`);
+      if (before && after && before.unit !== after.unit) details.push(`Unit from ${before.unit || "none"} to ${after.unit || "none"}. This reading will be unavailable until the next compatible update.`);
       if (changedType) details.push(`Type from ${this._entityType(before)} to ${this._entityType(after)}`);
       if (before && !after) details.push("The mapped entity will be removed from Home Assistant.");
       if (changedType && before.platform !== after.platform) details.push("A different entity ID will be created.");
@@ -310,7 +335,7 @@ export class MappingView {
         ${details.map((detail) => `<small>${escapeHtml(detail)}</small>`).join("")}
         ${warning ? `<small class="problem">${escapeHtml(warning)}</small>` : ""}</div></li>`;
     });
-    return `<div class="mapping-step"><p class="lead">Review what Home Assistant will add, keep, change or remove before saving.</p>
+    return `<div class="mapping-step"><h3>Entities</h3>
       <ul class="review-list">${rows.join("")}</ul></div>`;
   }
 }

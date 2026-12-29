@@ -6,8 +6,44 @@ import json
 from urllib.parse import urlsplit
 
 
+async def check_action_contrast(page):
+    """Measure the rendered theme colours, including CSS color-mix(), in each engine."""
+    ratios = await page.evaluate("""() => {
+        const previous = panel.style.cssText;
+        const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+        function luminance(css) {
+            ctx.fillStyle = css;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, n => n / 255)
+                .map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+            return .2126 * r + .7152 * g + .0722 * b + .05;
+        }
+        const ratios = {};
+        try {
+            for (const [surface, text] of [['#fff','#212121'], ['#1c1c1c','#eee']]) {
+                panel.style.setProperty('--card-background-color', surface);
+                panel.style.setProperty('--primary-text-color', text);
+                for (const accent of ['#03a9f4', '#ffee00', '#fff', '#111']) {
+                    panel.style.setProperty('--primary-color', accent);
+                    for (const action of ['add', 'edit']) {
+                        const el = panel.shadowRoot.querySelector('[data-action="' + action + '"]');
+                        const style = getComputedStyle(el);
+                        const ratio = luminance(style.color) / luminance(style.backgroundColor);
+                        ratios[[surface, accent, action].join('/')] = Math.max(ratio, 1 / ratio);
+                    }
+                }
+            }
+        } finally {
+            panel.style.cssText = previous;
+        }
+        return ratios;
+    }""")
+    assert min(ratios.values()) >= 4.5, ratios
+
+
 async def check_settings(page, item):
     """Cover guided setup, expiry, keyboard exits and edits without changing a source."""
+    await check_action_contrast(page)
     await page.set_viewport_size({"width": 360, "height": 780})
     await page.locator('[data-action="add"]').first.click()
     methods = page.locator('input[data-key="method"]')
@@ -35,7 +71,7 @@ async def check_settings(page, item):
     await page.locator('[role="dialog"]').wait_for(state="hidden")
 
     await page.locator('[data-action="add"]').first.click()
-    await name.fill("Custom timeout")
+    await name.fill("Long name " * 30)
     await page.locator('details[data-section="updates"] summary').click()
     mode = page.locator('[data-key="stale-mode"]')
     await mode.select_option("3600")
@@ -50,6 +86,12 @@ async def check_settings(page, item):
     assert "75 seconds" in await page.locator("#update-hint").inner_text()
     await page.locator('[data-action="next"]').click()
     sample = page.locator('[data-key="sample"]')
+    # A verbose source title must leave the JSON editor and footer reachable.
+    await page.set_viewport_size({"width": 360, "height": 360})
+    body = await page.locator(".modal-body").bounding_box()
+    footer = await page.locator(".modal-footer").bounding_box()
+    assert body["height"] >= 120 and footer["y"] + footer["height"] <= 360
+    await page.set_viewport_size({"width": 360, "height": 780})
     raw = '{"id":"00001","energy":23}'
     await sample.fill(raw)
     await page.locator('[data-action="editor-cancel"]').click()
@@ -108,7 +150,7 @@ async def check_editor(page, item, session, base, call):
         replace_mappings=False, partial=False,
     )
     await page.evaluate("() => panel._load(true)")
-    await page.locator(".modal").filter(has_text="Paste a complete JSON snapshot").wait_for()
+    await page.locator(".modal").filter(has_text="Missing fields would become unavailable").wait_for()
     assert await page.locator('[data-key="preview"]').input_value() == proposal
     assert not await page.locator("[data-preview-result]").inner_text()
     await click("preview-run")
@@ -169,7 +211,27 @@ async def check_editor(page, item, session, base, call):
     assert "Could not extend" not in await page.locator("[data-draft-status]").inner_text()
     await click("review")
     await click("save")
+    expand = item.locator('[data-action="all-readings"]')
+    await expand.wait_for()
+    assert await item.locator("tbody tr").count() == 6
+    await expand.click()
     await item.get_by_text("Speed", exact=True).wait_for()
+    await page.evaluate("() => panel._load(true)")
+    assert await expand.get_attribute("aria-expanded") == "true"
+
+    # Editing one field shouldn't require scanning every open form.
+    await item.locator('[data-action="entities"]').click()
+    assert not await page.locator(".mapping-editor").count()
+    await page.locator('[data-key="entity-search"]').fill("speed")
+    assert await page.locator(".entity-heading").count() == 1
+    await page.locator(".entity-heading").click()
+    await page.locator('[data-path="/speed"][data-field="unit"]').select_option("W")
+    await click("review")
+    await page.locator(".review-list").filter(has_text="next compatible update").wait_for()
+    await click("back")
+    assert await page.locator('[data-field="unit"][data-path="/speed"]').input_value() == "W"
+    await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
 
     # Using the builder during live setup should discard the unused webhook.
     await discover("live")
@@ -201,6 +263,9 @@ async def check_editor(page, item, session, base, call):
     await page.locator('[role="dialog"]').wait_for(state="hidden")
     updated = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
     assert updated["changes_only"]
+    await item.locator('[data-action="edit"]').click()
+    assert await page.locator('[data-key="changesOnly"]').input_value() == "changed"
+    await click("editor-cancel")
     door = next(field for field in updated["fields"] if field["path"] == "/door")
     assert door["attribute_backed"] and not door["conversion"] and not door["preset"]
 
@@ -245,6 +310,7 @@ async def check_editor(page, item, session, base, call):
     )
     await click("save")
     await item.get_by_text("Live", exact=True).wait_for()
+    await item.locator('[data-action="details"]').click()
     await item.get_by_text("sensor.office_online", exact=True).wait_for()
     assert not await item.get_by_text("binary_sensor.office_online", exact=True).count()
 
@@ -320,11 +386,19 @@ async def check_editor(page, item, session, base, call):
 async def check_sender(page, item, call):
     """A working draft must survive failures and updates from another admin."""
     await item.locator('[data-action="sender"]').click()
+    assert not await page.locator("[data-sender-code]").is_visible()
+    await page.locator('[data-section="code"] summary').focus()
+    await page.keyboard.press("Enter")
+    await page.keyboard.press("Tab")
+    assert await page.locator("[data-sender-code]").evaluate("el => el.matches(':focus')")
     await page.locator("[data-sender-edit] summary").click()
     raw = '{"working_copy":9007199254740993}'
     await page.locator("[data-builder-json]").fill(raw)
     description = page.locator("[data-sender-description]")
     assert "private values" in await description.inner_text()
+    await page.locator('[data-tab="curl"]').click()
+    assert await page.locator("[data-sender-code]").is_visible()
+    assert await page.locator("[data-builder-json]").input_value() == raw
     # Start the failed refresh in the same event-loop turn as the idle check.
     # Otherwise an automatic poll can win the race and skip the simulated outage.
     await page.wait_for_function("""async () => {
@@ -360,7 +434,7 @@ async def check_sender(page, item, call):
     await page.locator('[data-action="sender-review"]').click()
     await page.locator(".modal-head").filter(has_text="Office renamed").wait_for()
     assert "live" not in await page.locator("[data-builder-json]").input_value()
-    assert "synthetic values" in await description.inner_text()
+    assert "sample values" in await description.inner_text()
     await page.get_by_text("Previous working JSON").click()
     await page.locator('[data-action="sender-restore"]').click()
     assert await page.locator("[data-builder-json]").input_value() == raw
@@ -371,6 +445,7 @@ async def check_sender(page, item, call):
 
 async def check_stale_delete(page, item, call):
     """Another administrator changes the source while the confirmation is open."""
+    await item.locator('[data-action="more"]').click()
     await item.locator('[data-action="delete"]').click()
     await page.locator('[data-action="delete-go"]').wait_for()
     source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office renamed")

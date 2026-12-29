@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
+from homeassistant.helpers import entity_registry as er
+
 
 async def check_ha_shell(base, token, refresh, session, call, hass, out, record):
     # The disposable local HA server supplies all credentials for this empty browser profile.
@@ -136,7 +138,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 json={"temperature": 18.2, "online": True},
             )
             assert (await res.json())["ok"]
-            await card.get_by_text("Matched 2 of 2 mappings", exact=False).wait_for()
+            await card.get_by_text("Both fields matched", exact=False).wait_for()
             await screenshot("desktop")
             before = (await call("sources"))["sources"][0]
             await card.locator('[data-action="preview"]').click()
@@ -164,9 +166,42 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             assert await panel.locator("ha-menu-button:visible").count() == 1
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             await screenshot("mobile")
+            first_reading = await card.locator(".readings tbody td").nth(1).bounding_box()
+            record("Mobile first reading row starts at", round(first_reading["y"]))
+            assert first_reading["y"] + first_reading["height"] < 390
+            assert "°C" in await card.locator(".readings tbody td").nth(1).inner_text()
+            await card.locator('[data-action="details"]').click()
+            await card.get_by_text("/temperature", exact=True).wait_for()
+            await card.locator('[data-action="collapse"]').click()
+            assert not await card.locator("table").count()
+            await card.locator('[data-action="collapse"]').click()
+            await card.get_by_text("/temperature", exact=True).wait_for()
+            await card.locator('[data-action="details"]').click()
+            assert not await card.get_by_text("/temperature", exact=True).count()
+            await card.locator('[data-action="edit"]').click()
+            await screenshot("settings")
+            await page.keyboard.press("Escape")
 
             async def click(action):
                 await panel.locator(f'button[data-action="{action}"]').first.click()
+
+            await card.locator('[data-action="entities"]').click()
+            await panel.locator('[data-action="toggle-entity"][data-path="/temperature"]').click()
+            await panel.locator('[data-field="name"][data-path="/temperature"]').fill(
+                "Outdoor temperature"
+            )
+            await click("review")
+            assert await panel.locator(".review-list li > b").evaluate_all(
+                """labels => labels.every(el => {
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    return range.getClientRects().length === 1;
+                })"""
+            )
+            await screenshot("mapping-review")
+            await page.keyboard.press("Escape")
+            await panel.locator("dialog [data-confirm]").click()
+            assert not await card.get_by_text("Outdoor temperature").count()
 
             await click("add")
             await screenshot("setup")
@@ -208,6 +243,21 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             url = panel.locator("#sender-url")
             await url.wait_for()
             await panel.locator('[data-action="builder-copy-url"]:enabled').wait_for()
+            async def sender_screenshot(name):
+                if out:
+                    await page.screenshot(
+                        path=str(out / f"shell-{name}.png"), mask=[url], mask_color="#31465f",
+                    )
+
+            if out:
+                await page.set_viewport_size({"width": 1280, "height": 864})
+                await sender_screenshot("connection")
+                await page.set_viewport_size({"width": 360, "height": 780})
+                await page.emulate_media(color_scheme="dark")
+                await page.wait_for_timeout(500)
+                await sender_screenshot("connection-mobile")
+                await page.emulate_media(color_scheme="light")
+                await page.wait_for_timeout(500)
             destination = await url.input_value()
             assert destination != capture and destination.startswith(base + "/api/webhook/")
             res = await session.post(destination, json={"temperature": 17})
@@ -215,12 +265,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             feedback = panel.locator("[data-sender-observation]")
             await feedback.filter(has_text="1 of 2").wait_for()
             record("Sent partial snapshot", "1 of 2" in await feedback.inner_text())
-            if out:
-                await page.screenshot(
-                    path=str(out / "shell-feedback.png"),
-                    mask=[url],
-                    mask_color="#31465f",
-                )
+            await sender_screenshot("feedback")
             res = await session.post(destination, json={"temperature": 18, "online": True})
             assert (await res.json())["ok"]
             await feedback.filter(has_text="2 of 2").wait_for()
@@ -234,6 +279,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             new_card = panel.locator("section.card").filter(has_text="Weather station")
             await new_card.scroll_into_view_if_needed()
             await screenshot("cards")
+            await new_card.locator('[data-action="more"]').click()
             await new_card.locator('[data-action="delete"]').click()
             await click("delete-go")
             await new_card.wait_for(state="hidden")
@@ -244,7 +290,7 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
                 "JS errors",
                 len(errors),
             )
-            await click("settings")
+            await panel.locator('.panel-footer [data-action="settings"]').click()
             await page.wait_for_url(base + "/config/integrations/integration/http_data_bridge")
             await panel.wait_for(state="hidden")
             await page.get_by_text("Room A", exact=True).first.wait_for()
@@ -268,6 +314,21 @@ async def check_ha_shell(base, token, refresh, session, call, hass, out, record)
             await page.keyboard.press("Escape")
             await info.wait_for(state="hidden")
             record("Mobile sidebar and entity details opened and closed")
+
+            registry = er.async_get(hass)
+            sensor = source["fields"][0]["entity_id"]
+            registry.async_update_entity(sensor, disabled_by=er.RegistryEntryDisabler.USER)
+            enable = card.locator('[data-action="enable-entity"]')
+            await enable.click()
+            await page.keyboard.press("Escape")
+            assert registry.async_get(sensor).disabled
+            await enable.click()
+            await panel.locator("dialog [data-confirm]").click()
+            await panel.locator("[data-notice]").filter(has_text="Temperature enabled").wait_for()
+            assert not registry.async_get(sensor).disabled
+            await card.get_by_text("Temperature", exact=True).wait_for()
+            await card.locator("tbody").filter(has_text="18.2").wait_for(timeout=60000)
+            record("Re-enabled the disabled sensor from the panel and restored its reading")
             for error in errors[:3]:
                 record("Browser message", error)
             record("Failed WS commands", failed[:12])

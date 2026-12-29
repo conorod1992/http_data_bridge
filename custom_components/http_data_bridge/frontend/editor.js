@@ -66,6 +66,8 @@ export function newEditor(source, step, builder) {
     visibleCounts: new Map(),
     search: "",
     existing,
+    openFields: new Set(existing.length === 1 ? [existing[0].path] : []),
+    entitySearch: "",
     mappings: new Map(existing.map((field) => [field.path, { ...field }])),
     builder,
   };

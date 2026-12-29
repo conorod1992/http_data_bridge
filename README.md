@@ -4,7 +4,7 @@ Turn JSON sent by an application, script or device into Home Assistant sensors. 
 
 > **Version guide**
 >
-> This page describes the development branch. Partial updates, URL regeneration, input conversions and the Update overdue diagnostic are new since [v1.2.0](https://github.com/conorod1992/http_data_bridge/tree/v1.2.0). The guided sender, mapping review, snapshot preview, measurement presets and diagnostics described below are newer than [v1.1.2](https://github.com/conorod1992/http_data_bridge/tree/v1.1.2). For an installed release, check the instructions for [its tag](https://github.com/conorod1992/http_data_bridge/releases). The [release workflow](RELEASING.md) changes the manifest version at publication.
+> This guide covers the development branch. The panel layout and labels have changed since [v1.3.1](https://github.com/conorod1992/http_data_bridge/tree/v1.3.1). For an installed release, check the instructions for [its tag](https://github.com/conorod1992/http_data_bridge/releases). The [release workflow](RELEASING.md) changes the manifest version at publication.
 
 ## Installation
 
@@ -18,14 +18,23 @@ Restart Home Assistant. If you have an older copy of the sidebar panel open afte
 ## Quick start
 
 1. Open **Settings → Devices & services → Add integration**. Search for **HTTP Data Bridge** and complete setup once.
-2. Home Assistant opens **Add source** automatically. You can finish there with a pasted example or test request, then open the **HTTP Data Bridge** sidebar and choose **Connect your sender** on the existing card. To use the sidebar for the whole process, close the source form, open the panel as an administrator and choose **Add source**. Only create a source once per sender.
+2. Home Assistant opens **Add source** automatically. You can finish there with a pasted example or test request, then open the **HTTP Data Bridge** sidebar and choose **Webhook & examples** on the existing card. To use the sidebar for the whole process, close the source form, open the panel as an administrator and choose **Add source**. Only create a source once per sender.
 3. Give the source a name such as **Room A**. Use **Local network only** for a local sender. In the panel, open **Update settings** to set a timeout, or use the default of **Never**. **Never** in the panel corresponds to `0` seconds in the native form.
-4. Choose **Paste JSON** and enter `{"temperature":18.2,"online":true}`. In the panel, choose **Use these fields**. You can also build an example in the panel or [send a live test](#live-setup-and-drafts).
-5. Select **Temperature** as a Sensor in °C and **Online** as a Binary sensor. Review the paths, types and units. Choose **Save source** in the panel. [See the review on a phone](docs/verification/review-mobile.png).
-6. In **Connect your sender**, wait for the permanent endpoint, choose your language and use **Copy with URL**. Run the example from the sender’s network. The setup sample alone does not populate the entities. Change the example to match your actual readings before using it regularly.
-7. Look for **Valid request received** and **Matched 2 of 2 mappings**. The card shows the current values and links to the Home Assistant entities. You can also find them on the source’s device under **Settings → Devices & services → HTTP Data Bridge**.
+4. Leave **Paste JSON** selected, choose **Continue** in the panel and enter `{"temperature":18.2,"online":true}`. In the panel, choose **Use these fields**. You can also choose **Build an example** in the panel or [send a live test](#live-setup-and-drafts). [See the setup choices on a phone](docs/verification/setup-mobile.png).
+5. Select **Temperature** as a Sensor in °C and **Online** as a Binary sensor. Choose **Review changes** in the panel. Check the paths, types and units, then choose **Save source**. [See the review on a phone](docs/verification/review-mobile.png).
+6. In **Webhook & examples**, wait for the permanent endpoint, choose your language and use **Copy with URL**. Run the example from the sender’s network. The setup sample alone does not populate the entities. Change the example to match your actual readings before using it regularly.
+7. Look for **Update received** and **Matched 2 of 2 fields**. The card shows the current values and links to the Home Assistant entities. You can also find them on the source’s device under **Settings → Devices & services → HTTP Data Bridge**.
 
 ![Room A after a complete update, with both mapped values and links to the entities](docs/verification/source-card.png)
+
+## Reading the panel
+
+Each source shows its status, when it last received an update and what matched. Select the source name to collapse or expand it. The panel remembers that choice while it refreshes. [See the phone layout](docs/verification/source-mobile.png).
+
+- **Waiting for data** appears before the first update. Use **Copy webhook URL** once the address is ready. Open **Webhook & examples** for a sample request and [delivery feedback](docs/verification/first-update-feedback.png).
+- Select an entity name to open its Home Assistant details. The panel shows readings in the sender’s units and flags any difference from Home Assistant’s display unit. Expand **JSON paths & entity IDs** to copy an ID or check the raw boolean behind On or Off.
+- For more than six readings, use **Show all**. If an update is incomplete or rejected, check the message on the source and the affected rows. **Update overdue** means the sender has missed the configured time limit.
+- To restore an individually disabled entity, use **Enable entity** and confirm. Home Assistant may briefly reload the integration. A disabled device or integration must be enabled in Home Assistant.
 
 ## Sending data
 
@@ -79,19 +88,21 @@ Each field keeps its receive time across reloads. Older snapshots use the origin
 
 **Update overdue** is an optional diagnostic binary sensor. Enable it from the source device’s entity list. With a timeout set it starts unknown, turns on after one timeout without a first message and turns off on a valid request. After that it tracks silence since the last accepted message, including a partial or zero-match message. Check individual field availability for stale values. The diagnostic is unavailable when the source or timeout is disabled.
 
-### Check a snapshot before sending it
+### Test JSON before sending it
 
-On a source card choose **Preview an update**, paste your proposed JSON and choose **Check snapshot**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. A repeated compatible reading refreshes its receive time, while a retained field keeps its deadline. A stale reading becomes fresh again when explicitly sent. Preview becomes available once Home Assistant has applied your saved settings. Timestamp comparisons use the whole seconds Home Assistant publishes, while the bridge keeps the full incoming timestamp. If the source configuration changes, the panel keeps your proposed JSON and clears the old results. Check the snapshot again against the new settings. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
+On a source card choose **Test JSON**, paste your proposed JSON and choose **Check JSON**. The panel explains which fields would update, stay unchanged, become unknown or become unavailable. It also flags disabled and unregistered entities. A repeated compatible reading refreshes its receive time, while a retained field keeps its deadline. A stale reading becomes fresh again when explicitly sent. Preview becomes available once Home Assistant has applied your saved settings. Timestamp comparisons use the whole seconds Home Assistant publishes, while the bridge keeps the full incoming timestamp. If the source configuration changes, the panel keeps your proposed JSON and clears the old results. Check the JSON again against the new settings. This check leaves stored values, timestamps and request feedback unchanged. Use a real POST to test connectivity.
 
 ![Preview showing that Temperature would update while the missing Online field would become unavailable](docs/verification/snapshot-preview.png)
 
 ### Live setup and drafts
 
-Choose **Send a test from your app** for a temporary URL. Correct a rejected request and try again. The first valid POST supplies the sample. Choosing **Use these fields** in the setup URL’s request builder closes the temporary webhook and uses your example directly. **Back** returns to the builder. A second valid POST while that capture is still registered gets HTTP 409. Once the setup endpoint closes, use the permanent URL. Copying a URL or snippet sends nothing.
+Choose **Send a test request** for a temporary URL. Correct a rejected request and try again. The first valid POST supplies the sample. Choosing **Use these fields** in the setup URL’s request builder closes the temporary webhook and uses your example directly. **Back** returns to the builder. A second valid POST while that capture is still registered gets HTTP 409. Once the setup endpoint closes, use the permanent URL. Copying a URL or snippet sends nothing.
 
 Panel setup URLs and draft samples have a 15-minute timer. An editor suspended in a hidden tab can resume in the same page for the same administrator. Explicit cancellation, leaving the page or a full reload ends that browser session. Choose **Keep editing** to extend an active draft. Use **Start a new setup URL** for an expired capture or **Replace sample** to restore an expired example. Review your selections again. Switching between simple fields and JSON preserves manual edits separately while the dialog is open.
 
-**Copy shareable code** uses synthetic values and `WEBHOOK_URL`. **Copy with URL** includes the private endpoint and working JSON. If you opt into setup values, the working example includes only the selected paths. A selected group or entire request includes all its contents. Check inferred types on older mappings and any warnings about incompatible sample shapes. When another administrator changes the source, choose **Review updated mappings** before copying. You can retrieve a manual edit under **Previous working JSON**.
+Open **View or edit JSON** to adjust the request. [See the webhook screen on desktop](docs/verification/connection-screen.png) or [a phone in dark mode](docs/verification/connection-mobile-dark.png). The private URLs in these screenshots are masked.
+
+**Copy shareable code** uses sample values and `WEBHOOK_URL`. **Copy with URL** includes the private endpoint and working JSON. If you opt into setup values, the working example includes only the selected paths. A selected group or entire request includes all its contents. Check inferred types on older mappings and any warnings about incompatible sample shapes. When another administrator changes the source, choose **Review updated mappings** before copying. You can retrieve a manual edit under **Previous working JSON**.
 
 ## Mapping values
 
@@ -151,17 +162,18 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 
 ## Reconfiguring
 
-- **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID. If you create a source with **Enabled** off, the bridge waits until you enable it to request a permanent Cloud endpoint.
-- **Edit entities** lets you rename, adjust known numeric units and presets, or explicitly remove a mapping. Go to **Add fields from JSON** to supply a new example. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
+- **Source settings** changes the name, timeout, local-only policy or enabled status. Disabling a source preserves its mappings and webhook ID. If you create a source with **Enable source after setup** off, the bridge waits until you enable it to request a permanent Cloud endpoint.
+- In **Edit entities**, expand an entity to change its name, unit or preset, or remove its mapping. For longer lists, search by name or JSON path. Use **Add fields from JSON** to add fields or change entity types. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
+- **More → Delete source** asks you to confirm removal of the source, webhook, mappings and entities. To pause updates while keeping the configuration, clear **Enable source** in **Source settings**.
 - **Close** or **Escape** asks before discarding edited settings, JSON or a temporary URL. Choose **Keep editing** to return to the draft.
-- **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the final add, keep, change and remove list before saving. Changing between Sensor and Binary sensor creates a different entity ID.
+- **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the [list of changes](docs/verification/mapping-change-review.png) before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.
 
 Live discovery uses a separate temporary webhook. Renaming a source, rotating its URL or editing another mapping keeps unchanged entities live. Changing a binary sensor class or input conversion preserves the entity and only changes its state if the resulting reading changes. Edits carry the latest compatible readings forward in memory, even if a disk checkpoint failed. A restart can only restore the last successful checkpoint. If a snapshot contains an invalid receipt time or inconsistent unit metadata, affected readings stay unavailable until the sender supplies fresh data. Changing a unit or removing and re-adding a mapping clears its previous reading, even if you restore the original unit or path before the integration reloads. Other mappings keep their readings. A source waiting for its first message keeps its timeout deadline across edits while enabled. Native Home Assistant reconfiguration also supports settings and discovery.
 
 ### Replace a private URL
 
-In **Source settings**, select **Replace webhook URL**, tick **Replace the URL when I save** and confirm the change. This retires the old endpoint. Wait for the Cloud URL check to finish. Copy the replacement from **Connect your sender**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
+In **Source settings**, select **Replace webhook URL**, tick **Replace the URL when I save** and confirm the change. This retires the old endpoint. Wait for the Cloud URL check to finish. Copy the replacement from **Webhook & examples**, update every sender and verify a fresh reading. Native reconfiguration offers the same option. Source identity, retained entities, history and stored readings survive. Old Cloud endpoint cleanup retries if the provider is offline. An unregistered URL can still return an empty HTTP 200.
 
 ## Local and remote URLs
 
@@ -169,7 +181,7 @@ Keep **Local network only** enabled for local senders. Use a host and port the s
 
 On startup, the bridge registers webhooks before checking Cloud endpoints and retrying cleanup. Cloud reconciliation runs independently of unrelated local edits. Failed endpoint handovers retry automatically after 10 seconds. A save response can contain a provisional URL. WebSocket clients should refresh `http_data_bridge/sources` and wait for `endpoint_ready` before copying the URL.
 
-With local-only disabled, the bridge uses a Nabu Casa cloudhook when Home Assistant Cloud is connected with an active subscription. It reuses the stored cloudhook when available. If Cloud is unavailable or times out, the bridge offers the regular Home Assistant webhook, preferring the configured external address. Check reachability before switching a sender. It retries Cloud reconciliation on reconnection and periodically. Recheck **Connect your sender** after recovery.
+With local-only disabled, the bridge uses a Nabu Casa cloudhook when Home Assistant Cloud is connected with an active subscription. It reuses the stored cloudhook when available. If Cloud is unavailable or times out, the bridge offers the regular Home Assistant webhook, preferring the configured external address. Check reachability before switching a sender. It retries Cloud reconciliation on reconnection and periodically. Recheck **Webhook & examples** after recovery.
 
 ## Privacy and troubleshooting
 

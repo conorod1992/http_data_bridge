@@ -405,6 +405,15 @@ async def check_browser(hass, session, base, rpc, call):
                     and "not-selected" not in private
                 )
                 assert urlsplit(url).path.startswith("/api/webhook/")
+                # The waiting card and the sender dialog each have a URL action.
+                item = page.locator("section.card").filter(has_text="Office")
+                await page.locator('.url [data-action="copy"]').click()
+                assert await page.evaluate("window.copied") == url
+                await page.keyboard.press("Escape")
+                await page.evaluate("window.copied = ''")
+                await item.locator('[data-action="copy"]').click()
+                assert await page.evaluate("window.copied") == url
+                await item.locator('[data-action="sender"]').click()
                 async with session.post(
                     base + urlsplit(url).path,
                     data='{"temp":22,"online":true,"order_id":9007199254740993}',
@@ -415,7 +424,7 @@ async def check_browser(hass, session, base, rpc, call):
                 assert "3 of 3" in observation, observation
                 await page.keyboard.press("Escape")
                 await page.locator('[role="dialog"]').wait_for(state="hidden")
-                item = page.locator("section.card").filter(has_text="Office")
+                assert not await item.locator('[data-action="copy"]').count()
                 panel_value = (
                     await item.locator("tbody tr")
                     .filter(has_text="Order")
@@ -428,6 +437,12 @@ async def check_browser(hass, session, base, rpc, call):
                 id_entity = er.async_get(hass).async_get_entity_id(
                     "sensor", DOMAIN, source["source_id"] + ":/order_id"
                 )
+                await item.locator('[data-action="details"]').click()
+                await item.locator('tbody tr').filter(has_text="Order").locator(
+                    '[data-action="copy-id"]'
+                ).click()
+                assert await page.evaluate("window.copied") == id_entity
+                await item.locator('[data-action="details"]').click()
                 record(
                     "First POST applied 3/3, shareable and private copy checks passed.",
                     "Unit in review",

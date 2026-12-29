@@ -245,6 +245,82 @@ const generated = {
   ...source, enabled: true, endpoint_ready: true,
   example: { body: { lesson: { start: "example" } } },
 };
+// A waiting source can expose a copy action, never the secret in the card.
+{
+  const dashboard = new Panel();
+  const waiting = { ...generated, status: "waiting", name: "Study <test>" };
+  const button = /<button data-action="copy"[^>]*>/;
+  const card = dashboard._card(waiting);
+  assert.match(card, /Copy webhook URL for Study &lt;test&gt;/);
+  assert.doesNotMatch(card, /WEBHOOK_PLACEHOLDER|<test>/);
+  assert.doesNotMatch(card.match(button)[0], /disabled/);
+  const pending = { ...waiting, endpoint_ready: false, url_provisional: true };
+  assert.doesNotMatch(dashboard._card(pending), button);
+  assert.equal(dashboard._senderUrl(pending), "");
+  dashboard._refreshError = "Offline";
+  assert.match(dashboard._card(waiting).match(button)[0], /disabled/);
+  dashboard._refreshError = "";
+
+  const last_received = new Date(Date.now() - 180000).toISOString();
+  const stale = dashboard._card({ ...waiting, status: "stale", last_received, overdue: true,
+    last_request: { result: "rejected", reason: "payload_too_large" } });
+  assert.equal(stale.match(/Update overdue/g).length, 1);
+  assert.match(stale, /Latest request rejected/);
+  assert.match(stale, /Expected within 90 seconds/);
+  assert.match(dashboard._card({ ...waiting, enabled: false, status: "disabled", endpoint_ready: false }),
+    /Turn this source back on in Source settings/);
+  const disabled = dashboard._card({ ...pending, preview_ready: false, integration_status: "disabled" });
+  assert.match(disabled, /Enable the integration to test JSON/);
+  assert.match(disabled, /Open integration in Home Assistant/);
+
+  dashboard._hass = { states: { "sensor.study": { attributes: { unit_of_measurement: "°F" } } } };
+  const active = { ...waiting, status: "available", last_received,
+    fields: [{ ...source.fields[0], unit: "°C", entity_id: "sensor.study", value: 18.2, available: true },
+      { ...source.fields[1], value: false, available: true }] };
+  assert.match(dashboard._card(active), /Sent in °C. Home Assistant shows °F/);
+  assert.match(dashboard._card(active), />Off</);
+  assert.doesNotMatch(dashboard._card(active), /<code>|data-action="copy-id"/);
+  dashboard._cardToggles.get("details").add(source.source_id);
+  const details = dashboard._card(active);
+  assert.match(details, /<code>sensor.study<\/code>/);
+  assert.match(details, /Copy ID for Next lesson/);
+  assert.match(details, /<code>false<\/code>/);
+}
+
+// Re-check ownership and the disabling reason after the administrator confirms.
+{
+  const dashboard = new Panel();
+  const field = { ...source.fields[1], disabled: true, can_enable: true, entity_id: "binary_sensor.online" };
+  dashboard._data = { entry_id: "bridge", sources: [{ ...generated, fields: [field] }] };
+  const entry = { config_entry_id: "bridge", platform: "http_data_bridge",
+    unique_id: "lesson:/online", disabled_by: "user" };
+  const calls = [];
+  let current = entry;
+  dashboard._hass = { connection: { sendMessagePromise: async (request) => {
+    calls.push(request);
+    return request.type.endsWith("/get") ? current : {};
+  } } };
+  dashboard._render = () => {};
+  dashboard.shadowRoot.querySelector = () => null;
+  dashboard._refreshAfterWrite = async () => {};
+  dashboard._confirm = async () => false;
+  await dashboard._enableEntity("lesson", "/online");
+  assert.equal(calls.length, 0);
+  dashboard._confirm = async () => true;
+  for (const change of [{ config_entry_id: "other" }, { platform: "other" },
+    { unique_id: "lesson:/other" }, { disabled_by: "device" }, { disabled_by: null }]) {
+    current = { ...entry, ...change };
+    await dashboard._enableEntity("lesson", "/online");
+    assert.match(dashboard._notice, /Could not enable/);
+  }
+  assert.ok(calls.every((request) => request.type === "config/entity_registry/get"));
+  current = entry;
+  await dashboard._enableEntity("lesson", "/online");
+  assert.deepEqual(calls.at(-1), {
+    type: "config/entity_registry/update", entity_id: field.entity_id, disabled_by: null,
+  });
+  assert.match(dashboard._notice, /Online enabled/);
+}
 edits._openSender(generated);
 assert.ok(edits._sender.builder.generatedJson);
 const shareable = edits._builderCode(edits._sender.builder, "WEBHOOK_URL", edits._sender.syntheticJson);
@@ -253,7 +329,7 @@ assert.doesNotMatch(shareable.code, /Next lesson|WEBHOOK_PLACEHOLDER/);
 assert.match(edits._builderCode(edits._sender.builder, generated.webhook_url).code, /WEBHOOK_PLACEHOLDER/);
 edits._openSender({ ...generated, example: { body: null, inferred: true } });
 assert.equal(edits._sender.builder.json, "null");
-assert.match(edits._senderModal(), /shapes or types in the synthetic example were inferred/);
+assert.match(edits._senderModal(), /Some were inferred from existing fields/);
 
 const write = new Panel();
 write._hass = {};
@@ -352,7 +428,7 @@ await senderAction("sender-restore");
 swapping._data.sources[0].revision = "third";
 await senderAction("sender-review");
 assert.equal(swapping._sender.previousJson, payload);
-assert.doesNotMatch(restoredDescription, /This example uses synthetic values/);
+assert.doesNotMatch(restoredDescription, /Uses sample values/);
 assert.match(restoredDescription, /private values/);
 
 const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
@@ -634,7 +710,7 @@ const revised = {...source, revision:"next", name:"Revised", partial:true, field
 inspector._ws = async () => ({sources:[revised]});
 await inspector._load(true);
 assert.equal(inspector._preview.raw, proposed);
-assert.doesNotMatch(inspector._previewModal(), /Would update|Paste a complete/);
+assert.doesNotMatch(inspector._previewModal(), /Would update|Missing fields would become unavailable/);
 assert.match(inspector._previewModal(), /Revised/);
 assert.match(inspector._previewModal(), /Source changed/);
 inspector._ws = async () => ({outcomes:[{action:"update"}]});

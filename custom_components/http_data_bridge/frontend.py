@@ -155,19 +155,19 @@ def _parent_entry(hass: HomeAssistant) -> ConfigEntry | None:
 
 def _entity_status(
     hass: HomeAssistant, source_id: str, field: dict[str, Any]
-) -> tuple[str | None, bool, bool]:
+) -> tuple[str | None, er.RegistryEntryDisabler | None, bool]:
     """Consult HA, independently of whether a payload matched a mapping."""
     registry = er.async_get(hass)
     entity_id = registry.async_get_entity_id(
         field[FIELD_PLATFORM], DOMAIN, f"{source_id}:{field[FIELD_PATH]}"
     )
     if entity_id is None:
-        return None, False, False
+        return None, None, False
     item = registry.async_get(entity_id)
-    disabled = bool(item and item.disabled)
+    disabled_by = item.disabled_by if item else None
     state = hass.states.get(entity_id)
-    return entity_id, disabled, bool(
-        not disabled and state is not None and state.state != STATE_UNAVAILABLE
+    return entity_id, disabled_by, bool(
+        disabled_by is None and state is not None and state.state != STATE_UNAVAILABLE
     )
 
 
@@ -225,7 +225,7 @@ async def _source_snapshot(
     fields: list[dict[str, Any]] = []
     for field in configured_fields:
         path = str(field[FIELD_PATH])
-        entity_id, disabled, active = _entity_status(hass, subentry.data[CONF_SOURCE_ID], field)
+        entity_id, disabled_by, active = _entity_status(hass, subentry.data[CONF_SOURCE_ID], field)
         value_present = runtime is not None and path in runtime.values
         attribute_backed = bool(field.get(FIELD_STORE_IN_ATTRIBUTE, False))
         field_available = bool(
@@ -243,7 +243,10 @@ async def _source_snapshot(
             {
                 "name": str(field[FIELD_NAME]),
                 "entity_id": entity_id,
-                "disabled": disabled,
+                "disabled": disabled_by is not None,
+                "can_enable": enabled and runtime is not None and disabled_by in (
+                    er.RegistryEntryDisabler.USER, er.RegistryEntryDisabler.INTEGRATION,
+                ),
                 "path": path,
                 "path_label": pointer_to_label(path),
                 "platform": str(field[FIELD_PLATFORM]),
@@ -486,10 +489,10 @@ async def websocket_preview(
     for index, field in enumerate(runtime.config[CONF_FIELDS]):
         problem = unmatched.get(str(index))
         path = field[FIELD_PATH]
-        entity_id, disabled, active = _entity_status(hass, runtime.source_id, field)
+        entity_id, disabled_by, active = _entity_status(hass, runtime.source_id, field)
         if not runtime.enabled:
             action = "source_disabled"
-        elif disabled:
+        elif disabled_by is not None:
             action = "disabled"
         elif not entity_id:
             action = "unregistered"
