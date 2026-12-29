@@ -399,22 +399,22 @@ async def check_sender(page, item, call):
     await page.locator('[data-tab="curl"]').click()
     assert await page.locator("[data-sender-code]").is_visible()
     assert await page.locator("[data-builder-json]").input_value() == raw
-    # Start the failed refresh in the same event-loop turn as the idle check.
-    # Otherwise an automatic poll can win the race and skip the simulated outage.
-    await page.wait_for_function("""async () => {
-      if (panel._loading || panel._busy) return false;
-      const ws = panel._ws;
-      try {
+    # Keep the simulated outage active through the assertions. If a scheduled
+    # refresh is in flight, let it finish before requesting a failed refresh.
+    transport = await page.evaluate_handle("""() => {
+        const original = panel._ws;
         panel._ws = async () => { throw new Error("Offline"); };
-        await panel._load(true);
-      } finally {
-        panel._ws = ws;
-      }
-      return true;
+        return original;
     }""")
-    await page.locator("[data-sender-notice]").filter(has_text="Offline").wait_for()
-    for action in ("copy", "builder-copy", "builder-copy-url"):
-        assert await page.locator(f'[data-action="{action}"]').is_disabled()
+    try:
+        await page.wait_for_function("() => !panel._loading && !panel._busy")
+        await page.evaluate("() => panel._load(true)")
+        await page.locator("[data-sender-notice]").filter(has_text="Offline").wait_for()
+        for action in ("copy", "builder-copy", "builder-copy-url"):
+            assert await page.locator(f'[role="dialog"] [data-action="{action}"]').is_disabled()
+    finally:
+        await page.evaluate("original => { panel._ws = original; }", transport)
+        await transport.dispose()
     source = next(s for s in (await call("sources"))["sources"] if s["name"] == "Office")
     await call(
         "source/save",
