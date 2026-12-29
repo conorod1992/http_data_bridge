@@ -57,7 +57,16 @@ async def check_settings(page, item):
     await page.keyboard.press("Escape")
     await page.locator('[role="dialog"]').wait_for(state="hidden")
 
-    await item.locator('[data-action="edit"]').click()
+    # A reading change can arrive between pointerdown and click. Invalidate
+    # the card HTML to force the same replacement as a changed reading.
+    settings = item.locator('[data-action="edit"]')
+    await settings.evaluate("""button => {
+        button.addEventListener("pointerdown", () => {
+            button.closest("[data-page]").renderedHtml = null;
+            panel._render({background:true});
+        }, {once: true});
+    }""")
+    await settings.click()
     name = page.locator('[data-key="name"]')
     original = await name.input_value()
     access = page.locator('[data-key="local"]')
@@ -244,10 +253,20 @@ async def check_editor(page, item, session, base, call):
     await click("review")
     review = await page.locator(".review-list").inner_text()
     assert "kW" in review and "Power" in review
+    # A timer tick must preserve focus and any click still in progress.
+    renew = page.locator('[data-action="renew-draft"]')
+    await renew.focus()
+    assert await renew.evaluate("""button => {
+        panel._updateDraftTime();
+        return button.isConnected && button.matches(":focus");
+    }""")
     # Invalidate the sample server-side while the user is still editing.
     await call("source/draft/cancel", draft_id=await page.evaluate("panel._editor.draftId"))
     await click("renew-draft")
     await page.locator("[data-draft-status]").filter(has_text="expired").wait_for()
+    await page.locator('[data-action="replace-sample"]').evaluate("""button => {
+        button.addEventListener("pointerdown", () => panel._updateDraftTime(), {once: true});
+    }""")
     await click("replace-sample")
     assert await page.locator("[data-builder-json]").input_value() == raw
     await click("builder-use")

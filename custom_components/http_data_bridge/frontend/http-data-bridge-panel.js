@@ -44,6 +44,17 @@ class HttpDataBridgePanel extends HTMLElement {
     this._builderCounter = 0;
     this._showUpdate = () => this._render();
 
+    this.shadowRoot.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0 || !event.target.closest("[data-page] button")) return;
+      this._pagePress?.abort();
+      const press = this._pagePress = new AbortController();
+      // The pointer can be released outside the panel or cancelled by scrolling.
+      for (const type of ["pointerup", "pointercancel", "blur"]) {
+        globalThis.addEventListener(type, () => press.abort(), {
+          signal: press.signal, capture: type !== "blur",
+        });
+      }
+    }, true);
     this.shadowRoot.addEventListener("click", (event) => void this._click(event));
     this.shadowRoot.addEventListener("input", (event) => this._input(event));
     this.shadowRoot.addEventListener("change", (event) => this._change(event));
@@ -87,6 +98,7 @@ class HttpDataBridgePanel extends HTMLElement {
   disconnectedCallback() {
     globalThis.removeEventListener("http-data-bridge-updated", this._showUpdate);
     clearInterval(this._timer);
+    this._pagePress?.abort();
     this._timer = null;
     this._stopCapture();
     for (const timer of this._feedbackTimers.values()) clearTimeout(timer);
@@ -448,6 +460,10 @@ class HttpDataBridgePanel extends HTMLElement {
     const path = controlPath(button);
     if (this._busy && !["copy", "builder-copy", "builder-copy-url"].includes(action)) return;
     if (!this._dialogKey() && ["add", "edit", "entities", "delete", "sender", "view", "preview"].includes(action)) {
+      if (action !== "add" && !this._source(id)) {
+        this._notice = "This source was removed in another session.";
+        return this._render();
+      }
       this._returnFocus = this._controlKey(button);
       this._error = "";
     }
@@ -1323,10 +1339,16 @@ class HttpDataBridgePanel extends HTMLElement {
       editor.retryRenewalAt = Date.now() + 30000;
       editor.expired = error?.code === "not_found";
       editor.renewError = "Could not extend the session. Try again.";
-      this._render();
+      this._updateDraftTime();
     } finally {
       if (this._editor === editor && editor.draftId === id) editor.renewing = false;
     }
+  }
+
+  _draftTimeText(remaining) {
+    return this._editor.expired || remaining === 0
+      ? "Example expired. Your selections are still here."
+      : `Example expires in ${Math.ceil(remaining / 60)} min. ${this._editor.renewError || ""}`.trim();
   }
 
   _draftStatus() {
@@ -1337,8 +1359,8 @@ class HttpDataBridgePanel extends HTMLElement {
     if (!editor.draftId || !["mappings", "review", "entities"].includes(editor.step)) return "";
     const expired = editor.expired || remaining === 0;
     return `<div class="draft-status">
-      <small>${expired ? "Example expired. Your selections are still here." : `Example expires in ${Math.ceil(remaining / 60)} min. ${editor.renewError || ""}`}</small>
-      ${expired ? "" : '<button data-action="renew-draft">Keep editing</button>'}
+      <small role="status">${escapeHtml(this._draftTimeText(remaining))}</small>
+      <button data-action="renew-draft" ${expired ? "hidden" : ""}>Keep editing</button>
       <button data-action="replace-sample">Replace sample</button>
     </div>`;
   }
@@ -1346,16 +1368,28 @@ class HttpDataBridgePanel extends HTMLElement {
   _updateDraftTime() {
     const editor = this._editor;
     if (!editor) return;
-    const capture = editor.step === "capture";
-    if (capture && !editor.captureExpired && draftTimeLeft(editor.captureExpiresAt) === 0) {
-      // Check with the server once more. A successful capture renews the TTL.
-      void this._pollCapture();
-    } else if (!capture && !editor.expired && draftTimeLeft(editor.expiresAt) === 0) {
-      editor.expired = true;
-      this._render();
+    const status = this.shadowRoot.querySelector?.("[data-draft-status]");
+    if (editor.step === "capture") {
+      if (!editor.captureExpired && draftTimeLeft(editor.captureExpiresAt) === 0) {
+        // Check with the server once more. A successful capture renews the TTL.
+        void this._pollCapture();
+      }
+      if (status) this._replaceRegion(status, this._draftStatus());
+      return;
     }
-    const status = this.shadowRoot.querySelector("[data-draft-status]");
-    if (status) this._replaceRegion(status, this._draftStatus());
+    const remaining = draftTimeLeft(editor.expiresAt);
+    if (remaining === 0) editor.expired = true;
+    // Keep the buttons attached. A timer tick between pointer down and up
+    // must not cancel a click or remove keyboard focus.
+    const label = status?.querySelector(".draft-status small");
+    if (!label) return;
+    const text = this._draftTimeText(remaining);
+    if (label.textContent !== text) label.textContent = text;
+    const renew = status.querySelector('[data-action="renew-draft"]');
+    if (editor.expired && this.shadowRoot.activeElement === renew) {
+      status.querySelector('[data-action="replace-sample"]').focus();
+    }
+    renew.hidden = editor.expired;
   }
 
   async _cancelDraft(id) {
@@ -2130,6 +2164,9 @@ class HttpDataBridgePanel extends HTMLElement {
     const activeKey = this._controlKey(active);
     const dialogKey = this._dialogKey();
     const previousKey = this._previousDialogKey || "";
+    // A routine refresh must not replace the target of an in-progress click.
+    // The click or next poll will render the latest data.
+    if (background && !dialogKey && this._pagePress && !this._pagePress.signal.aborted) return;
     const sameDialog = !!dialogKey && dialogKey === previousKey;
     const body = modal.querySelector(".modal-body");
     const scroll = body?.scrollTop || 0;
