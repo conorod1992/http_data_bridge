@@ -82,15 +82,22 @@ function details(field, source, view) {
   </small>`;
 }
 
-function row(source, field, index, view) {
+function fieldReason(source, index) {
+  return source.last_request?.warnings?.[index] || source.last_request?.unmatched?.[index];
+}
+
+function row(source, field, index, view, reveal) {
   const name = html(field.name);
   const open = field.entity_id && !field.disabled;
   const unit = open && field.available && field.unit && view.entityUnit(field.entity_id);
-  const reason = source.last_request?.warnings?.[index] || source.last_request?.unmatched?.[index];
+  const reason = fieldReason(source, index);
   const info = field.disabled ? (field.can_enable ? "Disabled in Home Assistant" : "Check the device or integration settings.")
     : reason === "retained" ? (field.available ? "Last value kept" : "No fresh value")
     : reason ? view.unmatched(reason, field) : "";
-  return `<tr>
+  // A new reading can move the issue marker. Keep the focused row addressable
+  // by source and path without adding extra stops to the normal Tab order.
+  const focus = view.all ? ` tabindex="-1" data-id="${html(source.source_id)}" data-path="${escapePath(field.path)}"` : "";
+  return `<tr${reveal ? " data-reveal" : ""}${focus}>
     <td>
       ${open ? `<button class="entity-link" data-action="entity-info" data-id="${html(field.entity_id)}"
         aria-label="${name} in ${html(source.name)}" title="${html(field.entity_id)}">${name}</button>` : name}
@@ -133,13 +140,32 @@ function guidance(source, view) {
 export function sourceCard(source, view) {
   const id = html(source.source_id);
   const name = html(source.name);
+  if (source.awaitingRefresh) {
+    return `<section class="card" aria-label="${name}">
+      <h2>${name}</h2>
+      <p>Changes saved. Refresh to see the latest readings and settings.</p>
+      <button data-action="refresh" data-id="${id}" aria-label="Refresh ${name}">Refresh</button>
+    </section>`;
+  }
   const [status, tone] = badge(source, view.status);
   const preview = previewHelp(source);
   const button = (action, label, extra = "") => `<button data-action="${action}" data-id="${id}"
     aria-label="${label} for ${name}" ${extra}>${label}</button>`;
   const fields = source.fields;
-  const visible = view.all ? fields : fields.slice(0, 6);
-  const rows = visible.map((field, index) => row(source, field, index, view)).join("");
+  const limit = 6;
+  const visible = view.all ? fields : fields.slice(0, limit);
+  let firstIssue = -1;
+  let issueCount = 0;
+  for (let i = limit; i < fields.length; i++) {
+    const reason = fieldReason(source, i);
+    if (!reason || reason === "retained") continue;
+    if (firstIssue === -1) firstIssue = i;
+    issueCount++;
+  }
+  const hint = issueCount > 1 ? ` · ${issueCount} more to check`
+    : issueCount ? ` · Check ${html(fields[firstIssue].name)}` : "";
+  const reveal = firstIssue === -1 ? limit : firstIssue;
+  const rows = visible.map((field, index) => row(source, field, index, view, index === reveal)).join("");
   return `<section class="card" aria-label="${name}">
     <div class="card-head">
       <h2><button class="source-toggle" data-action="collapse" data-id="${id}" aria-expanded="${!view.collapsed}">
@@ -156,7 +182,7 @@ export function sourceCard(source, view) {
         <thead class="sr-only"><tr><th>Entity</th><th>Latest reading</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>` : '<p>No entities yet.</p>'}
-      ${fields.length > 6 ? button("all-readings", view.all ? "Show fewer readings" : `Show all ${fields.length} readings`, `aria-expanded="${view.all}" class="quiet"`) : ""}
+      ${fields.length > limit ? button("all-readings", view.all ? "Show fewer readings" : `Show all ${fields.length} readings${hint}`, `aria-expanded="${view.all}" class="quiet"`) : ""}
       <div class="source-actions">
         ${button("edit", "Source settings")}
         ${button("entities", "Edit entities")}

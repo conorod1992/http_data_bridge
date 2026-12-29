@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSu
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from .cleanup import cleanup_counts
 from .const import (
@@ -63,10 +64,10 @@ from .webhooks import async_resolve_webhook_url, cloud_connected
 _BACKEND_REGISTERED = "frontend_backend_registered"
 _PANEL_REGISTERED = "frontend_panel_registered"
 _PANEL_FILE = "http-data-bridge-panel.js"
-# ES modules are cached by URL for the lifetime of a browser session. Give each
-# Home Assistant process a distinct URL so a HACS/custom-component update cannot
-# leave the management panel running an older JavaScript module after restart.
-_PANEL_CACHE_TOKEN = uuid4().hex
+# A query on the entry module is not inherited by relative imports. Version
+# the whole directory so an open tab can load the update notice even if a
+# helper's exports changed since the previous Home Assistant process.
+_PANEL_ASSETS = f"{PANEL_STATIC_URL}/{uuid4().hex}"
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
@@ -82,11 +83,9 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         frontend_dir = Path(__file__).parent / "frontend"
         await hass.http.async_register_static_paths(
             [
-                StaticPathConfig(
-                    PANEL_STATIC_URL,
-                    str(frontend_dir),
-                    cache_headers=False,
-                )
+                StaticPathConfig(_PANEL_ASSETS, str(frontend_dir), cache_headers=False),
+                # Existing dashboard sessions may still request the original URL.
+                StaticPathConfig(PANEL_STATIC_URL, str(frontend_dir), cache_headers=False),
             ]
         )
         domain_data[_BACKEND_REGISTERED] = True
@@ -113,9 +112,7 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         webcomponent_name=PANEL_WEBCOMPONENT,
         sidebar_title="HTTP Data Bridge",
         sidebar_icon="mdi:webhook",
-        module_url=(
-            f"{PANEL_STATIC_URL}/{_PANEL_FILE}?v={_PANEL_CACHE_TOKEN}"
-        ),
+        module_url=f"{_PANEL_ASSETS}/{_PANEL_FILE}",
         require_admin=True,
         config_panel_domain=DOMAIN,
     )
@@ -340,6 +337,7 @@ async def websocket_sources(
         msg["id"],
         {
             "entry_id": entry.entry_id,
+            "server_time": dt_util.utcnow().isoformat(),
             "sources": sources,
             "pending_cleanup": cleanup_counts(hass),
             "binary_classes": BINARY_CLASSES,

@@ -101,7 +101,7 @@ export class MappingView {
     }
 
     const sensor = mapping.platform === "sensor";
-    const requiredAttribute = !!node.requires_attribute;
+    const requiredAttribute = node.requires_attribute && !node.timestamp && !node.validConversions?.includes("number");
     return `<div class="mapping-editor">
       <label>Entity name
         <input data-path="${escapePath(node.path)}" data-field="name" value="${escapeHtml(mapping.name)}">
@@ -182,11 +182,15 @@ export class MappingView {
     </details>`;
   }
 
-  selection() {
+  fieldResults() {
     const root = this._index.byPath.get("");
     const topLevel = root && !this._structured(root) ? [root] : this._children("");
     const query = this._editor.search?.trim();
     const matches = query ? searchNodes(this._editor.nodes, this._editor.search, this._expanded) : topLevel;
+    return this._nodeGroup(query ? "search" : "", matches) || '<div class="empty">No matching fields.</div>';
+  }
+
+  selection() {
     const leafCount = this._leafCount();
     const containerCount = this._containerCount();
     const selectedCount = this._editor.mappings.size;
@@ -200,7 +204,7 @@ export class MappingView {
       </div>
       <div class="selection-summary"><b>${selectedCount}</b> ${selectedCount === 1 ? "Home Assistant entity" : "Home Assistant entities"} selected</div>
       <label>Find a field<input data-key="search" type="search" placeholder="Name or JSON path" value="${escapeHtml(this._editor.search || "")}"></label>
-      <div class="tree">${this._nodeGroup(query ? "search" : "", matches) || '<div class="empty">No matching fields.</div>'}</div>
+      <div class="tree">${this.fieldResults()}</div>
       ${this._advancedRootHtml()}
       ${this._missingMappings()}
       ${this._editor.mode === "add" ? `<label class="check"><input data-key="use-sample" type="checkbox" ${this._editor.useSampleValues ? "checked" : ""}>Use the selected example values in my private working code</label>` : ""}
@@ -214,7 +218,7 @@ export class MappingView {
     const missing = visibleMappings(this._editor).filter((field) => !nodes.has(field.path));
     if (!missing.length) return "";
     return `<section class="mapping-list"><h3>Missing from this example</h3>
-      <p class="lead">Existing mappings are kept. Provide another sample to check these fields or deselect new fields before saving.</p>
+      <p class="lead">${savedPaths.size ? "Existing mappings are kept. " : ""}Include new fields in the example or deselect them before saving.</p>
       ${missing.map((field) => {
         const kept = mappings.has(field.path);
         const action = kept ? "remove-mapping" : "restore-mapping";
@@ -272,23 +276,26 @@ export class MappingView {
     </label>`;
   }
 
-  entities() {
+  entityResults(all = visibleMappings(this._editor)) {
     const editor = this._editor;
-    const all = visibleMappings(editor);
     const query = editor.entitySearch?.trim().toLowerCase();
     const matches = query ? all.filter((old) =>
       [old.path, old.name, editor.mappings.get(old.path)?.name].some((text) => text?.toLowerCase().includes(query))
     ) : all;
+    return matches.map((old) => this._entityRow(old)).join("") || (query ? "No matching entities." : "No entities yet.");
+  }
+
+  entities() {
+    const editor = this._editor;
+    const all = visibleMappings(editor);
     return `<div class="mapping-step">
       <div class="actions"><button data-action="discover">Add fields from JSON</button>
         ${editor.draftId ? '<button data-action="resume-mappings">Review discovered fields</button>' : ""}
       </div>
       <small>Expand an entity to edit it. To change the entity type or check a new format, supply an example with Add fields from JSON.</small>
-      ${all.length > 6 || query ? `<label>Find an entity<input type="search" data-key="entity-search"
+      ${all.length > 6 || editor.entitySearch ? `<label>Find an entity<input type="search" data-key="entity-search"
         value="${escapeHtml(editor.entitySearch || "")}" placeholder="Name or JSON path"></label>` : ""}
-      <div class="tree">
-        ${matches.map((old) => this._entityRow(old)).join("") || (query ? "No matching entities." : "No entities yet.")}
-      </div>
+      <div class="tree">${this.entityResults(all)}</div>
     </div>`;
   }
 

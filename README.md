@@ -33,7 +33,7 @@ Each source shows its status, when it last received an update and what matched. 
 
 - **Waiting for data** appears before the first update. Use **Copy webhook URL** once the address is ready. Open **Webhook & examples** for a sample request and [delivery feedback](docs/verification/first-update-feedback.png).
 - Select an entity name to open its Home Assistant details. The panel shows readings in the sender’s units and flags any difference from Home Assistant’s display unit. Expand **JSON paths & entity IDs** to copy an ID or check the raw boolean behind On or Off.
-- For more than six readings, use **Show all**. If an update is incomplete or rejected, check the message on the source and the affected rows. **Update overdue** means the sender has missed the configured time limit.
+- For more than six readings, use **Show all**. If a hidden field needs attention, this button takes you to the first affected reading. Check the message on the source if a request is rejected. **Update overdue** means the sender has missed the configured time limit.
 - To restore an individually disabled entity, use **Enable entity** and confirm. Home Assistant may briefly reload the integration. A disabled device or integration must be enabled in Home Assistant.
 
 ## Sending data
@@ -102,7 +102,7 @@ Panel setup URLs and draft samples have a 15-minute timer. If Home Assistant rem
 
 Open **View or edit JSON** to adjust the request. [See the webhook screen on desktop](docs/verification/connection-screen.png) or [a phone in dark mode](docs/verification/connection-mobile-dark.png). The private URLs in these screenshots are masked.
 
-**Copy shareable code** uses sample values and `WEBHOOK_URL`. **Copy with URL** includes the private endpoint and working JSON. If you opt into setup values, the working example includes only the selected paths. A selected group or entire request includes all its contents. Check inferred types on older mappings and any warnings about incompatible sample shapes. When another administrator changes the source, choose **Review updated mappings** before copying. You can retrieve a manual edit under **Previous working JSON**.
+**Copy shareable code** uses sample values and `WEBHOOK_URL`. **Copy with URL** includes the private endpoint and working JSON. If you opt into setup values, the working example includes only the selected paths. A selected group or entire request includes all its contents. Check inferred types on older mappings and any warnings about incompatible sample shapes. When another administrator changes the source, choose **Review updated mappings** before copying. Under **Previous working JSON**, you can copy your previous draft or swap it with the current one. The panel asks before replacing an earlier edit.
 
 ## Mapping values
 
@@ -165,7 +165,7 @@ The bridge schedules a disk checkpoint 10 seconds after the first unsaved change
 - **Source settings** changes the name, timeout, local-only policy or enabled status. After changing **Local network only**, check the address in **Webhook & examples** and update your sender if it changed. Disabling a source preserves its mappings and webhook ID. If you create a source with **Enable source after setup** off, the bridge waits until you enable it to request a permanent Cloud endpoint.
 - In **Edit entities**, expand an entity to change its name, unit or preset, or remove its mapping. For longer lists, search by name or JSON path. Use **Add fields from JSON** to add fields or change entity types. A field absent from that example stays mapped by default. Changing an input unit clears that field’s stored reading until the next compatible value arrives. This also applies if you edit an unloaded source before restoring a snapshot from v1.3.0. Update the sender to use the new unit. Other mappings retain their readings.
 - **More → Delete source** asks you to confirm removal of the source, webhook, mappings and entities. To pause updates while keeping the configuration, clear **Enable source** in **Source settings**.
-- **Close** or **Escape** asks before discarding edited settings, JSON or a temporary URL. Choose **Keep editing** to return to the draft.
+- In a search box, **Escape** clears the search first. **Close** or **Escape** asks before discarding edited settings, JSON or a temporary URL. Choose **Keep editing** to return to the draft.
 - **Back** keeps pending additions visible. Choose **Review discovered fields** to revisit them. Check the [list of changes](docs/verification/mapping-change-review.png) before saving. Changing between Sensor and Binary sensor creates a different entity ID.
 - If someone else saves first, use **Review against latest** to reconcile edits. Review clears pending URL regeneration. Select it again if you still need a new URL. Review the current source again before confirming a deletion.
 

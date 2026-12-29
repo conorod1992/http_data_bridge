@@ -1,4 +1,4 @@
-import { acceptSample, backStep, changeBuilderMode, draftTimeLeft, exampleProblem, newBuilder, newEditor, savedMappings, typeChanged } from "./editor.js";
+import { acceptSample, backStep, changeBuilderMode, draftDeadline, draftTimeLeft, exampleProblem, newBuilder, newEditor, savedMappings, typeChanged } from "./editor.js";
 import { builderPayload, senderCode } from "./senders.js";
 import { controlPath, escapeHtml, escapePath, MappingView } from "./mapping-view.js";
 import { parentPath, showMore, treeIndex } from "./mapping-tree.js";
@@ -193,6 +193,8 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (request !== this._requestNumber) return false;
     this._data = data;
+    // Use HA's clock for the age of a reading, just as HA does for expiry.
+    this._serverEpoch = Date.parse(data.server_time) - performance.now();
     this._retryAt = this._retryDelay = 0;
     this._refreshError = "";
     return true;
@@ -283,30 +285,51 @@ class HttpDataBridgePanel extends HTMLElement {
       hint.textContent = updateHint(this._editor);
     }
     if (key === "sample") this._editor.sample = target.value;
-    if (key === "entity-search") {
-      this._editor.entitySearch = target.value;
-      this._render();
-      this.shadowRoot.querySelector(".modal-body").scrollTop = 0;
-    }
-    if (key === "search") {
-      this._editor.search = target.value;
-      this._editor.visibleCounts.delete("search");
-      this._render();
-      this.shadowRoot.querySelector(".modal-body").scrollTop = 0;
-    }
+    if (key === "search" || key === "entity-search") return this._filterMappings(target);
 
     const path = controlPath(target);
     const field = target.dataset.field;
-    if (path !== undefined && field) {
+    if (path !== undefined && (field === "name" || field === "unit")) {
       const mapping = this._editor.mappings.get(path);
       if (mapping) mapping[field] = target.value;
-      if (target.value.trim()) this._clearFieldError(target);
+      if (field === "unit" || target.value.trim()) this._clearFieldError(target);
     }
   }
 
+  _filterMappings(input) {
+    // Replacing the search input interrupts composition and discards Undo.
+    const entities = input.dataset.key === "entity-search";
+    if (entities) this._editor.entitySearch = input.value;
+    else {
+      this._editor.search = input.value;
+      this._editor.visibleCounts.delete("search");
+    }
+    const tree = input.closest(".mapping-step").querySelector(".tree");
+    const view = this._mappingView();
+    tree.innerHTML = entities ? view.entityResults() : view.fieldResults();
+    this._invalidateDialog();
+    this._restoreFieldError(tree);
+    input.scrollIntoView({ block: "nearest" });
+  }
+
+  _restoreFieldError(parent) {
+    const issue = this._editor?.fieldError;
+    if (issue && issue.message === this._error) {
+      this._markFieldError(this._findControl(parent, issue.key), issue.invalid);
+    }
+  }
+
+  _markFieldError(target, invalid = true) {
+    if (!target) return;
+    this._editor.fieldError = { key: this._controlKey(target), message: this._error, invalid };
+    if (invalid) target.setAttribute("aria-invalid", "true");
+    target.setAttribute("aria-describedby", "editor-error");
+  }
+
   _clearFieldError(target) {
-    if (target.getAttribute?.("aria-describedby") !== "editor-error") return;
+    if (target?.getAttribute?.("aria-describedby") !== "editor-error") return;
     this._error = "";
+    this._editor.fieldError = null;
     target.removeAttribute("aria-invalid");
     target.removeAttribute("aria-describedby");
     // Keep the text control (and its caret) in place while the user types.
@@ -473,6 +496,7 @@ class HttpDataBridgePanel extends HTMLElement {
       if (set.has(id)) set.delete(id);
       else set.add(id);
       this._render();
+      if (action === "all-readings") this._focusReadings(id, set.has(id));
       return;
     }
     if (action === "copy-id") return void await this._copy(id, `copy-id:${id}`);
@@ -546,7 +570,18 @@ class HttpDataBridgePanel extends HTMLElement {
     if (action === "sender-review") {
       const current = this._source(this._sender.sourceId);
       if (!current || this._refreshError) return;
-      const { builder, previousJson, syntheticJson } = this._sender;
+      const sender = this._sender;
+      const { builder, previousJson, syntheticJson } = sender;
+      // Only one previous draft is kept. A second review must not silently
+      // overwrite an earlier edit while another one is in progress.
+      if (builder.json !== syntheticJson && previousJson != null &&
+          previousJson !== syntheticJson && previousJson !== builder.json) {
+        if (!await this._confirm("Replace previous working JSON?",
+          "Your current JSON will replace the earlier draft. Keep editing to copy the earlier version first.",
+          "Replace previous JSON", "Keep editing")) return;
+        if (this._sender !== sender || this._refreshError ||
+            this._source(sender.sourceId)?.revision !== current.revision) return;
+      }
       this._openSender(current);
       this._sender.builder.tab = builder.tab;
       this._sender.previousJson = builder.json === syntheticJson ? previousJson : builder.json;
@@ -556,6 +591,9 @@ class HttpDataBridgePanel extends HTMLElement {
     }
     if (action === "sender-copy-draft") {
       return void await this._copy(this._sender.builder.json, "sender-draft", "Copied");
+    }
+    if (action === "sender-copy-previous") {
+      return void await this._copy(this._sender.previousJson, "sender-previous", "Copied");
     }
     if (action === "sender-restore") {
       const { builder, previousJson } = this._sender;
@@ -757,10 +795,7 @@ class HttpDataBridgePanel extends HTMLElement {
       this._render();
       const invalid = this._editor.name.trim() ? "stale" : "name";
       const target = this.shadowRoot.querySelector?.(`[data-key="${invalid}"]`);
-      if (invalid === "name" && target) {
-        target.setAttribute("aria-invalid", "true");
-        target.setAttribute("aria-describedby", "editor-error");
-      }
+      if (invalid === "name") this._markFieldError(target);
       target?.focus();
       return;
     }
@@ -847,9 +882,9 @@ class HttpDataBridgePanel extends HTMLElement {
       });
       if (this._editor !== editor) return void await this._cancelDraft(result.draft_id);
       Object.assign(editor, {
-        captureId: result.draft_id, captureExpiresAt: result.expires_at,
+        captureId: result.draft_id, captureExpiresAt: draftDeadline(result),
         captureUrl: endpointUrl(result.capture_url), captureKind: result.endpoint_kind,
-        captureRejection: "", captureExpired: false, retryDelay: 1800, step: "capture",
+        captureRejection: "", capturePollError: "", captureExpired: false, retryDelay: 1800, step: "capture",
       });
       editor.builder.url = editor.captureUrl;
       editor.builder.capture = true;
@@ -909,22 +944,19 @@ class HttpDataBridgePanel extends HTMLElement {
         this._render();
       } else {
         editor.captureRejection = result.rejection;
-        editor.captureExpiresAt = result.expires_at;
+        editor.captureExpiresAt = draftDeadline(result);
+        editor.capturePollError = "";
         if (manual) this._flash("capture-check", result.rejection ? "Request rejected" : "Still waiting");
-        if (this._error) {
-          this._error = "";
-          this._render();
-        }
-        const status = this.shadowRoot.querySelector("[data-capture-status]");
-        if (status) this._replaceRegion(status, this._captureStatus());
+        this._updateCaptureStatus();
       }
     } catch (error) {
       if (this._editor !== editor || editor.polling !== poll || editor.captureId !== draftId || this._busy) return;
       this._feedback.delete("capture-check");
       editor.captureExpired = error?.code === "not_found";
       editor.retryDelay = Math.min(15000, editor.retryDelay * 2);
-      this._error = editor.captureExpired ? this._err(error) : `Connection interrupted. Retrying automatically. ${this._err(error)}`;
-      this._render();
+      editor.capturePollError = editor.captureExpired ? "" : `Connection interrupted. Retrying automatically. ${this._err(error)}`;
+      if (editor.captureExpired) this._render();
+      else this._updateCaptureStatus();
     } finally {
       if (editor.polling === poll) {
         editor.polling = null;
@@ -950,12 +982,19 @@ class HttpDataBridgePanel extends HTMLElement {
       const node = this._nodeMap().get(mapping.path);
       const old = savedMappings(this._editor).get(mapping.path);
       // Match save validation while allowing retained fields in partial samples.
-      const unitChanged = mapping.unit !== old?.unit || mapping.preset !== old?.preset;
+      const unit = mapping.unit.trim();
+      const unitChanged = unit !== old?.unit || mapping.preset !== old?.preset;
+      if (old && !node && unit && !old.unit && old.exampleKind !== "number" && mapping.conversion !== "number") {
+        return { path, field: "unit", message: `${mapping.name} needs a number for this unit. Choose Numeric text or provide a numeric example.` };
+      }
       const validateFormat = node && (mapping.conversion !== old?.conversion ||
-        (unitChanged && (mapping.unit || mapping.preset === "timestamp")));
+        (unitChanged && (unit || mapping.preset === "timestamp")));
       if (!old || typeChanged(mapping, old) || validateFormat) {
-        const problem = exampleProblem({ ...mapping, exampleKind: null }, node);
-        if (problem) return { path, message: `${mapping.name} · ${problem}` };
+        const problem = exampleProblem({ ...mapping, unit, exampleKind: null }, node);
+        if (problem) {
+          const field = mapping.preset === "energy_increasing" || mapping.preset === "timestamp" ? "preset" : undefined;
+          return { path, field, message: `${mapping.name} · ${problem}` };
+        }
       }
     }
     return null;
@@ -964,6 +1003,7 @@ class HttpDataBridgePanel extends HTMLElement {
   _showMappingIssue({ path, field, message }) {
     const editor = this._editor;
     this._error = message;
+    editor.mappingError = { path, message };
     if (path === undefined) return this._render();
 
     // A filter or a collapsed row must not hide the field that blocked review.
@@ -990,9 +1030,9 @@ class HttpDataBridgePanel extends HTMLElement {
       editor.visibleCounts.delete("search");
       this._render();
     }
-    const target = control() || this.shadowRoot.querySelector("#editor-error");
-    if (field && target.dataset.field) target.setAttribute("aria-invalid", "true");
-    if (target.dataset.field) target.setAttribute("aria-describedby", "editor-error");
+    const target = control() || Array.from(this.shadowRoot.querySelectorAll(".mapping-list button"))
+      .find((button) => controlPath(button) === path) || this.shadowRoot.querySelector("#editor-error");
+    if (target.dataset.field) this._markFieldError(target, !!field);
     const section = target.closest("details");
     if (section) section.open = true;
     target.focus({ preventScroll: true });
@@ -1051,32 +1091,24 @@ class HttpDataBridgePanel extends HTMLElement {
       const result = await this._ws("source/save", data);
       editor.draftId = null;
       this._stopCapture();
-      const previous = this._source(result.source_id);
       const source = {
-        ...previous,
-        ...data,
-        source_id: result.source_id,
-        revision: result.revision,
-        webhook_url: result.webhook_url,
-        url_provisional: result.url_provisional,
-        example: result.example,
-        preview_ready: false,
-        endpoint_ready: false,
-        status: data.enabled ? "unloaded" : "disabled",
-        last_request: null,
-        fields: [...editor.mappings.values()].map((field) => ({
-          ...field, path_label: field.path || "Value", attribute_backed: field.store_in_attribute,
-        })),
+        source_id: result.source_id, name: data.name,
+        revision: result.revision, example: result.example,
       };
-      this._data = { ...this._data, sources: [...(this._data?.sources || []).filter((item) => item.source_id !== source.source_id), source] };
       this._notice = result.created ? "Source saved." : "Changes saved.";
       if (data.rotate) this._notice = "URL replaced. Update every sender with the new permanent address.";
       else if (settingsOnly && data.local_only !== !!editor.baseline.local_only) {
         this._notice = "Network access changed. Check the URL in Webhook & examples before sending updates.";
       }
-      // Keep the disabled editor visible until the list can accept clicks.
-      // The saved snapshot above remains available if the refresh fails.
+      // Only the refreshed snapshot knows which entities and readings are
+      // available. A failed refresh must not invent a webhook or sensor state.
       await this._refreshAfterWrite();
+      if (this._refreshError) {
+        const sources = [...(this._data?.sources || [])];
+        const index = sources.findIndex((item) => item.source_id === source.source_id);
+        sources[index < 0 ? sources.length : index] = { ...source, awaitingRefresh: true, fields: [] };
+        this._data = { ...this._data, sources };
+      }
       this._editor = null;
       if (result.created || data.rotate) this._openSender(source, result);
     } catch (error) {
@@ -1330,7 +1362,7 @@ class HttpDataBridgePanel extends HTMLElement {
     try {
       const result = await this._ws("source/draft/renew", { draft_id: id });
       if (this._editor !== editor || editor.draftId !== id) return;
-      editor.expiresAt = result.expires_at;
+      editor.expiresAt = draftDeadline(result);
       editor.expired = false;
       editor.renewError = "";
       this._updateDraftTime();
@@ -1476,7 +1508,9 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _elapsed(value) {
-    const seconds = Math.max(0, Math.round((Date.now() - new Date(value)) / 1000));
+    const now = Number.isFinite(this._serverEpoch) ? this._serverEpoch + performance.now() : Date.now();
+    const seconds = Math.max(0, Math.round((now - Date.parse(value)) / 1000));
+    if (!Number.isFinite(seconds)) return "at an unknown time";
     if (seconds < 10) return "just now";
     const [unit, divisor] = seconds < 60 ? ["second", 1] : seconds < 3600 ? ["minute", 60]
       : seconds < 86400 ? ["hour", 3600] : ["day", 86400];
@@ -1523,6 +1557,7 @@ class HttpDataBridgePanel extends HTMLElement {
 
   _observation(source, showEntities = false) {
     if (!source) return '<div class="observation"><b>Source deleted</b></div>';
+    if (source.awaitingRefresh) return "";
     if (!source.endpoint_ready) {
       if (source.url_provisional && source.enabled) return '<div class="observation"><b>Checking the Cloud URL</b><small>Wait for the current address before updating your sender.</small></div>';
       if (source.integration_status === "setup_retry") return '<div class="observation problem">Setup delayed. Home Assistant will retry.</div>';
@@ -1581,6 +1616,16 @@ class HttpDataBridgePanel extends HTMLElement {
     if (stores) items.push(`${stores} stored snapshot${stores === 1 ? "" : "s"}`);
     if (cloudhooks) items.push(`${cloudhooks} Cloud webhook${cloudhooks === 1 ? "" : "s"}`);
     return `<p class="notice" role="status">Cleanup pending for ${escapeHtml(items.join(" and "))}. HTTP Data Bridge will retry automatically.${cloudhooks ? " Check the Home Assistant Cloud connection if this persists." : ""}</p>`;
+  }
+
+  _focusReadings(id, expanded) {
+    // The toggle can move several screens when a long table opens or closes.
+    const button = Array.from(this.shadowRoot.querySelectorAll('[data-action="all-readings"]'))
+      .find((el) => el.dataset.id === id);
+    if (!button) return;
+    const target = expanded ? button.closest(".card").querySelector("[data-reveal]") : button;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: expanded ? "center" : "nearest" });
   }
 
   _card(source) {
@@ -1649,8 +1694,16 @@ class HttpDataBridgePanel extends HTMLElement {
     </div>`;
   }
 
+  _updateCaptureStatus() {
+    // Successful and failed polls update the same region without replacing
+    // a partly edited example or disturbing other validation messages.
+    const status = this.shadowRoot.querySelector?.("[data-capture-status]");
+    if (status) this._replaceRegion(status, this._captureStatus());
+  }
+
   _captureStatus() {
-    const { captureExpired, captureRejection } = this._editor;
+    const { captureExpired, captureRejection, capturePollError } = this._editor;
+    if (capturePollError) return `<div class="error">${escapeHtml(capturePollError)}</div>`;
     return `<div><b>${captureExpired ? "Setup URL expired" : captureRejection ? "Request received but rejected" : "No request received"}</b>
       <small>${captureExpired ? "Start a new temporary URL and resend the example." : captureRejection ? this._rejection(captureRejection) : "This URL expires after 15 minutes. Where it can be reached depends on your network."}</small></div>`;
   }
@@ -1718,9 +1771,11 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _builderValueControlHtml(builder, row, index) {
+    // Let builderPayload validate the exact text. A number input silently
+    // blanks incompatible values when the user changes an existing row’s type.
     return row.type === "boolean"
       ? `<select aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value"><option value="true" ${row.value === "true" ? "selected" : ""}>Yes</option><option value="false" ${row.value === "false" ? "selected" : ""}>No</option></select>`
-      : `<input aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value" ${row.type === "number" ? 'type="number" step="any"' : ""} value="${escapeHtml(row.value)}" placeholder="${row.type === "number" ? "e.g. 21.5" : "e.g. running"}">`;
+      : `<input aria-label="Example value ${index + 1}" data-builder="${builder.id}" data-builder-index="${index}" data-builder-field="value" ${row.type === "number" ? 'inputmode="decimal"' : ""} value="${escapeHtml(row.value)}" placeholder="${row.type === "number" ? "e.g. 21.5" : "e.g. running"}">`;
   }
 
   _builderRowHtml(builder, row, index) {
@@ -1943,7 +1998,10 @@ class HttpDataBridgePanel extends HTMLElement {
               <div class="code-box"><pre data-sender-code tabindex="0" role="region" aria-label="Example code"></pre></div>
             </details>
             ${this._sender.previousJson == null ? "" : `<details class="advanced" data-section="previous"><summary>Previous working JSON</summary><pre>${escapeHtml(this._sender.previousJson)}</pre>
-              <button data-action="sender-restore">Swap with working JSON</button></details>`}
+              <div class="actions">
+                <button data-action="sender-copy-previous" data-feedback="sender-previous" data-label="Copy previous JSON">Copy previous JSON</button>
+                <button data-action="sender-restore">Swap with working JSON</button>
+              </div></details>`}
           </section>
         </div>
       </div>
@@ -2098,12 +2156,17 @@ class HttpDataBridgePanel extends HTMLElement {
   }
 
   _dialogKeydown(event) {
-    if (event.target.closest("dialog")) return;
+    if (event.isComposing || event.target.closest("dialog")) return;
     const dialog = this.shadowRoot.querySelector('[role="dialog"]');
     if (!dialog) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      if (event.target.type === "search" && event.target.value) {
+        event.target.value = "";
+        this._filterMappings(event.target);
+        return;
+      }
       dialog.querySelector('[data-action="editor-cancel"],[data-action="sender-close"],[data-action="delete-cancel"],[data-action="view-close"],[data-action="preview-close"]')?.click();
     }
     if (event.key !== "Tab") return;
@@ -2141,7 +2204,7 @@ class HttpDataBridgePanel extends HTMLElement {
     if (url.value !== value) url.value = value;
     url.placeholder = ready ? "" : "URL unavailable";
     url.parentElement.querySelector('[data-action="copy"]').disabled = !value;
-    const kind = source ? this._endpointLabel(this._endpointKind(source)) : "";
+    const kind = source && !source.awaitingRefresh ? this._endpointLabel(this._endpointKind(source)) : "";
     const label = this.shadowRoot.querySelector("[data-sender-kind]");
     if (label.textContent !== kind) label.textContent = kind;
     this._replaceRegion(this.shadowRoot.querySelector("[data-sender-observation]"), this._observation(source, true));
@@ -2205,6 +2268,13 @@ class HttpDataBridgePanel extends HTMLElement {
       this._renderSenderLive();
       return;
     }
+    // Changing a selection or format may resolve the issue without editing
+    // the original input. Never clear a separate server or save error here.
+    const issue = this._editor?.mappingError;
+    if (issue) {
+      if (this._error === issue.message && this._mappingIssue()?.message !== issue.message) this._error = "";
+      if (this._error !== issue.message) this._editor.mappingError = null;
+    }
     const modalHtml = this._editorModal() || this._senderModal() || this._deleteModal() || this._viewModal() || this._previewModal();
     // Sender drafts update their own DOM when edited. Polling should only
     // update readiness and request feedback, never replace the text editor.
@@ -2213,6 +2283,7 @@ class HttpDataBridgePanel extends HTMLElement {
       && this._replaceRegion(modal, modalHtml);
     this._previousSenderTab = senderTab;
     this._renderSenderLive();
+    if (replaced) this._restoreFieldError(modal);
     if (openSections && replaced) {
       for (const section of modal.querySelectorAll("details")) {
         if (openSections.has(section.dataset.section)) section.open = true;

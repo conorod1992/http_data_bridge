@@ -325,8 +325,9 @@ async def check_browser(hass, session, base, rpc, call):
     listing = (await rpc({"type": "get_panels"}))["result"]["http-data-bridge"]
     assert listing["require_admin"]
     module = listing["config"]["_panel_custom"]["module_url"]
-    record("Admin panel with versioned URL", "?v=" in module)
-    assert module.startswith("/http_data_bridge_static/") and "?v=" in module
+    parent, version, name = module.rsplit("/", 2)
+    assert parent == "/http_data_bridge_static" and version and name == "http-data-bridge-panel.js"
+    record("Admin panel with versioned asset directory", True)
     fixture = """<!doctype html><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>body{margin:0;--primary-text-color:#202124;--secondary-text-color:#555;--primary-color:#007fab;
@@ -351,6 +352,14 @@ async def check_browser(hass, session, base, rpc, call):
                 )
                 await page.goto(base + "/audit-fixture")
                 await page.expose_function("hdbCall", rpc)
+                # Simulate the old module still in a tab's module cache after
+                # upgrading. A query on the entry script alone won't isolate it.
+                legacy = base + "/http_data_bridge_static/mapping-view.js"
+                await page.route(legacy, lambda route: route.fulfill(
+                    content_type="text/javascript", body="export const legacy = true;",
+                ))
+                assert await page.evaluate("url => import(url).then(m => m.legacy)", legacy)
+                await page.unroute(legacy)
                 await page.add_script_tag(url=base + module, type="module")
                 await page.wait_for_function("() => !!customElements.get('http-data-bridge-panel')")
                 await page.evaluate("""() => {
@@ -527,7 +536,7 @@ async def check_browser(hass, session, base, rpc, call):
                 await page.locator('[role="dialog"]').wait_for(state="hidden")
                 await hass.async_block_till_done()
                 assert len((await call("sources"))["sources"]) == 1
-                await page.evaluate("asset=>import(asset)", base + module + "&second=1")
+                await page.evaluate("asset=>import(asset)", base + module + "?second=1")
                 await page.locator('[data-action="reload-panel"]').wait_for()
                 record("Browser JS errors", len(errors))
                 assert not errors, errors[:1]

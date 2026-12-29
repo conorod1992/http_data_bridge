@@ -287,6 +287,23 @@ const generated = {
       { ...source.fields[1], value: false, available: true }] };
   assert.match(dashboard._card(active), /Sent in °C. Home Assistant shows °F/);
   assert.match(dashboard._card(active), />Off</);
+  const large = {...active, fields:Array.from({length:10}, (_, i) => ({
+    ...active.fields[0], path:`/v${i}`, name:`Reading ${i}`,
+  })), last_request:{result:"partial", applied:8, total:10, retained:1,
+    unmatched:{6:"retained", 9:"expected_number"}}};
+  assert.match(dashboard._card(large), /Show all 10 readings · Check Reading 9/);
+  dashboard._cardToggles.get("all-readings").add(large.source_id);
+  assert.match(dashboard._card(large), /<tr data-reveal[^>]*data-path="\/v9"/);
+  dashboard._cardToggles.get("all-readings").clear();
+  large.last_request.warnings = {7:"reserved_unknown"};
+  assert.match(dashboard._card(large), /Show all 10 readings · 2 more to check/);
+
+  // The card and backend must agree on age despite an incorrect client clock.
+  const skew = new Panel();
+  skew._ws = async () => ({sources:[], server_time:"2020-12-01T00:02:00Z"});
+  await skew._fetchSources();
+  const elapsed = new Intl.RelativeTimeFormat(undefined, {numeric:"always"}).format(-2, "minute");
+  assert.equal(skew._elapsed("2020-12-01T00:00:00Z"), elapsed);
   assert.doesNotMatch(dashboard._card(active), /<code>|data-action="copy-id"/);
   dashboard._cardToggles.get("details").add(source.source_id);
   const details = dashboard._card(active);
@@ -392,6 +409,31 @@ network._ws = async type => type === "sources"
 await network._save();
 assert.match(network._notice, /Network access changed.*Webhook & examples/);
 
+// A committed change and the list refresh are separate operations. A lost
+// refresh cannot establish whether the webhook or any reading is available.
+const interrupted = new Panel();
+interrupted._hass = {};
+const other = {...generated, source_id:"other"};
+interrupted._data = {sources:[generated, other]};
+interrupted._editor = interrupted._newEditor(generated, "settings");
+interrupted._editor.name = "Renamed";
+interrupted._ws = async type => {
+  if (type === "sources") throw Error("Offline");
+  return {source_id:generated.source_id, created:false, revision:"saved"};
+};
+await interrupted._save();
+const [pendingSource, unchangedSource] = interrupted._data.sources;
+assert.equal(unchangedSource, other);
+assert.equal(pendingSource.name, "Renamed");
+assert.match(interrupted._card(pendingSource), /Refresh to see/);
+assert.doesNotMatch(interrupted._card(pendingSource), /Unavailable|Starting|No entities|Delete source/);
+assert.equal(interrupted._observation(pendingSource), "");
+const committed = {...generated, revision:"saved", name:"Renamed"};
+interrupted._ws = async () => ({sources:[committed, other]});
+await interrupted._load();
+assert.equal(interrupted._data.sources[0], committed);
+assert.doesNotMatch(interrupted._card(committed), /Refresh to see/);
+
 async function requestBody(tab, code) {
   if (tab === "javascript") {
     let body;
@@ -471,6 +513,28 @@ await senderAction("sender-review");
 assert.equal(swapping._sender.previousJson, payload);
 assert.doesNotMatch(restoredDescription, /Uses sample values/);
 assert.match(restoredDescription, /private values/);
+
+// Two independently edited versions need an explicit choice on the next review.
+swapping._sender.builder.json = '{"edited":true}';
+swapping._data.sources[0].revision = "fourth";
+swapping._confirm = async () => false;
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, payload);
+assert.equal(swapping._sender.builder.json, '{"edited":true}');
+assert.ok(swapping._senderBlocked());
+swapping._copy = async text => assert.equal(text, payload);
+await senderAction("sender-copy-previous");
+swapping._confirm = async () => {
+  swapping._data.sources = [{...exactSource, revision:"fifth"}];
+  return true;
+};
+await senderAction("sender-review");
+assert.ok(swapping._senderBlocked(), "another change during confirmation requires fresh review");
+assert.equal(swapping._sender.previousJson, payload);
+swapping._confirm = async () => true;
+await senderAction("sender-review");
+assert.equal(swapping._sender.previousJson, '{"edited":true}');
+assert.equal(swapping._senderBlocked(), false);
 
 const exactRows = exact._newBuilder("https://example.test/WEBHOOK_PLACEHOLDER");
 exactRows.rows = [{ name: "id", type: "number", value: "9007199254740993" }];
@@ -700,6 +764,14 @@ rejectSample(new Error("Connection interrupted"));
 await prepare;
 assert.ok(racing._captureTimer, "a failed manual example must resume polling");
 racing._stopCapture();
+racing._ws = async () => { throw new Error("Status offline"); };
+await racing._pollCapture();
+assert.match(racing._captureStatus(), /Status offline/);
+racing._ws = async () => ({captured: false, expires_in: 35});
+await racing._pollCapture();
+assert.doesNotMatch(racing._captureStatus(), /Status offline/);
+assert.match(racing._draftStatus(), /1 min/);
+assert.equal(racing._error, "Connection interrupted", "poll recovery cannot erase the manual submission error");
 racing._ws = async () => ({captured: true, nodes: []});
 await racing._pollCapture();
 assert.equal(racing._editor.draftId, "temporary", "a successful capture should keep its own draft");
@@ -785,6 +857,22 @@ changed._editor.mappings.get("/door").conversion = "";
 assert.match(changed._mappingIssue().message, /true or false/);
 changed._editor.nodes = [];
 assert.equal(changed._mappingIssue(), null, "settings edits still work without a sample");
+
+const numericText = new Panel();
+numericText._editor = numericText._newEditor({
+  ...source, fields:[{path:"/flow", name:"Flow", platform:"sensor", example_kind:"string"}],
+}, "entities");
+const flow = numericText._editor.mappings.get("/flow");
+Object.assign(flow, {conversion:"number", unit:"m³"});
+assert.equal(numericText._mappingIssue(), null);
+flow.conversion = "";
+assert.equal(numericText._mappingIssue().field, "unit");
+assert.match(numericText._mappingIssue().message, /Numeric text/);
+flow.unit = " ";
+assert.equal(numericText._mappingIssue(), null);
+flow.unit = "m³";
+numericText._editor.nodes = [{path:"/flow", kind:"number", is_number:true}];
+assert.equal(numericText._mappingIssue(), null);
 
 const formats = new Panel();
 formats._data = {presets:{temperature:{label:"Temperature", units:["°C"]}}};

@@ -106,6 +106,9 @@ async def check_settings(page, item):
     await page.locator('[data-action="add"]').first.click()
     await page.locator('[data-action="next"]').click()
     assert await name.get_attribute("aria-invalid") == "true"
+    # Network settings replace the name input while the error is visible.
+    await access.click()
+    assert await name.get_attribute("aria-invalid") == "true"
     assert await name.get_attribute("aria-describedby") == "editor-error"
     await name.fill("Long name " * 30)
     assert not await page.locator("#editor-error").count()
@@ -230,7 +233,11 @@ async def check_editor(page, item, session, base, call):
     await item.get_by_text("Humid", exact=True).wait_for()
     await discover("build")
     await page.locator('[data-builder-field="name"]').fill("speed")
+    await page.locator('[data-builder-field="value"]').fill("fast")
     await page.locator('[data-builder-field="type"]').select_option("number")
+    assert await page.locator('[data-builder-field="value"]').input_value() == "fast"
+    await click("builder-use")
+    assert "valid JSON number" in await page.locator("[data-builder-error]").inner_text()
     await page.locator('[data-builder-field="value"]').fill("17")
     await page.locator('[data-mode="json"]').click()
     await page.locator('[data-mode="fields"]').click()
@@ -245,6 +252,17 @@ async def check_editor(page, item, session, base, call):
     assert await page.locator("[data-builder-json]").input_value() == raw
     await click("builder-use")
     await page.locator('input[data-field="selected"][data-path="/speed"]').check()
+    # Changing the browser wall clock cannot expire a fresh server draft.
+    assert await page.evaluate("""() => {
+        const original = Date.now;
+        try {
+            Date.now = () => original() + 20 * 60 * 1000;
+            panel._updateDraftTime();
+            return !panel._editor.expired;
+        } finally {
+            Date.now = original;
+        }
+    }""")
     await page.locator('[data-field="preset"][data-path="/speed"]').select_option("power")
     await page.locator('[data-field="unit"][data-path="/speed"]').select_option("kW")
     for _ in range(3):
@@ -280,14 +298,28 @@ async def check_editor(page, item, session, base, call):
     assert await item.locator("tbody tr").count() == 6
     await expand.click()
     await item.get_by_text("Speed", exact=True).wait_for()
+    revealed = item.locator("tr[data-reveal]")
+    assert await revealed.evaluate("el => el.matches(':focus')")
+    bounds = await revealed.bounding_box()
+    assert bounds["y"] >= 0 and bounds["y"] + bounds["height"] <= page.viewport_size["height"]
+    await expand.click()
+    assert await expand.evaluate("el => el.matches(':focus')")
+    await expand.click()
     await page.evaluate("() => panel._load(true)")
     assert await expand.get_attribute("aria-expanded") == "true"
 
     # Editing one field shouldn't require scanning every open form.
     await item.locator('[data-action="entities"]').click()
     assert not await page.locator(".mapping-editor").count()
-    await page.locator('[data-key="entity-search"]').fill("speed")
+    search = page.locator('[data-key="entity-search"]')
+    original = await search.element_handle()
+    await search.fill("speed")
+    assert await original.evaluate("el => el.isConnected")
     assert await page.locator(".entity-heading").count() == 1
+    await search.press("Escape")
+    assert await search.input_value() == ""
+    assert await page.locator(".entity-heading").count() > 6
+    await search.fill("speed")
     await page.locator(".entity-heading").click()
     entity_name = page.locator('[data-path="/speed"][data-field="name"]')
     await entity_name.fill("")
@@ -297,6 +329,10 @@ async def check_editor(page, item, session, base, call):
     assert await entity_name.evaluate("el => el.matches(':focus')")
     assert await entity_name.get_attribute("aria-invalid") == "true"
     assert "/speed" in await page.locator("#editor-error").inner_text()
+    heading = page.locator('[data-action="toggle-entity"][data-path="/speed"]')
+    await heading.click()
+    await heading.click()
+    assert await entity_name.get_attribute("aria-describedby") == "editor-error"
     await entity_name.fill("Speed")
     assert not await page.locator("#editor-error").count()
     await page.locator('[data-path="/speed"][data-field="unit"]').select_option("W")
@@ -404,6 +440,31 @@ async def check_editor(page, item, session, base, call):
     await item.get_by_text("sensor.office_online", exact=True).wait_for()
     assert not await item.get_by_text("binary_sensor.office_online", exact=True).count()
 
+    # A problem beyond the initial six rows must be reachable on a phone.
+    # Correcting it moves the reveal marker but not the user's keyboard focus.
+    await page.set_viewport_size({"width": 360, "height": 780})
+    await expand.click()
+    readings = {
+        "temp": 21, "online": True, "order_id": 45, "extra": "ok",
+        "humid": "40", "door": {"state": "open"}, "speed": 3,
+    }
+    async with session.post(url, json={**readings, "live": "oops"}) as reply:
+        assert (await reply.json())["result"] == "partial"
+    await page.evaluate("() => panel._load(true)")
+    await expand.filter(has_text="Check Live").wait_for()
+    await expand.click()
+    problem = item.locator('tr[data-path="/live"]')
+    assert await problem.evaluate("el => el.matches(':focus')")
+    assert "true or false" in await problem.inner_text()
+    async with session.post(url, json={**readings, "live": True}) as reply:
+        assert (await reply.json())["result"] == "applied"
+    await page.evaluate("() => panel._load(true)")
+    # Details are expanded, so the value cell also includes the raw boolean.
+    value = problem.locator("td").last
+    await value.get_by_text("true", exact=True).wait_for()
+    assert (await value.inner_text()).startswith("On")
+    assert await problem.evaluate("el => el.matches(':focus')")
+
     async def analyze_large(name, sample):
         raw = json.dumps(sample, separators=(",", ":"))
         await page.locator('[data-key="sample"]').fill(raw)
@@ -428,9 +489,8 @@ async def check_editor(page, item, session, base, call):
             flush=True,
         )
 
-    # Real narrow viewport. Search to the last of 4,000 flat fields, expand a
-    # long token and verify that the text fits the selection column.
-    await page.set_viewport_size({"width": 360, "height": 780})
+    # Search to the last of 4,000 flat fields, expand a long token and verify
+    # that the text fits the selection column.
     await discover("paste")
     payload = {f"x3999_{i}" if i < 100 else f"x{i}": i for i in range(4000)}
     payload["x3999"] = "LongToken" * 24
@@ -447,7 +507,13 @@ async def check_editor(page, item, session, base, call):
       return measurements.sort((a,b)=>a-b)[3];
     }""")
     print("4,000 fields, median visible HTML render (ms)", timing, flush=True)
-    await page.locator('[data-key="search"]').fill("/x3999")
+    search = page.locator('[data-key="search"]')
+    original = await search.element_handle()
+    await search.fill("/x3999")
+    assert await original.evaluate("el => el.isConnected")
+    await search.press("Escape")
+    assert await search.input_value() == ""
+    await search.fill("/x3999")
     await click("expand-value")
     preview = page.locator(".leaf-select span").first
     await preview.filter(has_text=payload["x3999"]).wait_for()
@@ -462,6 +528,25 @@ async def check_editor(page, item, session, base, call):
     assert not await end_name.count()
     await click("review")
     assert await end_name.evaluate("el => el.matches(':focus')")
+    await click("editor-cancel")
+    await page.locator("dialog [data-confirm]").click()
+
+    # The sign of a long numeric string comes from the full sample, not the
+    # shortened preview. Correcting the preset should clear the review error.
+    await discover("paste")
+    await analyze_large("Long number", {"energy": "-0." + "0" * 270 + "1"})
+    await page.locator('[data-field="selected"][data-path="/energy"]').check()
+    await page.locator('[data-field="store"][data-path="/energy"]').uncheck()
+    await page.locator('[data-field="conversion"][data-path="/energy"]').select_option("number")
+    preset = page.locator('[data-field="preset"][data-path="/energy"]')
+    await preset.select_option("energy_increasing")
+    await click("review")
+    await page.locator("#editor-error").filter(has_text="non-negative").wait_for()
+    assert await preset.evaluate("el => el.matches(':focus')")
+    await preset.select_option("power")
+    assert not await page.locator("#editor-error").count()
+    await click("review")
+    await page.locator(".review-list").filter(has_text="Power").wait_for()
     await click("editor-cancel")
     await page.locator("dialog [data-confirm]").click()
 
